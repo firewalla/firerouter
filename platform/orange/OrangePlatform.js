@@ -57,8 +57,12 @@ const maxErrCounter = 100; // do not try to set mac address again if too many er
 
 const hostapdRestartTasks = {};
 
+// the first join of a new uplink is held to its 5G BSS this long, then any of its BSSes may be joined
+const UPLINK_PIN_TIMEOUT = 15000;
 // ht_capab flags that depend on the width rather than the hardware
 const HT_WIDTH_FLAGS_RE = /\[(HT40[+-]|SHORT-GI-40)\]/g;
+// a 5G BSS is held to only if a scan saw it this recently
+const UPLINK_PIN_SCAN_MAX_AGE = 120000;
 
 // hostapd keys that set the AP's channel and width
 const HOSTAPD_CHANNEL_KEYS = ["channel", "chanlist", "acs_num_scans", "acs_exclude_dfs", "op_class",
@@ -93,6 +97,9 @@ class OrangePlatform extends Platform {
     this.apStateAutomataTask = setInterval(() => {
       this.checkAPStateAutomata().catch((err) => {
         log.error("Failed to check AP state automata", err.message);
+      });
+      this._clearStaleUplinkHold().catch((err) => {
+        log.error(`${LOG_TAG_STA_AP} Failed to clear a stale uplink hold`, err.message);
       });
     }, 2000);
   }
@@ -1379,8 +1386,11 @@ class OrangePlatform extends Platform {
           break;
         }
         case EVENT_WPA_CONNECTED: {
-          const {pid, bssid} = data;
+          const {pid, bssid, id} = data;
           log.info(`${LOG_TAG_STA_AP} WPA connection established, clearing attempted SSIDs cache`);
+          // another saved uplink joined first leaves the hold to its timeout
+          if (this._uplinkPin && String(this._uplinkPin.id) === String(id))
+            this._releaseUplinkPin();
           this.apStateAutomata.bands[BAND_24G].attemptedSSIDs.clear();
           this.apStateAutomata.bands[BAND_5G].attemptedSSIDs.clear();
           this.apStateAutomata.wpaSupplicantPID = pid;
@@ -1577,14 +1587,147 @@ class OrangePlatform extends Platform {
     await this._switchAPChannelForUplink(network.ssid, network.bssid, {timeout: 3000}).catch((err) => {
       log.warn(`${LOG_TAG_STA_AP} Skip preparing the AP for uplink ${network.ssid}`, err.message);
     });
+    await this._pinUplinkBSS(intf, network).catch((err) => {
+      log.warn(`${LOG_TAG_STA_AP} Skip pinning the 5G BSS of uplink ${network.ssid}`, err.message);
+    });
+  }
+
+  // wpa_supplicant may join the 2.4G BSS of an uplink, and it first scans every channel. Its first join of a new uplink is held
+  // to the 5G BSS the app's scan found, scanning only its channel, in the config file it starts with. The hold is released
+  // once connected, or after UPLINK_PIN_TIMEOUT for any BSS of the uplink to be joined
+  async _pinUplinkBSS(intf, network) {
+    // a release still rewriting the config file would overwrite the hold written below
+    await this._releaseUplinkPin();
+    await this._uplinkPinRelease;
+    await Promise.resolve(this._uplinkPinFileWrite).catch(() => {});
+    // a network the config already holds to a BSS or channels is left as it is
+    if (network.bssid || network.scan_freq)
+      return;
+    const bsses = await this._getUplinkBSSes(network.ssid, null, UPLINK_PIN_SCAN_MAX_AGE);
+    // an uplink on several 5G channels is left to the silence period
+    if (_.uniq(bsses.filter(bss => bss.freq >= 5000).map(bss => bss.freq)).length > 1)
+      return;
+    const bss = this._pickUplinkBSS(bsses);
+    if (!bss || bss.freq < 5000)
+      return;
+    // a running AP not switched to its channel, e.g. a DFS channel needing a CAC, would be paused when the STA authenticates there
+    const apIntf = await this._getPrimaryAPInterface(BAND_5G);
+    const ap = apIntf && await this._getChandef(apIntf);
+    if (ap && ap.freq !== bss.freq)
+      return;
+    // network ids follow the order of the networks, which the file has one block each for
+    const pl = require('../../plugins/plugin_loader.js');
+    const wlanIntf = pl.getPluginInstance("interface", intf);
+    const networks = _.get(wlanIntf, "networkConfig.wpaSupplicant.networks") || [];
+    const id = networks.findIndex(n => _.isEqual(n, network));
+    if (id === -1)
+      return;
+    const confPath = `${r.getUserConfigFolder()}/wpa_supplicant/${intf}.conf`;
+    const lines = (await fsp.readFile(confPath, {encoding: 'utf8'})).split("\n");
+    const blockIdx = lines.reduce((found, line, i) => line === "network={" ? found.concat(i) : found, [])[id];
+    const ssidLine = `\tssid=${await util.generateWpaSupplicantConfig("ssid", {ssid: network.ssid})}`;
+    const ssidIdx = blockIdx === undefined ? -1 : lines.indexOf(ssidLine, blockIdx);
+    if (ssidIdx === -1 || lines.slice(blockIdx, ssidIdx).includes("}"))
+      return;
+    lines.splice(ssidIdx + 1, 0, `\tbssid=${bss.bssid.toLowerCase()}`, `\tscan_freq=${bss.freq}`);
+    await fsp.writeFile(confPath, lines.join("\n"), {encoding: 'utf8'});
+    log.info(`${LOG_TAG_STA_AP} Holding the first join of uplink ${network.ssid} to its 5G BSS ${bss.bssid} at ${bss.freq}`);
+    const pin = {intf, id, ssid: network.ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
+    this._uplinkPin = pin;
+    this._dropPinFromFile(pin).catch((err) => {
+      log.warn(`${LOG_TAG_STA_AP} Failed to drop the hold of uplink ${network.ssid} from the config file`, err.message);
+    });
+  }
+
+  // once wpa_supplicant has read the hold, the config file goes back to the plain config, so that a wpa_supplicant started by
+  // any version, e.g. after a rollback within the hold, does not keep it. The hold stays in the running wpa_supplicant only
+  async _dropPinFromFile(pin) {
+    const wpaCli = [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${pin.intf}`, "-i", pin.intf];
+    for (let i = 0; i < 20 && this._uplinkPin === pin; i++) {
+      await util.delay(500);
+      const bssid = await execFile("sudo", [...wpaCli, "get_network", String(pin.id), "bssid"]).then(res => res.stdout.trim()).catch(() => "");
+      if (bssid.toLowerCase() !== pin.bssid)
+        continue;
+      const pl = require('../../plugins/plugin_loader.js');
+      const wlanIntf = pl.getPluginInstance("interface", pin.intf);
+      // the release rewrites the file itself. Set in the same tick as the check, so the next hold waits for this write
+      if (this._uplinkPin === pin && wlanIntf && wlanIntf.networkConfig && wlanIntf.networkConfig.wpaSupplicant) {
+        this._uplinkPinFileWrite = wlanIntf.writeConfigFile();
+        await this._uplinkPinFileWrite;
+      }
+      return;
+    }
+  }
+
+  // a hold whose release timer died with a restart of firerouter stays in the config file and in the running wpa_supplicant.
+  // Once, after the config applied at start, the file is written again and a network the config does not hold gets released,
+  // under the apply lock so that a config apply holding a new uplink is not undone
+  async _clearStaleUplinkHold() {
+    const pl = require('../../plugins/plugin_loader.js');
+    if (this._staleHoldChecked || !pl.getLastAppliedTimestamp())
+      return;
+    this._staleHoldChecked = true;
+    await pl.acquireApplyLock(async () => {
+      if (this._uplinkPin)
+        return;
+      const intf = this.getWifiClientInterface();
+      const wlanIntf = pl.getPluginInstance("interface", intf);
+      const networks = _.get(wlanIntf, "networkConfig.wpaSupplicant.networks");
+      if (!_.isArray(networks))
+        return;
+      await wlanIntf.writeConfigFile();
+      const wpaCli = [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf];
+      for (let id = 0; id < networks.length; id++) {
+        const get = (key) => execFile("sudo", [...wpaCli, "get_network", String(id), key]).then(res => res.stdout.trim()).catch(() => "");
+        if (!networks[id].bssid && /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(await get("bssid"))) {
+          log.info(`${LOG_TAG_STA_AP} Releasing a stale BSSID hold of network ${id} on ${intf}`);
+          await execFile("sudo", [...wpaCli, "set_network", String(id), "bssid", "any"]).catch(() => {});
+        }
+        if (!networks[id].scan_freq && /^[0-9]/.test(await get("scan_freq"))) {
+          log.info(`${LOG_TAG_STA_AP} Releasing a stale scan_freq hold of network ${id} on ${intf}`);
+          await execFile("sudo", [...wpaCli, "set_network", String(id), "scan_freq", "0"]).catch(() => {});
+        }
+      }
+    });
+  }
+
+  // reconnect: the hold timed out, the STA tries any BSS of the uplink if it is not connected yet. Resolves once released
+  _releaseUplinkPin(reconnect = false) {
+    const pin = this._uplinkPin;
+    if (!pin)
+      return Promise.resolve();
+    delete this._uplinkPin;
+    clearTimeout(pin.timer);
+    this._uplinkPinRelease = (async () => {
+      const wpaCli = ["sudo", await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${pin.intf}`, "-i", pin.intf];
+      await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "bssid", "any"]).catch(() => {});
+      await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "scan_freq", "0"]).catch(() => {});
+      // a restart of wpa_supplicant reads the config without the hold
+      const pl = require('../../plugins/plugin_loader.js');
+      const wlanIntf = pl.getPluginInstance("interface", pin.intf);
+      if (wlanIntf && wlanIntf.networkConfig && wlanIntf.networkConfig.wpaSupplicant)
+        await wlanIntf.writeConfigFile();
+      const state = reconnect && await execFile(wpaCli[0], [...wpaCli.slice(1), "status"])
+        .then(res => (res.stdout.match(/^wpa_state=(\S+)/m) || [])[1]).catch(() => null);
+      if (reconnect && state !== "COMPLETED") {
+        log.info(`${LOG_TAG_STA_AP} Uplink ${pin.ssid} is not joined on its 5G BSS, trying any of its BSSes`);
+        await execFile(wpaCli[0], [...wpaCli.slice(1), "reassociate"]).catch(() => {});
+      } else {
+        log.info(`${LOG_TAG_STA_AP} Released the 5G BSS hold of uplink ${pin.ssid}`);
+      }
+    })().catch((err) => {
+      log.error(`${LOG_TAG_STA_AP} Failed to release the 5G BSS hold of uplink ${pin.ssid}`, err.message);
+    });
+    return this._uplinkPinRelease;
   }
 
   // the uplink's BSSes from the scan the app just did, or from what the STA has seen
-  async _getUplinkBSSes(ssid, bssid) {
+  // maxAge: only a scan this recent, the STA's own results carry no age
+  async _getUplinkBSSes(ssid, bssid, maxAge) {
     const ncm = require('../../core/network_config_mgr.js');
     const wanted = (bss) => bss.ssid === ssid && bss.freq && (!bssid || bss.bssid === bssid.toUpperCase());
-    let bsses = (ncm.getRecentWlanScan() || []).map(wlan => ({bssid: wlan.mac, freq: wlan.freq, signal: wlan.signal, ssid: wlan.ssid}));
-    if (!bsses.some(wanted)) {
+    let bsses = (ncm.getRecentWlanScan(maxAge) || []).map(wlan => ({bssid: wlan.mac, freq: wlan.freq, signal: wlan.signal, ssid: wlan.ssid}));
+    if (!bsses.some(wanted) && !maxAge) {
       const wlanIntf = this.getWifiClientInterface();
       const output = await execFile("sudo", [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${wlanIntf}`, "-i", wlanIntf, "scan_results"])
         .then(result => result.stdout).catch(() => "");
