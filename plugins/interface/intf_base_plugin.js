@@ -2624,20 +2624,14 @@ class InterfaceBasePlugin extends Plugin {
           if (currentStatus.failureCount % DHCP_RESTART_INTERVAL == 0 && // exponential-backoff
             (failureMultipliers == 1 || failureMultipliers == 2 || failureMultipliers == 4 || failureMultipliers == 8 || failureMultipliers % 16 == 0)) {
             if (this.networkConfig.dhcp) {
-              this.carrierState().then((result) => {
-                if (result === "1") {
-                  this.gatewayReachable().then((reachable) => {
-                    const routingPlugin = pl.getPluginInstance("routing", "global");
-                    // renew dhcp lease if gateway is unreachable or internet is down globally
-                    if (!reachable || (routingPlugin && _.isEmpty(routingPlugin.getActiveWANPlugins()))) {
-                      this.log.info(`Restarting DHCP client on interface ${this.name}, failure count is ${currentStatus.failureCount} ...`);
-                      this.renewDHCPLease().catch((err) => {
-                        this.log.error(`Failed to renew DHCP lease on interface ${this.name}`, err.message);
-                      });
-                    }
-                  }).catch((err) => {});
+              this.carrierState().then(async (result) => {
+                if (result === "1" && await this.needDhcpRestart(payload)) {
+                  this.log.info(`Restarting DHCP client on interface ${this.name}, failure count is ${currentStatus.failureCount} ...`);
+                  this.renewDHCPLease().catch((err) => {
+                    this.log.error(`Failed to renew DHCP lease on interface ${this.name}`, err.message);
+                  });
                 }
-              });
+              }).catch((err) => {});
             }
           }
         }
@@ -2677,6 +2671,14 @@ class InterfaceBasePlugin extends Plugin {
 
   // called once the DNS settings and routes of a new address of this WAN are in place
   onIpChangeApplied() {
+  }
+
+  // called at a backoff step of failed wan checks with the dhcp and carrier conditions met. renew dhcp lease if
+  // gateway is unreachable or internet is down globally
+  async needDhcpRestart(wanCheck) {
+    const reachable = await this.gatewayReachable();
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    return !reachable || !!(routingPlugin && _.isEmpty(routingPlugin.getActiveWANPlugins()));
   }
 
   // called on every failed wan connectivity check of this interface, after its ready state is updated
