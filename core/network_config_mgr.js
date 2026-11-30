@@ -165,7 +165,8 @@ class NetworkConfigManager {
         };
         let undoDisable = null;
         try {
-          const iface = await ns.getInterface(intf);
+          // only the config is needed, the state of the interface takes many commands while a config apply keeps the box busy
+          const iface = await ns.getInterface(intf, false);
           const ssidHex = util.getHexStrArray(ssid).map(hex => `\\x${hex}`).join("");
           if (!iface) {
             await finish([`Interface ${intf} is not found`]);
