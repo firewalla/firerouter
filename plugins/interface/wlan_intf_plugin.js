@@ -572,6 +572,7 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     super.onEvent(e);
     const eventType = event.getEventType(e);
     if (eventType === event.EVENT_WPA_CONNECTED) {
+      this.wpaConnectedTs = Date.now();
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);
       if (this.isDHCP()) {

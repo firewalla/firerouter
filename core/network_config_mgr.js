@@ -41,6 +41,11 @@ const pluginConfig = require('../util/config.js').getConfig();
 
 const LOCK_SWITCH_WIFI = "LOCK_SWITCH_WIFI";
 const LOCK_CONFIG_RW = "LOCK_CONFIG_RW";
+// the shortest interval between WLAN scans while the Wi-Fi client is connected
+const WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED = 60000;
+// right after the Wi-Fi client connected, a list scanned up to WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED ago is returned without scanning
+const WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED = 120000;
+const WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED = 300000;
 
 // TEMP-DISABLED reasons that mean the credentials were rejected, wpa_supplicant's retry won't help
 const EARLY_FAIL_REASONS = new Set(['WRONG_KEY', 'AUTH_FAILED']);
@@ -578,6 +583,20 @@ class NetworkConfigManager {
     log.info(`getWlansViaWpaSupplicant ${waitForScan ? '' : 'without waiting result'}`)
     const pluginLoader = require('../plugins/plugin_loader.js')
     const WLANInterfacePlugin = require('../plugins/interface/wlan_intf_plugin');
+    if (!waitForScan && this.getRecentWlanScan(WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED)) {
+      // a scan takes the radio off the connected STA's channel for seconds, cutting the WAN and the AP on the same radio,
+      // while clients poll the list every few seconds. Right after the STA connected the list from before is still good
+      const staIntf = platform.getWifiClientInterface();
+      const staPlugin = staIntf && pluginLoader.getPluginInstance('interface', staIntf);
+      if (staPlugin && _.get(await staPlugin.getWpaStatus().catch(() => null), "wpa_state") === "COMPLETED") {
+        const justConnected = Date.now() - (staPlugin.wpaConnectedTs || 0) < WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED;
+        const recent = this.getRecentWlanScan(justConnected ? WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED : WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED);
+        if (recent) {
+          log.info(`${staIntf} is connected, returning the ${recent.length} SSIDs scanned ${Math.round((Date.now() - this.lastWlanScan.ts) / 1000)}s ago`);
+          return recent;
+        }
+      }
+    }
     const apScanInterface = platform.getAPScanInterface();
     const intfPlugin = pluginLoader.getPluginInstance('interface', apScanInterface);
     if (!intfPlugin) {
