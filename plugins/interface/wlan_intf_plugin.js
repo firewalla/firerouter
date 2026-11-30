@@ -747,13 +747,17 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     return state;
   }
 
+  _noWanReady() {
+    return !this.isReady() && _.isEmpty(this._readyWANs());
+  }
+
   // wpa_supplicant gives up scanning after a while when its network is gone, so a lost uplink never comes back
   // on its own. scan for it again while the box has no internet
   async onWanCheckFailed() {
     // no wpaSupplicant config means no wpa_supplicant service is running for this interface, there is nothing to scan
     if (!this.networkConfig || !this.networkConfig.wpaSupplicant)
       return;
-    if (this.isReady() || !_.isEmpty(this._readyWANs()))
+    if (!this._noWanReady())
       return;
     // a timestamp rather than the failure count, ifdown events trigger extra checks
     const now = Date.now();
