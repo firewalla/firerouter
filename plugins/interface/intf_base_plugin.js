@@ -1971,6 +1971,8 @@ class InterfaceBasePlugin extends Plugin {
     let active = true;
     let carrierResult = null;
     let pingResult = null;
+    // whether any ping target answered any probe, null when no ping measured it (not run, or the interface is not ready)
+    let pingReplied = null;
     let needFallbackCheck = false;
     let dnsResult = false; // avoid sending null to app/web
     const extraConf = Object.assign({}, this.networkConfig && this.networkConfig.extra, forceExtraConf);
@@ -2049,6 +2051,7 @@ class InterfaceBasePlugin extends Plugin {
           return PING_RESULT_ALL_FAILED;
         });
       })).then(results => {
+        pingReplied = !results.every(r => r === PING_RESULT_ALL_FAILED);
         if (results.some(r => r === PING_RESULT_SUCCESS)) {
           pingResult = true;
         } else if (results.every(r => r === PING_RESULT_ALL_FAILED)) {
@@ -2102,6 +2105,7 @@ class InterfaceBasePlugin extends Plugin {
       // Note! here the carrier result sent back to app is FALSE when interface is not ready to connect (carrier down or operstatus not ready or no ip address)
       carrier: carrierResult,
       ping: pingResult,
+      pingReplied: pingReplied,
       dns: dnsResult,
       failures: failures,
       ts: Math.floor(new Date() / 1000),
