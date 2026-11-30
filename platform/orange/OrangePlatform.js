@@ -57,6 +57,15 @@ const maxErrCounter = 100; // do not try to set mac address again if too many er
 
 const hostapdRestartTasks = {};
 
+// ht_capab flags that depend on the width rather than the hardware
+const HT_WIDTH_FLAGS_RE = /\[(HT40[+-]|SHORT-GI-40)\]/g;
+
+// hostapd keys that set the AP's channel and width
+const HOSTAPD_CHANNEL_KEYS = ["channel", "chanlist", "acs_num_scans", "acs_exclude_dfs", "op_class",
+  "vht_oper_chwidth", "vht_oper_centr_freq_seg0_idx", "vht_oper_centr_freq_seg1_idx",
+  "he_oper_chwidth", "he_oper_centr_freq_seg0_idx", "he_oper_centr_freq_seg1_idx",
+  "eht_oper_chwidth", "eht_oper_centr_freq_seg0_idx", "eht_oper_centr_freq_seg1_idx"];
+
 class OrangePlatform extends Platform {
 
   constructor() {
@@ -804,25 +813,46 @@ class OrangePlatform extends Platform {
         delete hostapdRestartTasks[band];
         const keep = this.hostapdKeepRunning[band];
         delete this.hostapdKeepRunning[band];
-        const bssConfigs = await this._mergeHostapdConfig(band);
+        const confFile = `${r.getUserConfigFolder()}/hostapd/band_${band}.conf`;
+        const runningConfigs = await fsp.readFile(confFile, {encoding: 'utf8'}).then(c => c.split("\n")).catch(() => []);
+        let bssConfigs = await this._mergeHostapdConfig(band);
+        let keptSTAChannel = false;
+        if (!_.isEmpty(bssConfigs) && !this.apPause[band]) {
+          const kept = await this._keepSTAChannel(band, bssConfigs, runningConfigs).catch((err) => {
+            log.error(`Failed to check STA channel on band ${band}`, err.message);
+            return null;
+          });
+          if (kept) {
+            bssConfigs = kept;
+            keptSTAChannel = true;
+          }
+        }
         if (_.isEmpty(bssConfigs)) {
           await fsp.unlink(`${r.getUserConfigFolder()}/hostapd/band_${band}.conf`).catch((err) => {});
           log.info(`Removed hostapd config on band ${band}, stopping hostapd service`);
           await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${band}`]).catch((err) => {});
           return;
         }
-        await fsp.writeFile(`${r.getUserConfigFolder()}/hostapd/band_${band}.conf`, bssConfigs.join("\n"), {encoding: 'utf8'});
+        await fsp.writeFile(confFile, bssConfigs.join("\n"), {encoding: 'utf8'});
         if (this.apPause[band]) {
           log.info(`AP on band ${band} is paused, stop it`);
           await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${band}`]).catch((err) => {});
           return;
         }
         // hostapd has to set up AP interfaces that were deleted or recreated under it, e.g. by a full reapply of the WLAN plugins
-        if (keep && !this.apIntfReset[band] && await this._isAPRunningAt(bssConfigs, keep)) {
+        if (keep && !this.apIntfReset[band] && await this._isAPRunningAt(bssConfigs, keep) && await this._areAPsBridged(bssConfigs)) {
           // a restart would disconnect the AP's clients and the STA on the same radio for a channel the AP is already on
           log.info(`Updated hostapd config on band ${band}, hostapd already runs on its channel, skip restarting it`);
           return;
         }
+        // the kept keys are the channel hostapd runs on, a running config that is ACS has other ones for the same channel
+        if (keptSTAChannel && !this.apIntfReset[band] && _.isEqual(this._withoutChannelKeys(bssConfigs), this._withoutChannelKeys(runningConfigs))
+          && await this._areAPsBridged(bssConfigs)) {
+          log.info(`Updated hostapd config on band ${band}, only its channel differed from the running one, skip restarting it`);
+          return;
+        }
+        if (keptSTAChannel)
+          log.info(`Kept the running channel on band ${band} but restarting hostapd:`, await this._keptRestartReason(band, bssConfigs, runningConfigs));
         delete this.apIntfReset[band];
         log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
         await execFile("sudo", ["systemctl", "restart", `firerouter_hostapd@band_${band}`]).catch((err) => {});
@@ -834,6 +864,154 @@ class OrangePlatform extends Platform {
       });
     }, 2000);
     hostapdRestartTasks[band] = task;
+  }
+
+  _hasWifiWAN() {
+    const pl = require('../../plugins/plugin_loader.js');
+    const wlanIntf = pl.getPluginInstance("interface", this.getWifiClientInterface());
+    return Boolean(wlanIntf && wlanIntf.isWAN && wlanIntf.isWAN() && !_.isEmpty(_.get(wlanIntf, "networkConfig.wpaSupplicant.networks")));
+  }
+
+  // why a config that keeps the running channel still restarts hostapd, for the log
+  async _keptRestartReason(band, bssConfigs, runningConfigs) {
+    if (this.apIntfReset[band])
+      return "AP interfaces were recreated";
+    if (!await this._areAPsBridged(bssConfigs))
+      return "an AP interface is out of its bridge";
+    const next = this._withoutChannelKeys(bssConfigs);
+    const prev = this._withoutChannelKeys(runningConfigs);
+    const diffs = [];
+    for (const header of _.union(Object.keys(next), Object.keys(prev))) {
+      const a = next[header] || {};
+      const b = prev[header] || {};
+      for (const key of _.union(Object.keys(a), Object.keys(b)))
+        if (a[key] !== b[key])
+          diffs.push(`${header} ${key}: ${/pass|psk|key/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
+    }
+    return diffs.join("; ") || "unknown";
+  }
+
+  // hostapd adds its interfaces to their bridges when it starts, a bridge recreated since then lost them
+  async _areAPsBridged(bssConfigs) {
+    const sections = this._hostapdSections(bssConfigs);
+    for (const header of Object.keys(sections)) {
+      const bridge = sections[header].bridge;
+      if (!bridge)
+        continue;
+      const intf = header.substring(header.indexOf("=") + 1);
+      const master = await fsp.readlink(`/sys/class/net/${intf}/master`).catch(() => null);
+      if (!master || master.split("/").pop() !== bridge)
+        return false;
+    }
+    return true;
+  }
+
+  // the sections of a merged hostapd config without what sets the channel and width
+  _withoutChannelKeys(lines) {
+    const sections = this._hostapdSections(lines);
+    for (const section of Object.values(sections)) {
+      for (const key of HOSTAPD_CHANNEL_KEYS)
+        delete section[key];
+      if (section.hasOwnProperty("ht_capab"))
+        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "");
+    }
+    return sections;
+  }
+
+  // section header ("interface=..." or "bss=...") -> {key: value} of a merged hostapd config
+  _hostapdSections(lines) {
+    const sections = {};
+    let current = null;
+    for (const line of lines) {
+      if (line.startsWith("interface=") || line.startsWith("bss=")) {
+        current = sections[line] = {};
+        continue;
+      }
+      const idx = line.indexOf("=");
+      if (current && idx > 0)
+        current[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+    return sections;
+  }
+
+  // the channel and width keys of a section for the channel hostapd runs on, for a running config that is ACS. Only the
+  // width families the section already sets are written
+  // shortGI40: whether the configs this replaces enable the short guard interval at 40 MHz
+  _chandefChannelKeys(band, chandef, section, shortGI40) {
+    const keys = {channel: String(chandef.channel)};
+    const centerChannel = band === BAND_5G ? (chandef.center1 - 5000) / 5 : (chandef.center1 - 2407) / 5;
+    const chwidth = chandef.width >= 160 ? 2 : chandef.width >= 80 ? 1 : 0;
+    for (const family of ["vht", "he", "eht"]) {
+      if (!section.hasOwnProperty(`${family}_oper_chwidth`))
+        continue;
+      keys[`${family}_oper_chwidth`] = String(chwidth);
+      if (chwidth > 0)
+        keys[`${family}_oper_centr_freq_seg0_idx`] = String(centerChannel);
+    }
+    // the secondary 20 MHz channel is above the primary at an even position of its 40 MHz pair
+    let ht40 = "";
+    if (chandef.width >= 40)
+      ht40 = band === BAND_24G ? (chandef.center1 > chandef.freq ? "[HT40+]" : "[HT40-]")
+        : (((chandef.freq - (chandef.freq >= 5745 ? 5745 : 5180)) / 20) % 2 === 0 ? "[HT40+]" : "[HT40-]");
+    if (chandef.width >= 40 && shortGI40)
+      ht40 += "[SHORT-GI-40]";
+    return {keys, ht40};
+  }
+
+  // a config converted before the STA connected, e.g. while a Wi-Fi WAN is being added, puts the AP on ACS or another channel.
+  // Restarting hostapd with it takes the radio off the STA's channel for the ACS scan and a DFS CAC that cannot start beside the
+  // STA, and an ACS restart of an AP the STA does not share a band with only drops its clients, maybe for a CAC. The config
+  // keeps the channel hostapd runs on if that is the STA's channel, or any channel when the config is ACS and the STA is on
+  // another band; the sync after the STA connected converts it again. null if nothing is kept
+  async _keepSTAChannel(band, bssConfigs, runningConfigs) {
+    const sections = this._hostapdSections(bssConfigs);
+    const running = this._hostapdSections(runningConfigs);
+    const primary = Object.keys(sections).find(h => h.startsWith("interface="));
+    if (!primary || !running[primary])
+      return null;
+    const live = await this._getChandef(primary.substring("interface=".length));
+    if (!live)
+      return null;
+    const configured = Number(sections[primary].channel) || 0;
+    const sta = await this._getChandef(this.getWifiClientInterface());
+    if (sta && (sta.freq >= 5000 ? BAND_5G : BAND_24G) === band) {
+      // a width other than the STA's is left to the sync after the STA connected, which widens or restarts the AP
+      if (configured === sta.channel || live.freq !== sta.freq)
+        return null;
+    } else if (configured || !this._hasWifiWAN()) {
+      // with a Wi-Fi WAN the config is ACS whenever the STA is not connected, and the AP follows the STA once it is, while
+      // an ACS without one is what the AP is set to
+      return null;
+    }
+    // a running config on the live channel is what hostapd runs, while an ACS one only says where it may go, and a channel
+    // switch, e.g. ahead of a new uplink, leaves a fixed one behind the AP
+    const runningChannel = Number(running[primary].channel) || 0;
+    for (const header of Object.keys(sections)) {
+      const section = sections[header];
+      let keys, ht40;
+      const old = running[header] || running[primary];
+      if (runningChannel === live.channel) {
+        keys = _.pick(old, HOSTAPD_CHANNEL_KEYS);
+        ht40 = ((old.ht_capab || "").match(HT_WIDTH_FLAGS_RE) || []).join("");
+      } else {
+        const shortGI40 = /\[SHORT-GI-40\]/.test(`${section.ht_capab || ""}${old.ht_capab || ""}`);
+        ({keys, ht40} = this._chandefChannelKeys(band, live, section, shortGI40));
+      }
+      for (const key of HOSTAPD_CHANNEL_KEYS)
+        delete section[key];
+      Object.assign(section, keys);
+      if (section.hasOwnProperty("ht_capab"))
+        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "") + ht40;
+    }
+    log.info(`${LOG_TAG_STA_AP} hostapd config on band ${band} is on channel ${configured || "auto"} while the AP runs on channel ${live.channel}, keeping it`);
+    const lines = [];
+    for (const header of Object.keys(sections)) {
+      lines.push(header);
+      for (const key of Object.keys(sections[header]))
+        lines.push(`${key}=${sections[header][key]}`);
+      lines.push("");
+    }
+    return lines;
   }
 
   async _isAPRunningAt(bssConfigs, chandef) {
