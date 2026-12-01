@@ -292,6 +292,57 @@ describe('Test bridge interface plugin', function(){
       }
     });
 
+    describe('edge ports of APs', function(){
+      const origAccess = fsp.access;
+      beforeEach(() => {
+        stub.reset();
+        // only wlan5g_a and its WDS station interface are wireless
+        fsp.access = async (p) => {
+          if (/\/(wlan5g_a|wlan5g_a\.sta1)\/phy80211$/.test(p)) return;
+          throw new Error("ENOENT");
+        };
+      });
+      afterEach(() => { fsp.access = origAccess; });
+      const settle = () => new Promise(resolve => setImmediate(resolve));
+
+      it('should set an AP port that comes back blocking as an edge port', async()=> {
+        const sync = newSync();
+        feed(sync, line("wlan5g_a", "disabled"), line("wlan5g_a", "blocking"));
+        await settle();
+        expect(stub.matching("mstpctl setportadminedge br0 wlan5g_a yes").length).to.be.equal(1);
+      });
+
+      it('should set it again once, after the monitor restarted with a recreated bridge', async()=> {
+        const sync = newSync();
+        feed(sync, line("wlan5g_a", "blocking"));
+        await settle();
+        feed(sync, line("wlan5g_a", "blocking"));
+        await settle();
+        expect(stub.matching("setportadminedge").length).to.be.equal(1);
+        await sync.stopMonitor();
+        feed(sync, line("wlan5g_a", "blocking"));
+        await settle();
+        expect(stub.matching("setportadminedge").length).to.be.equal(2);
+      });
+
+      it('should set it again after it left the bridge', async()=> {
+        const sync = newSync();
+        feed(sync, line("wlan5g_a", "blocking"));
+        await settle();
+        feed(sync, "Deleted 14: wlan5g_a: <BROADCAST,MULTICAST> mtu 1500 state DOWN ");
+        feed(sync, line("wlan5g_a", "blocking"));
+        await settle();
+        expect(stub.matching("setportadminedge").length).to.be.equal(2);
+      });
+
+      it('should leave wired ports, WDS station interfaces and ports in other states', async()=> {
+        const sync = newSync();
+        feed(sync, line("eth2", "blocking"), line("wlan5g_a.sta1", "blocking"), line("wlan5g_a", "forwarding"), line("wlan5g_a", "learning"));
+        await settle();
+        expect(stub.matching("setportadminedge").length).to.be.equal(0);
+      });
+    });
+
     describe('first sighting and change', function(){
       it('should publish a port seen for the first time as its initial state', ()=> {
         const sync = newSync();
