@@ -40,6 +40,8 @@ describe('Test Orange AP channel kept across a hostapd restart', function() {
 
   beforeEach(() => {
     stub.reset();
+    // the network a hold was set on still has its ssid at release
+    stub.outputFor("get_network 1 ssid", '"uplink"');
     platform = new OrangePlatform();
     clearInterval(platform.apStateAutomataTask);
     chandefs = {};
@@ -140,6 +142,8 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
 
   beforeEach(async () => {
     stub.reset();
+    // the network a hold was set on still has its ssid at release
+    stub.outputFor("get_network 1 ssid", '"uplink"');
     fs.mkdirSync(`${r.getUserConfigFolder()}/wpa_supplicant`, {recursive: true});
     await writeConf();
     platform = new OrangePlatform();

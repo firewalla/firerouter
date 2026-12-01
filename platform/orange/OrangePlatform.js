@@ -1780,8 +1780,16 @@ class OrangePlatform extends Platform {
     clearTimeout(pin.timer);
     this._uplinkPinRelease = (async () => {
       const wpaCli = ["sudo", await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${pin.intf}`, "-i", pin.intf];
-      await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "bssid", "any"]).catch(() => {});
-      await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "scan_freq", "0"]).catch(() => {});
+      // a wpa_supplicant restarted meanwhile, e.g. by a config rollback, may have given the id to another network, left as it is
+      const ssid = await execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", String(pin.id), "ssid"]).then(res => res.stdout.trim()).catch(() => null);
+      // wpa_cli quotes a printable ssid and gives any other in hex
+      const asHex = (v) => /^".*"$/.test(v || "") ? Buffer.from(v.slice(1, -1)).toString("hex") : (v || "").toLowerCase();
+      if (asHex(ssid) === Buffer.from(pin.ssid).toString("hex")) {
+        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "bssid", "any"]).catch(() => {});
+        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "scan_freq", "0"]).catch(() => {});
+      } else {
+        log.info(`${LOG_TAG_STA_AP} Network ${pin.id} on ${pin.intf} is no longer uplink ${pin.ssid}, leaving it as it is`);
+      }
       // a restart of wpa_supplicant reads the config without the hold
       const pl = require('../../plugins/plugin_loader.js');
       const wlanIntf = pl.getPluginInstance("interface", pin.intf);

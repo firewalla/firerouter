@@ -42,6 +42,8 @@ describe('Test Orange uplink on a 5G channel the AP cannot switch to', function(
 
   beforeEach(() => {
     stub.reset();
+    // the network a hold was set on still has its ssid at release
+    stub.outputFor("get_network 1 ssid", '"uplink"');
     stub.outputFor("iw phy", IW_CHANNELS);
     stub.outputFor("set_network", "OK");
     platform = new OrangePlatform();
@@ -101,6 +103,8 @@ describe('Test Orange uplink on a 5G channel the AP cannot switch to', function(
   it('releases a hold wpa_supplicant rejected', async() => {
     // the first needle a command contains gives its output
     stub.reset();
+    // the network a hold was set on still has its ssid at release
+    stub.outputFor("get_network 1 ssid", '"uplink"');
     stub.outputFor("iw phy", IW_CHANNELS);
     stub.outputFor("set_network 1 scan_freq 5320", "FAIL");
     stub.outputFor("set_network", "OK");
@@ -177,6 +181,15 @@ describe('Test Orange uplink on a 5G channel the AP cannot switch to', function(
     platform._pinRunningUplinkLocked = async () => { order.push("switch"); };
     await Promise.all([platform._pinUplinkBSS("wlan0", {ssid: "uplink"}), platform._pinRunningUplink("wlan0", "uplink", "1", {})]);
     expect(order).to.eql(["apply start", "apply end", "switch"]);
+  });
+
+  it('leaves a network alone on release that took the id of the held one, e.g. after a rollback', async() => {
+    await platform.prepareSelectWifi("wlan0", "uplink", null, "1");
+    stub.reset();
+    stub.outputFor("get_network 1 ssid", '"home"');
+    await platform._releaseUplinkPin();
+    await platform._uplinkPinRelease;
+    expect(stub.matching("set_network").length).to.equal(0);
   });
 
   it('switches the AP instead when the uplink 5G needs no CAC', async() => {
