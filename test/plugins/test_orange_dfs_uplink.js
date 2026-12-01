@@ -163,6 +163,22 @@ describe('Test Orange uplink on a 5G channel the AP cannot switch to', function(
     expect(stub.matching("set_network 1 bssid 20:6d:31:00:00:0f").length).to.equal(1);
   });
 
+  it('leaves the 5G AP alone for a network whose scan_freq also allows the 5G', async() => {
+    stub.outputFor("get_network 1 scan_freq", "2432 5320");
+    await platform.prepareSelectWifi("wlan0", "uplink", null, "1");
+    expect(platform.apStateAutomata.bands["5g"].state).to.equal("STATE_NORMAL");
+    expect(stub.matching("systemctl stop").length).to.equal(0);
+    expect(stub.matching("set_network").length).to.equal(0);
+  });
+
+  it('sets up one hold at a time', async() => {
+    const order = [];
+    platform._pinUplinkBSSLocked = async () => { order.push("apply start"); await new Promise(r => setTimeout(r, 20)); order.push("apply end"); };
+    platform._pinRunningUplinkLocked = async () => { order.push("switch"); };
+    await Promise.all([platform._pinUplinkBSS("wlan0", {ssid: "uplink"}), platform._pinRunningUplink("wlan0", "uplink", "1", {})]);
+    expect(order).to.eql(["apply start", "apply end", "switch"]);
+  });
+
   it('switches the AP instead when the uplink 5G needs no CAC', async() => {
     platform._getUplinkBSSes = async () => [{bssid: "20:6D:31:00:00:0F", freq: 5180, signal: -50, ssid: "uplink"}];
     platform._switchAPChannel = async () => true;

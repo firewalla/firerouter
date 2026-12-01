@@ -29,6 +29,7 @@ const rclient = require('../../util/redis_manager.js').getRedisClient();
 const AsyncLock = require('async-lock');
 const lock = new AsyncLock();
 const LOCK_INTF_INDEX = "LOCK_INTF_INDEX";
+const LOCK_UPLINK_PIN = "LOCK_UPLINK_PIN";
 const ETH0_BASE = 0xffff4;
 const ETH1_BASE = 0xffffa;
 const LOCK_ETHERNET_RESET = "LOCK_ETHERNET_RESET";
@@ -1626,6 +1627,11 @@ class OrangePlatform extends Platform {
   // the switch selects a network wpa_supplicant already runs, saved or added for the switch, so it is held to the BSS at
   // runtime, released like a held first join
   async _pinRunningUplink(intf, ssid, id, bss) {
+    // a config apply may hold a first join meanwhile, one hold is set up at a time
+    return lock.acquire(LOCK_UPLINK_PIN, () => this._pinRunningUplinkLocked(intf, ssid, id, bss));
+  }
+
+  async _pinRunningUplinkLocked(intf, ssid, id, bss) {
     await this._waitUplinkPinReleased();
     const wpaCli = ["sudo", await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf];
     const get = (key) => execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", id, key]).then(res => res.stdout.trim()).catch(() => "");
@@ -1668,6 +1674,11 @@ class OrangePlatform extends Platform {
   // to the 5G BSS the app's scan found, scanning only its channel, in the config file it starts with. The hold is released
   // once connected, or after UPLINK_PIN_TIMEOUT for any BSS of the uplink to be joined
   async _pinUplinkBSS(intf, network) {
+    // a switch may hold its uplink meanwhile, one hold is set up at a time
+    return lock.acquire(LOCK_UPLINK_PIN, () => this._pinUplinkBSSLocked(intf, network));
+  }
+
+  async _pinUplinkBSSLocked(intf, network) {
     await this._waitUplinkPinReleased();
     // a network the config already holds to a BSS or channels is left as it is
     if (network.bssid || network.scan_freq)
@@ -1860,7 +1871,8 @@ class OrangePlatform extends Platform {
     const band = bss.freq >= 5000 ? BAND_5G : BAND_24G;
     // the AP is stopped and the STA held for a 5G BSS only if a recent scan still saw it, a departed one would cost the hold timeout.
     // Otherwise the first attempt decides as before the switch
-    const fresh = band === BAND_5G && (await this._getUplinkBSSes(ssid, bssid, DFS_HOLD_SCAN_MAX_AGE)).some(b => b.bssid === bss.bssid && allowed(b));
+    // a network limited by scan_freq is left to its first attempt: a hold would have to drop that limit
+    const fresh = band === BAND_5G && !freqs && (await this._getUplinkBSSes(ssid, bssid, DFS_HOLD_SCAN_MAX_AGE)).some(b => b.bssid === bss.bssid);
     let disconnected = false;
     await lock.acquire(LOCK_AP_STATE_AUTOMATA, async () => {
       const stateAutomata = this.apStateAutomata.bands[band];
