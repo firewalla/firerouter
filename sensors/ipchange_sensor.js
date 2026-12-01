@@ -51,6 +51,13 @@ class IPChangeSensor extends Sensor {
       const iface = message;
       const intfPlugin = pl.getPluginInstance("interface", iface);
       if (intfPlugin) {
+        if (channel === "dhclient.ip_change" && intfPlugin.isWAN()) {
+          // the lease's nameservers are known now, the event below waits for the delay and the apply lock before writing them,
+          // while LAN dnsmasq reads the WAN's resolv.conf as soon as it changes
+          intfPlugin.applyDnsSettings().catch((err) => {
+            this.log.error(`Failed to apply DNS settings on ${iface}`, err.message);
+          });
+        }
         const e = event.buildEvent(eventType, { intf: iface });
         if (this.config.delay) {
           setTimeout(() => {

@@ -84,13 +84,6 @@ class SSHDPlugin extends Plugin {
     SSHDPlugin.scheduleReload(this.log);
   }
 
-  // written to a temp file and renamed, so the listen_state route never reads a half-written file
-  static async _writeFileAtomic(path, content) {
-    const tmpPath = `${path}.tmp`;
-    await fs.writeFileAsync(tmpPath, content);
-    await fs.renameAsync(tmpPath, path);
-  }
-
   static scheduleReload(log) {
     if (SSHDPlugin._reloadTask)
       clearTimeout(SSHDPlugin._reloadTask);
@@ -163,7 +156,8 @@ class SSHDPlugin extends Plugin {
       log.warn(`sshd listens on at most ${budget} network addresses, not listening on ${dropped.map(e => `${e.ip} (${e.intf})`).join(", ")}`);
     // escaped \\n on purpose, reload_sshd.sh passes it to sed
     await fs.writeFileAsync(listenAddressesPath, listening.map(e => `ListenAddress ${e.ip}`).join('\\n'));
-    await SSHDPlugin._writeFileAtomic(listenStatePath, JSON.stringify({ listening, dropped }));
+    // the listen_state route never reads a half-written file
+    await util.writeFileAtomic(listenStatePath, JSON.stringify({ listening, dropped }));
   }
 
   static async getListenState() {
