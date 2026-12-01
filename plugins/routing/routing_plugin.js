@@ -129,9 +129,10 @@ class RoutingPlugin extends Plugin {
       return;
     for (const srcIntf of Object.keys(this._wanStatus)) {
       const srcIntfPlugin = this._wanStatus[srcIntf].plugin;
-      const state = await srcIntfPlugin.state();
-      if (state && state.ip4s) {
-        for (const ip4 of state.ip4s) {
+      // only the addresses, a full state() forks a few dozen commands per WAN
+      const ip4s = await srcIntfPlugin.getIPv4Addresses();
+      if (ip4s) {
+        for (const ip4 of ip4s) {
           const ip4Addr = ip4.split('/')[0];
           for (const dstIntf of Object.keys(this._wanStatus)) {
             if (dstIntf !== srcIntf) {
