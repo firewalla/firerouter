@@ -557,6 +557,112 @@ describe('Test interface base dhcp6', function(){
     });
   });
 
+  describe('Test interface base OSI exception for a captive portal', function(){
+    this.timeout(30000);
+
+    // the http status a wan reports, with the dns lookup and curl stubbed out
+    const check = async (curlOutput, name = "eth0", fireMainStarted = true) => {
+      stub.reset();
+      if (curlOutput !== null)
+        stub.outputFor("curl ", curlOutput);
+      else
+        stub.failOn("curl ");
+      const plugin = stub.build(StubbedInterfaceBasePlugin, name, {enabled: true});
+      plugin.isWAN = () => true;
+      plugin._isFireMainStarted = async () => fireMainStarted;
+      plugin.getDNSResult = async () => "192.0.2.10";
+      return plugin.checkHttpStatus("http://captive.example.com");
+    };
+    const osiCalls = () => stub.matching("ipset");
+
+    // a redirect also publishes a bluetooth control message, which would wait on redis off-box
+    const pclient = require('../../util/redis_manager.js').getPublishClient();
+    const origPublish = pclient.publishAsync;
+    before(() => { pclient.publishAsync = async () => 0; });
+    after(() => { pclient.publishAsync = origPublish; });
+
+    it('should let both address families out of the wan, and DNS to the box, skip OSI on a redirect', async() => {
+      const result = await check("302,http://portal.example.com/", "wlan0");
+      expect(result.statusCode).to.equal(302);
+      expect(osiCalls()).to.eql([
+        "sudo ipset add -! osi_exception_set 0.0.0.0/1,wlan0 timeout 600",
+        "sudo ipset add -! osi_exception_set 128.0.0.0/1,wlan0 timeout 600",
+        "sudo ipset add -! osi_exception_set6 ::/1,wlan0 timeout 600",
+        "sudo ipset add -! osi_exception_set6 8000::/1,wlan0 timeout 600",
+        "sudo ipset add -! osi_dns_exception_knob 0.0.0.0/1 timeout 600",
+        "sudo ipset add -! osi_dns_exception_knob 128.0.0.0/1 timeout 600",
+        "sudo ipset add -! osi_dns_exception_knob6 ::/1 timeout 600",
+        "sudo ipset add -! osi_dns_exception_knob6 8000::/1 timeout 600",
+      ]);
+    });
+
+    it('should apply to a wired wan as well', async() => {
+      await check("302,http://portal.example.com/", "eth0");
+      const wanCalls = osiCalls().filter(c => c.includes("osi_exception_set"));
+      expect(wanCalls).to.have.lengthOf(4);
+      expect(wanCalls.every(c => c.includes(",eth0 "))).to.be.true;
+    });
+
+    it('should drop the exception once the portal is passed', async() => {
+      await check("204,", "wlan0");
+      expect(osiCalls()).to.eql([
+        "sudo ipset del -! osi_exception_set 0.0.0.0/1,wlan0",
+        "sudo ipset del -! osi_exception_set 128.0.0.0/1,wlan0",
+        "sudo ipset del -! osi_exception_set6 ::/1,wlan0",
+        "sudo ipset del -! osi_exception_set6 8000::/1,wlan0",
+        "sudo ipset del -! osi_dns_exception_knob 0.0.0.0/1",
+        "sudo ipset del -! osi_dns_exception_knob 128.0.0.0/1",
+        "sudo ipset del -! osi_dns_exception_knob6 ::/1",
+        "sudo ipset del -! osi_dns_exception_knob6 8000::/1",
+      ]);
+    });
+
+    it('should leave the exception alone when the check got no answer or an error status', async() => {
+      for (const output of [null, "000,", "503,"])
+        await check(output);
+      expect(osiCalls()).to.eql([]);
+    });
+
+    describe('VPN client dns confs', () => {
+      const DNSPlugin = require('../../plugins/dns/dns_plugin.js');
+      const origRemove = DNSPlugin.removeVPNClientDnsConfs;
+      let removals;
+      beforeEach(() => {
+        removals = 0;
+        DNSPlugin.removeVPNClientDnsConfs = async () => { removals++; return []; };
+      });
+      after(() => { DNSPlugin.removeVPNClientDnsConfs = origRemove; });
+
+      it('should remove them on a redirect before firemain has started', async() => {
+        await check("302,http://portal.example.com/", "wlan0", false);
+        expect(removals).to.equal(1);
+      });
+
+      it('should keep them once firemain has started', async() => {
+        await check("302,http://portal.example.com/", "wlan0", true);
+        expect(removals).to.equal(0);
+      });
+
+      it('should keep them when there is no portal', async() => {
+        await check("204,", "wlan0", false);
+        expect(removals).to.equal(0);
+      });
+    });
+
+    it('should still return the result and try every entry when ipset fails', async() => {
+      stub.reset();
+      stub.outputFor("curl ", "302,http://portal.example.com/");
+      stub.failOn("ipset");
+      const plugin = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true});
+      plugin.isWAN = () => true;
+      plugin._isFireMainStarted = async () => true;
+      plugin.getDNSResult = async () => "192.0.2.10";
+      const result = await plugin.checkHttpStatus("http://captive.example.com");
+      expect(result.statusCode).to.equal(302);
+      expect(osiCalls()).to.have.lengthOf(8);
+    });
+  });
+
   describe('Test interface base sys opts', function(){
     // a model of the sysfs symlinks around bond0, enough for realpath to lead out of its directory
     const links = {
