@@ -49,6 +49,7 @@ const T_OP_COMMIT = "commit";
 const T_OP_REVERT = "revert";
 const validTransactionOps = [T_OP_APPEND, T_OP_COMMIT, T_OP_REVERT];
 const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config in 2 minutes
+const T_REVERT_TIMEOUT_MAX_SEC = 1200; // non-transaction changes are rejected while a transaction is open
 
 
 router.get('/active', async (req, res, next) => {
@@ -261,10 +262,18 @@ router.post('/set',
       delete newConfig.transID;
       const ignoreNcid = newConfig.ignoreNcid || false;
       delete newConfig.ignoreNcid;
+      const transactionTimeout = newConfig.transactionTimeout;
+      delete newConfig.transactionTimeout;
       if (transactionOp && !validTransactionOps.includes(transactionOp)) {
         const errMsg = `Unrecognized transactionOp in config: ${transactionOp}`;
         log.error(errMsg);
         res.status(400).json({errors:[errMsg]});
+        return;
+      }
+      if (transactionTimeout !== undefined && !(typeof transactionTimeout === "number" && util.toBoundedInt(transactionTimeout, 1, T_REVERT_TIMEOUT_MAX_SEC) !== null)) {
+        const errMsg = `Invalid transactionTimeout: ${JSON.stringify(transactionTimeout)}, must be an integer in [1, ${T_REVERT_TIMEOUT_MAX_SEC}] seconds`;
+        log.error(errMsg);
+        res.status(400).json({errors: [errMsg]});
         return;
       }
       if (inTransaction && !validTransactionOps.includes(transactionOp)) {
@@ -336,7 +345,8 @@ router.post('/set',
           } else {
             log.info("New config is applied with no error");
             if (transactionOp === T_OP_APPEND) {
-              log.info("in transaction context now");
+              const revertTimeout = transactionTimeout !== undefined ? transactionTimeout * 1000 : T_REVERT_TIMEOUT;
+              log.info(`in transaction context now, revert in ${revertTimeout / 1000} seconds unless committed`);
               inTransaction = true;
               currentTransID = transID;
               // create or extend the timeout task
@@ -356,7 +366,7 @@ router.post('/set',
                 transactionTask = null;
                 inTransaction = false;
                 currentTransID = null;
-              }, T_REVERT_TIMEOUT);
+              }, revertTimeout);
             }
             newConfig.ncid = util.generateUUID();
             log.info("New ncid generated", newConfig.ncid);

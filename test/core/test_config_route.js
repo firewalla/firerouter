@@ -221,4 +221,110 @@ describe('Test config service routes', function() {
       expect(validateCalls[0]).to.not.exist;
     });
   });
+
+  describe('transactionTimeout', function() {
+    const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
+      'saveConfig', 'getActiveConfig'];
+    const originals = {};
+    const originalSetTimeout = global.setTimeout;
+    const originalClearTimeout = global.clearTimeout;
+    let timers, validated, applied, saved, store;
+
+    beforeEach(() => {
+      for (const m of methods)
+        originals[m] = ncm[m];
+      timers = [];
+      validated = [];
+      applied = [];
+      saved = [];
+      // persisted config under false, transaction config under true
+      store = { false: { interface: {}, persisted: true }, true: null };
+      ncm.acquireConfigRWLock = async (callback) => callback();
+      ncm.validateConfig = async (config) => { validated.push(JSON.parse(JSON.stringify(config))); return []; };
+      ncm.validateNcidOrReqId = async () => [];
+      ncm.tryApplyConfig = async (config) => { applied.push(JSON.parse(JSON.stringify(config))); return []; };
+      ncm.saveConfig = async (config, inTransaction) => {
+        const copy = JSON.parse(JSON.stringify(config));
+        saved.push({ config: copy, inTransaction });
+        store[inTransaction] = copy;
+      };
+      ncm.getActiveConfig = async (inTransaction) =>
+        JSON.parse(JSON.stringify(store[inTransaction] || store[false]));
+      global.setTimeout = (fn, ms) => { timers.push(ms); return { fake: true }; };
+      global.clearTimeout = () => {};
+    });
+
+    afterEach(() => {
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+      for (const m of methods)
+        ncm[m] = originals[m];
+    });
+
+    const post = async (body) => {
+      const res = createResponse();
+      await getHandler('/set')({ body, url: '/set' }, res, () => {});
+      return res;
+    };
+
+    const append = (extra) => post(Object.assign({ interface: {}, transactionOp: 'append', transID: 't1' }, extra));
+    const revert = () => post({ transactionOp: 'revert', transID: 't1' });
+
+    const hasTimeoutKey = (configs) => configs.some((c) => Object.prototype.hasOwnProperty.call(c, 'transactionTimeout'));
+
+    it('should arm the revert timer with transactionTimeout and keep it out of the config', async () => {
+      const res = await append({ transactionTimeout: 30 });
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([30000]);
+      expect(hasTimeoutKey(validated)).to.equal(false);
+      expect(hasTimeoutKey(applied)).to.equal(false);
+      expect(hasTimeoutKey(saved.map((s) => s.config))).to.equal(false);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should arm the revert timer with 120 s when transactionTimeout is absent', async () => {
+      const res = await append({});
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([120000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should re-arm with 120 s on an append without transactionTimeout after one with it', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([30000, 120000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should accept the upper bound of 1200 s', async () => {
+      const res = await append({ transactionTimeout: 1200 });
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([1200000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    for (const value of [0, -5, 1201, 1.5, '120', null]) {
+      it(`should reject transactionTimeout ${JSON.stringify(value)} without applying or opening a transaction`, async () => {
+        const res = await append({ transactionTimeout: value });
+        expect(res.statusCalls).to.deep.equal([400]);
+        expect(res.jsonCalls[0].errors[0]).to.match(/^Invalid transactionTimeout/);
+        expect(applied).to.have.length(0);
+        expect(saved).to.have.length(0);
+        expect(timers).to.have.length(0);
+        const commit = await post({ transactionOp: 'commit', transID: 't1' });
+        expect(commit.statusCalls).to.deep.equal([400]);
+        expect(commit.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+      });
+    }
+
+    it('should commit a config without transactionTimeout', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      const res = await post({ transactionOp: 'commit', transID: 't1' });
+      expect(res.statusCalls).to.deep.equal([200]);
+      const committed = saved[saved.length - 1];
+      expect(committed.inTransaction).to.equal(false);
+      expect(committed.config).to.not.have.property('transactionTimeout');
+      expect(committed.config.interface).to.deep.equal({});
+    });
+  });
 });
