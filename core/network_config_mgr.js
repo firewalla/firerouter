@@ -318,7 +318,7 @@ class NetworkConfigManager {
           }
           // only now that the network is set up, as preparing may disconnect the current uplink
           const bssid = params.bssid || (selectedNetwork.bssid && selectedNetwork.bssid !== "any" ? selectedNetwork.bssid : null);
-          const disconnected = await platform.prepareSelectWifi(intf, ssid, bssid).catch((err) => {
+          const disconnected = await platform.prepareSelectWifi(intf, ssid, bssid, selectedNetwork.id).catch((err) => {
             log.error(`Failed to prepare selecting ${ssid} on ${intf}`, err.message);
             return false;
           });

@@ -63,6 +63,9 @@ const UPLINK_PIN_TIMEOUT = 15000;
 const HT_WIDTH_FLAGS_RE = /\[(HT40[+-]|SHORT-GI-40)\]/g;
 // a 5G BSS is held to only if a scan saw it this recently
 const UPLINK_PIN_SCAN_MAX_AGE = 120000;
+// the 5G AP is stopped and a switch held for a DFS uplink BSS a scan saw this recently, the age the app's wlan list is served at
+// while the STA is connected
+const DFS_HOLD_SCAN_MAX_AGE = 300000;
 
 // hostapd keys that set the AP's channel and width
 const HOSTAPD_CHANNEL_KEYS = ["channel", "chanlist", "acs_num_scans", "acs_exclude_dfs", "op_class",
@@ -88,6 +91,8 @@ class OrangePlatform extends Platform {
       attemptedSSIDs: new Set(),
     }
     this.apPause = {};
+    // per band, where the AP ran before a silence period stopped it
+    this._pausedChandef = {};
     // bands whose AP interfaces were deleted or recreated since hostapd last started
     this.apIntfReset = {};
     // per band, while a config sync runs: the channel the running AP is already on, as its config only catches up with it
@@ -853,14 +858,16 @@ class OrangePlatform extends Platform {
           return;
         }
         // the kept keys are the channel hostapd runs on, a running config that is ACS has other ones for the same channel
+        const primaryLine = bssConfigs.find(l => l.startsWith("interface="));
         if (keptSTAChannel && !this.apIntfReset[band] && _.isEqual(this._withoutChannelKeys(bssConfigs), this._withoutChannelKeys(runningConfigs))
-          && await this._areAPsBridged(bssConfigs)) {
+          && primaryLine && await this._getChandef(primaryLine.substring("interface=".length)) && await this._areAPsBridged(bssConfigs)) {
           log.info(`Updated hostapd config on band ${band}, only its channel differed from the running one, skip restarting it`);
           return;
         }
         if (keptSTAChannel)
           log.info(`Kept the running channel on band ${band} but restarting hostapd:`, await this._keptRestartReason(band, bssConfigs, runningConfigs));
         delete this.apIntfReset[band];
+        delete this._pausedChandef[band];
         log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
         await execFile("sudo", ["systemctl", "restart", `firerouter_hostapd@band_${band}`]).catch((err) => {});
         const primary = bssConfigs.find(line => line.startsWith("interface="));
@@ -871,6 +878,18 @@ class OrangePlatform extends Platform {
       });
     }, 2000);
     hostapdRestartTasks[band] = task;
+  }
+
+  // whether the AP can start on the chandef without a CAC
+  async _isChandefUsableNow(band, chandef) {
+    if (band === BAND_24G)
+      return true;
+    return this._isRangeCACFree(await this._getChannelStates(), chandef.center1 - chandef.width / 2 + 10, chandef.width);
+  }
+
+  // whether every 20 MHz channel from the one at freq over width needs no CAC: not a DFS channel, or one whose CAC is done
+  _isRangeCACFree(states, freq, width) {
+    return _.range(freq, freq + width, 20).every(f => states.hasOwnProperty(f) && (states[f] === null || states[f] === "available"));
   }
 
   _hasWifiWAN() {
@@ -976,11 +995,16 @@ class OrangePlatform extends Platform {
     const primary = Object.keys(sections).find(h => h.startsWith("interface="));
     if (!primary || !running[primary])
       return null;
-    const live = await this._getChandef(primary.substring("interface=".length));
-    if (!live)
-      return null;
+    let live = await this._getChandef(primary.substring("interface=".length));
     const configured = Number(sections[primary].channel) || 0;
     const sta = await this._getChandef(this.getWifiClientInterface());
+    // an AP stopped for a silence period the STA ended on another band comes back where it ran, if that needs no CAC, rather
+    // than on an ACS pick that may need a full one
+    if (!live && !configured && !(sta && (sta.freq >= 5000 ? BAND_5G : BAND_24G) === band) && this._pausedChandef[band]
+      && await this._isChandefUsableNow(band, this._pausedChandef[band]))
+      live = this._pausedChandef[band];
+    if (!live)
+      return null;
     if (sta && (sta.freq >= 5000 ? BAND_5G : BAND_24G) === band) {
       // a width other than the STA's is left to the sync after the STA connected, which widens or restarts the AP
       if (configured === sta.channel || live.freq !== sta.freq)
@@ -1028,7 +1052,10 @@ class OrangePlatform extends Platform {
   }
 
   // called with LOCK_AP_STATE_AUTOMATA held
-  _enterSilence(band) {
+  // chandef: where the AP ran, to come back there if the STA does not join this band
+  _enterSilence(band, chandef) {
+    if (chandef)
+      this._pausedChandef[band] = chandef;
     const stateAutomata = this.apStateAutomata.bands[band];
     stateAutomata.state = STATE_AP_SILENCE;
     stateAutomata.silenceStartTs = Date.now();
@@ -1089,12 +1116,11 @@ class OrangePlatform extends Platform {
     if (band === BAND_24G)
       return [String(freq), "ht", "he"];
     const states = await this._getChannelStates();
-    const noCAC = (f) => states.hasOwnProperty(f) && (states[f] === null || states[f] === "available");
     // 20 MHz channels are aligned to 5180 up to 144 and to 5745 from 149 on, e.g. 5180-5240 is the 80 MHz block of 36-48
     const base = freq >= 5745 ? 5745 : 5180;
     for (const width of [80, 40, 20].filter(w => w <= Math.min(maxWidth || 20, 80))) {
       const blockStart = freq - ((freq - base) % width);
-      if (!_.range(blockStart, blockStart + width, 20).every(noCAC))
+      if (!this._isRangeCACFree(states, blockStart, width))
         continue;
       if (width === 20)
         return [String(freq), "ht", "vht", "he"];
@@ -1367,7 +1393,7 @@ class OrangePlatform extends Platform {
                 if (switched === null)
                   return;
                 log.info(`${LOG_TAG_STA_AP} AP band ${band} cannot switch to channel ${channel}, entering silence period`);
-                this._enterSilence(band);
+                this._enterSilence(band, apChandef);
                 break;
               }
               for (const key of Object.keys(hostapds)) {
@@ -1571,11 +1597,58 @@ class OrangePlatform extends Platform {
     }
   }
 
-  async prepareSelectWifi(intf, ssid, bssid) {
-    return this._switchAPChannelForUplink(ssid, bssid).catch((err) => {
+  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+    delete this._silencedForUplink;
+    // the frequencies the network is limited to, the AP is prepared only for a BSS the STA may join
+    let scanFreq = null;
+    if (networkId !== undefined && networkId !== null)
+      scanFreq = await execFile("sudo", [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf,
+        "get_network", String(networkId), "scan_freq"]).then(res => res.stdout.trim()).catch(() => null);
+    const disconnected = await this._switchAPChannelForUplink(ssid, bssid, {}, scanFreq).catch((err) => {
       log.error(`${LOG_TAG_STA_AP} Failed to switch AP channel for uplink ${ssid}`, err.message);
       return false;
     });
+    const silenced = this._silencedForUplink;
+    delete this._silencedForUplink;
+    if (!bssid && silenced && silenced.ssid === ssid && networkId !== undefined && networkId !== null)
+      await this._pinRunningUplink(intf, ssid, String(networkId), silenced.bss).catch((err) => {
+        log.warn(`${LOG_TAG_STA_AP} Skip holding uplink ${ssid} to its 5G BSS`, err.message);
+      });
+    return disconnected;
+  }
+
+  // a release still rewriting the config file would overwrite a hold written after it
+  async _waitUplinkPinReleased() {
+    await this._releaseUplinkPin();
+    await this._uplinkPinRelease;
+    await Promise.resolve(this._uplinkPinFileWrite).catch(() => {});
+  }
+
+  // the switch selects a network wpa_supplicant already runs, saved or added for the switch, so it is held to the BSS at
+  // runtime, released like a held first join
+  async _pinRunningUplink(intf, ssid, id, bss) {
+    await this._waitUplinkPinReleased();
+    const wpaCli = ["sudo", await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf];
+    const get = (key) => execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", id, key]).then(res => res.stdout.trim()).catch(() => "");
+    // a network already held to a BSS or channels is left as it is
+    if (/^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(await get("bssid")) || /^[0-9]/.test(await get("scan_freq")))
+      return;
+    // registered first, so a failure half way is released like the hold itself
+    this._uplinkPin = {intf, id, ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
+    // wpa_cli exits 0 when wpa_supplicant replies FAIL
+    const set = async (key, value) => {
+      const reply = (await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, key, value])).stdout.trim();
+      if (reply !== "OK")
+        throw new Error(`set_network ${id} ${key}: ${reply || "no reply"}`);
+    };
+    try {
+      await set("bssid", bss.bssid.toLowerCase());
+      await set("scan_freq", String(bss.freq));
+    } catch (err) {
+      await this._releaseUplinkPin();
+      throw err;
+    }
+    log.info(`${LOG_TAG_STA_AP} Holding the switch to uplink ${ssid} to its 5G BSS ${bss.bssid} at ${bss.freq}`);
   }
 
   // a network the config adds or changes is the uplink the app switches to, wpa_supplicant may join it before the switch request arrives
@@ -1584,7 +1657,7 @@ class OrangePlatform extends Platform {
     if (intf !== this.getWifiClientInterface() || !network || !network.ssid)
       return;
     // a silence period ending may hold the AP state lock while it waits for this config apply
-    await this._switchAPChannelForUplink(network.ssid, network.bssid, {timeout: 3000}).catch((err) => {
+    await this._switchAPChannelForUplink(network.ssid, network.bssid, {timeout: 3000}, network.scan_freq).catch((err) => {
       log.warn(`${LOG_TAG_STA_AP} Skip preparing the AP for uplink ${network.ssid}`, err.message);
     });
     await this._pinUplinkBSS(intf, network).catch((err) => {
@@ -1596,10 +1669,7 @@ class OrangePlatform extends Platform {
   // to the 5G BSS the app's scan found, scanning only its channel, in the config file it starts with. The hold is released
   // once connected, or after UPLINK_PIN_TIMEOUT for any BSS of the uplink to be joined
   async _pinUplinkBSS(intf, network) {
-    // a release still rewriting the config file would overwrite the hold written below
-    await this._releaseUplinkPin();
-    await this._uplinkPinRelease;
-    await Promise.resolve(this._uplinkPinFileWrite).catch(() => {});
+    await this._waitUplinkPinReleased();
     // a network the config already holds to a BSS or channels is left as it is
     if (network.bssid || network.scan_freq)
       return;
@@ -1738,6 +1808,16 @@ class OrangePlatform extends Platform {
     return bsses.filter(wanted);
   }
 
+  // frequencies of a scan_freq value, e.g. "5180 5200" from wpa_cli or [2412, 2432] from the config, null if it is not set.
+  // wpa_cli replies FAIL for an unset one
+  _parseScanFreq(value) {
+    const text = value === undefined || value === null ? "" : _.flattenDeep([value]).join(" ").trim();
+    if (!/^[0-9]/.test(text))
+      return null;
+    const freqs = text.split(/[\s,]+/).map(Number).filter(f => f > 0);
+    return freqs.length ? freqs : null;
+  }
+
   // 5G preferred while its signal is usable
   _pickUplinkBSS(bsses) {
     return _.maxBy(bsses.filter(bss => bss.freq >= 5000 && bss.signal >= -75), "signal") || _.maxBy(bsses, "signal") || null;
@@ -1745,8 +1825,11 @@ class OrangePlatform extends Platform {
 
   // move the AP to the uplink's channel before the STA tries it, so the first authentication is not rejected.
   // true if the current uplink had to be disconnected for it
-  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}) {
-    const bsses = await this._getUplinkBSSes(ssid, bssid);
+  // scanFreq: the network's scan_freq, if any, the frequencies it is limited to
+  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}, scanFreq = null) {
+    const freqs = this._parseScanFreq(scanFreq);
+    const allowed = (bss) => !freqs || freqs.includes(bss.freq);
+    const bsses = (await this._getUplinkBSSes(ssid, bssid)).filter(allowed);
     // after a failed attempt the STA moves on to a BSS on another channel, the AP cannot follow it with a channel switch
     const channels5G = _.uniq(bsses.filter(bss => bss.freq >= 5000).map(bss => bss.freq));
     if (channels5G.length > 1) {
@@ -1761,7 +1844,8 @@ class OrangePlatform extends Platform {
           stateAutomata.silenceEndTs = Math.max(stateAutomata.silenceEndTs || 0, Date.now() + 45000);
         } else {
           log.info(`${LOG_TAG_STA_AP} Uplink ${ssid} is on 5G channels ${channels}, entering silence period on band ${BAND_5G}`);
-          this._enterSilence(BAND_5G);
+          const apIntf = await this._getPrimaryAPInterface(BAND_5G);
+          this._enterSilence(BAND_5G, apIntf && await this._getChandef(apIntf));
         }
         // the scheduled stop waits for a running config apply, the STA tries the uplink right after this returns
         await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${BAND_5G}`]).catch((err) => {});
@@ -1774,12 +1858,33 @@ class OrangePlatform extends Platform {
       return false;
     }
     const band = bss.freq >= 5000 ? BAND_5G : BAND_24G;
+    // the AP is stopped and the STA held for a 5G BSS only if a recent scan still saw it, a departed one would cost the hold timeout.
+    // Otherwise the first attempt decides as before the switch
+    const fresh = band === BAND_5G && (await this._getUplinkBSSes(ssid, bssid, DFS_HOLD_SCAN_MAX_AGE)).some(b => b.bssid === bss.bssid && allowed(b));
     let disconnected = false;
     await lock.acquire(LOCK_AP_STATE_AUTOMATA, async () => {
-      if (this.apStateAutomata.bands[band].state !== STATE_NORMAL)
+      const stateAutomata = this.apStateAutomata.bands[band];
+      // a switch within a silence period, e.g. right after another one to a DFS uplink, finds the 5G AP stopped already, the STA
+      // is held to the 5G BSS all the same
+      if (stateAutomata.state === STATE_AP_SILENCE && band === BAND_5G && fresh) {
+        log.info(`${LOG_TAG_STA_AP} AP band ${band} is in a silence period, keeping it for uplink ${ssid} at ${bss.freq}`);
+        stateAutomata.silenceEndTs = Math.max(stateAutomata.silenceEndTs || 0, Date.now() + 45000);
+        this._silencedForUplink = {ssid, bss};
+        return;
+      }
+      if (stateAutomata.state !== STATE_NORMAL)
         return;
       const apIntf = await this._getPrimaryAPInterface(band);
       const apChandef = apIntf && await this._getChandef(apIntf);
+      // a configured 5G AP that is not running, e.g. while its deferred restart waits, would come back on its own channel during the
+      // join: it is held off and the STA held to the 5G BSS, the AP then comes back on the STA's channel
+      if (apIntf && !apChandef && band === BAND_5G && fresh) {
+        log.info(`${LOG_TAG_STA_AP} AP band ${band} is not running, entering silence period for uplink ${ssid} at ${bss.freq}`);
+        this._enterSilence(BAND_5G, null);
+        await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${BAND_5G}`]).catch((err) => {});
+        this._silencedForUplink = {ssid, bss};
+        return;
+      }
       if (!apChandef || apChandef.freq === bss.freq)
         return;
       // the old uplink holds the radio on its channel, the switch below would stop the AP
@@ -1793,6 +1898,15 @@ class OrangePlatform extends Platform {
       }
       const switched = await this._switchAPChannel(band, apIntf, bss.freq, apChandef.width);
       log.info(`${LOG_TAG_STA_AP} AP band ${band} ${switched ? "switched" : "not switched"} to ${bss.freq} ahead of uplink ${ssid}`);
+      // the uplink's 5G is preferred over keeping the 5G AP up: tried as is, the STA's first attempt is rejected and it joins
+      // the uplink's 2.4G, while the AP stops anyway. The AP is stopped now, the STA is held to the 5G BSS, and the AP comes
+      // back on the STA's channel, its CAC skipped there
+      if (switched === false && band === BAND_5G && fresh) {
+        log.info(`${LOG_TAG_STA_AP} AP band ${band} cannot follow uplink ${ssid} to ${bss.freq}, entering silence period for it`);
+        this._enterSilence(BAND_5G, apChandef);
+        await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${BAND_5G}`]).catch((err) => {});
+        this._silencedForUplink = {ssid, bss};
+      }
     }, lockOpts);
     return disconnected;
   }
