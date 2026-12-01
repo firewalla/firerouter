@@ -52,6 +52,11 @@ const BAND_24G = "2.4g";
 const BAND_5G = "5g";
 
 const LOG_TAG_STA_AP = "[STA_AP]";
+// an SSID whose attempt held off the AP is not held off for again until this long after, doubling with each attempt up to
+// the max, which is short while no other WAN is ready: the box is offline then, and a stuck uplink costs more than the AP
+const ATTEMPT_BACKOFF_BASE = 120000;
+const ATTEMPT_BACKOFF_MAX_OFFLINE = 120000;
+const ATTEMPT_BACKOFF_MAX = 1800000;
 
 let errCounter = 0;
 const maxErrCounter = 100; // do not try to set mac address again if too many errors.
@@ -83,13 +88,13 @@ class OrangePlatform extends Platform {
       state: STATE_NORMAL,
       silenceStartTs: null,
       silenceEndTs: null,
-      attemptedSSIDs: new Set(),
+      attemptedSSIDs: new Map(),
     };
     this.apStateAutomata.bands[BAND_5G] = {
       state: STATE_NORMAL,
       silenceStartTs: null,
       silenceEndTs: null,
-      attemptedSSIDs: new Set(),
+      attemptedSSIDs: new Map(),
     }
     this.apPause = {};
     // per band, where the AP ran before a silence period stopped it
@@ -1075,6 +1080,26 @@ class OrangePlatform extends Platform {
   }
 
   // the interface= line of the merged hostapd config is the one hostapd_cli controls the band through
+  // an SSID whose attempt holds the AP off, counted once per silence period, the attempt that started it included
+  _recordAttempt(stateAutomata, ssid) {
+    const attempted = stateAutomata.attemptedSSIDs.get(`${ssid}`);
+    if (attempted && attempted.ts >= (stateAutomata.silenceStartTs || 0))
+      return attempted;
+    const record = {ts: Date.now(), count: attempted ? attempted.count + 1 : 1};
+    stateAutomata.attemptedSSIDs.set(`${ssid}`, record);
+    return record;
+  }
+
+  // how long after its last attempt an SSID that has not connected is not held off for again
+  _attemptBackoff(count) {
+    const pl = require('../../plugins/plugin_loader.js');
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    const otherWANs = ((routingPlugin && routingPlugin.getActiveWANPlugins && routingPlugin.getActiveWANPlugins()) || [])
+      .filter(p => p && p.name !== this.getWifiClientInterface());
+    const max = otherWANs.length > 0 ? ATTEMPT_BACKOFF_MAX : ATTEMPT_BACKOFF_MAX_OFFLINE;
+    return Math.min(ATTEMPT_BACKOFF_BASE * Math.pow(2, Math.max(count - 1, 0)), max);
+  }
+
   async _getPrimaryAPInterface(band) {
     const content = await fsp.readFile(`${r.getUserConfigFolder()}/hostapd/band_${band}.conf`, {encoding: 'utf8'}).catch(() => "");
     const match = content.match(/^interface=(\S+)$/m);
@@ -1355,12 +1380,13 @@ class OrangePlatform extends Platform {
           const stateAutomata = this.apStateAutomata.bands[band];
           switch (stateAutomata.state) {
             case STATE_AP_SILENCE: {
-              if (!stateAutomata.attemptedSSIDs.has(`${ssid}`)) {
-                // extend silence period by 30 seconds for each new SSID authentication attempt
+              const attempted = this._recordAttempt(stateAutomata, ssid);
+              if (attempted.extendedFor !== stateAutomata.silenceStartTs) {
+                // extend silence period once per silence period for each SSID authentication attempt
                 log.info(`${LOG_TAG_STA_AP} Extending silence period on band ${band} by 45 seconds for SSID ${ssid} authentication attempt`);
                 stateAutomata.silenceEndTs = Date.now() + 45000;
+                attempted.extendedFor = stateAutomata.silenceStartTs;
               }
-              stateAutomata.attemptedSSIDs.add(`${ssid}`);
               break;
             }
             case STATE_NORMAL: {
@@ -1369,7 +1395,10 @@ class OrangePlatform extends Platform {
               if (_.isEmpty(hostapds)) {
                 return;
               }
-              if (stateAutomata.attemptedSSIDs.has(`${ssid}`)) {
+              const attempted = stateAutomata.attemptedSSIDs.get(`${ssid}`);
+              // an attempt only clears on a connection, an uplink that comes back, e.g. on another channel, needs the AP held off
+              // for it again after the backoff
+              if (attempted && Date.now() - attempted.ts < this._attemptBackoff(attempted.count)) {
                 log.info(`${LOG_TAG_STA_AP} SSID ${ssid} has been attempted on band ${band} before, skip it to avoid consecutive failed attempts`);
                 return;
               }
@@ -1395,6 +1424,7 @@ class OrangePlatform extends Platform {
                   return;
                 log.info(`${LOG_TAG_STA_AP} AP band ${band} cannot switch to channel ${channel}, entering silence period`);
                 this._enterSilence(band, apChandef);
+                this._recordAttempt(stateAutomata, ssid);
                 break;
               }
               for (const key of Object.keys(hostapds)) {
@@ -1407,6 +1437,7 @@ class OrangePlatform extends Platform {
               }
               log.info(`${LOG_TAG_STA_AP} AP band ${band} is not configured on the same channel ${channel} as SSID ${ssid}, entering silence period`);
               this._enterSilence(band);
+              this._recordAttempt(stateAutomata, ssid);
               break;
             }
           }
