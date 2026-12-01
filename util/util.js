@@ -388,7 +388,16 @@ function findControlChar(obj, path = "") {
   return null;
 }
 
+// written to a temp file and renamed, so a reader never sees the file missing or half written
+async function writeFileAtomic(path, content) {
+  const fsp = require('fs').promises;
+  const tmpPath = `${path}.tmp`;
+  await fsp.writeFile(tmpPath, content);
+  await fsp.rename(tmpPath, path);
+}
+
 module.exports = {
+  writeFileAtomic: writeFileAtomic,
   extend: extend,
   delay: delay,
   wrapIptables: wrapIptables,
