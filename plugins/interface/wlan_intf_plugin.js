@@ -588,6 +588,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   onEvent(e) {
     super.onEvent(e);
     const eventType = event.getEventType(e);
+    // when this WAN last got a new address, for the check after a switch of its uplink
+    if (eventType === event.EVENT_IP_CHANGE && _.get(event.getEventPayload(e), "intf") === this.name)
+      this.ipChangeTs = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);

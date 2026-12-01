@@ -354,4 +354,15 @@ describe('Test wlan interface plugin', function() {
       expect(ssids(plugin)).to.eql(["venue"]);
     });
   });
+
+  describe('address change for the check after a switch', function() {
+    it('should note when its own address changed, not another interface\'s', () => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'lan'}, enabled: true});
+      plugin.onEvent(event.buildEvent(event.EVENT_IP_CHANGE, {intf: "eth1"}));
+      expect(plugin.ipChangeTs).to.equal(undefined);
+      const before = Date.now();
+      plugin.onEvent(event.buildEvent(event.EVENT_IP_CHANGE, {intf: "wlan0"}));
+      expect(plugin.ipChangeTs).to.be.at.least(before);
+    });
+  });
 });

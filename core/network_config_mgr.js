@@ -227,6 +227,11 @@ class NetworkConfigManager {
           if (isCurrentSsid && state === true) {
             log.info(`WPA state is already complete on current SSID ${ssid}, no need to switch`);
             await finish([]);
+            // e.g. joined while the config that added it was applied
+            if (!testOnly)
+              this._checkSwitchedWan(intf, 0).catch((err) => {
+                log.warn(`Failed to check the WAN switched to ${ssid} on ${intf}`, err.message);
+              });
             return;
           }
           await platform.prepareSwitchWifi();
@@ -342,7 +347,7 @@ class NetworkConfigManager {
               if (!testOnly) {
                 log.info(`WPA state complete on new SSID ${ssid}, enabling other networks`);
                 await finish([], () => enableOthers(selectedNetwork.id));
-                this._checkSwitchedWan(intf).catch((err) => {
+                this._checkSwitchedWan(intf, t1 * 1000).catch((err) => {
                   log.warn(`Failed to check the WAN switched to ${ssid} on ${intf}`, err.message);
                 });
                 return;
@@ -427,15 +432,20 @@ class NetworkConfigManager {
   }
 
   // a WAN that switched uplink and is not ready waits for the periodic check, up to 20s apart and skipped while a config is
-  // applied. A live check as soon as it has an address lets routing take it at once, its result propagates like a manual one
-  async _checkSwitchedWan(intf) {
+  // applied. A live check as soon as it has the lease of the new uplink lets routing take it at once, its result propagates
+  // like a manual one. The address of the old uplink stays until that lease replaces it, a lease with the same address
+  // changes nothing and the check runs after the wait. since: when the switch selected the uplink, 0 if it had joined already
+  async _checkSwitchedWan(intf, since) {
     const pluginLoader = require('../plugins/plugin_loader.js');
     const intfPlugin = pluginLoader.getPluginInstance("interface", intf);
     if (!intfPlugin || intfPlugin.isReady())
       return;
-    for (let i = 0; i < 20 && _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)); i++)
+    // a static IPv4 address raises no address change
+    const awaitingLease = async () => (Boolean(_.get(intfPlugin, "networkConfig.dhcp")) && (intfPlugin.ipChangeTs || 0) < since)
+      || Boolean(intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false));
+    for (let i = 0; i < 20 && await awaitingLease(); i++)
       await util.delay(1000);
-    if (intfPlugin.isReady())
+    if (intfPlugin.isReady() || _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)))
       return;
     log.info(`Checking the WAN connectivity of ${intf} after it switched uplink`);
     await this.checkWanConnectivity(intf);
