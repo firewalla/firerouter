@@ -49,6 +49,8 @@ class WireguardInterfacePlugin extends InterfaceBasePlugin {
   }
 
   isFlushNeeded(newConfig) {
+    if (this._isRebindOnly(newConfig))
+      return false;
     if (this.name === "wg_ap") {
       const c1 = _.pick(this.networkConfig, Object.keys(this.networkConfig).filter(k => k !== "peers" && k !== "extra"));
       const c2 = _.pick(newConfig, Object.keys(newConfig).filter(k => k !== "peers" && k !== "extra"));
@@ -58,6 +60,7 @@ class WireguardInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async flush() {
+    delete this._appliedConfig;
     await super.flush();
     await execFile("sudo", ["ip", "link", "set", this.name, "down"]).catch((err) => {});
     await execFile("sudo", ["ip", "link", "del", "dev", this.name]).catch((err) => {});
@@ -71,6 +74,53 @@ class WireguardInterfacePlugin extends InterfaceBasePlugin {
     }
     await this._resetBindIntfRule().catch((err) => {});
     this._disposeAutomata();
+  }
+
+  // the WAN the tunnel's own packets go out of: the configured bindIntf, else the active WAN, else the primary one
+  _getBindIntf() {
+    if (_.has(this.networkConfig, "bindIntf"))
+      return this.networkConfig.bindIntf || null;
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    if (!routingPlugin)
+      return null;
+    this.subscribeChangeFrom(routingPlugin);
+    const wanIntfPlugins = routingPlugin.getActiveWANPlugins();
+    if (_.isArray(wanIntfPlugins) && !_.isEmpty(wanIntfPlugins))
+      return wanIntfPlugins[0].name;
+    const wanIntfPlugin = routingPlugin.getPrimaryWANPlugin();
+    return (wanIntfPlugin && wanIntfPlugin.name) || null;
+  }
+
+  // add specific routing for wireguard outgoing packets, a rule left by a previous bind has to be reset first
+  async _bindToWAN(rtid) {
+    const bindIntf = this._getBindIntf();
+    if (bindIntf) {
+      this.log.info(`${this.wireguardType} ${this.name} will bind to WAN ${bindIntf}`);
+      await routing.createPolicyRoutingRule("all", "lo", `${bindIntf}_default`, bindIntfRulePriority, `${rtid}/${routing.MASK_REG}`, 4).catch((err) => { });
+      await routing.createPolicyRoutingRule("all", "lo", `${bindIntf}_default`, bindIntfRulePriority, `${rtid}/${routing.MASK_REG}`, 6).catch((err) => { });
+    }
+    // if bindIntf is null, no need to bind it to any wan interface
+    this._bindIntf = bindIntf;
+  }
+
+  // a reapply only because routing changed, e.g. a WAN was added or switched, needs nothing but the bind rule: the tunnel keeps
+  // its interface, peers and clients. The mesh automata of an autonomous interface was started with the bind and is rebuilt
+  _isRebindOnly(newConfig) {
+    return Boolean(this._appliedConfig) && _.isEqual(this._appliedConfig, newConfig) && !_.has(newConfig, "bindIntf") && !newConfig.autonomous;
+  }
+
+  async apply() {
+    if (this._isRebindOnly(this.networkConfig) && await this.isInterfacePresent()) {
+      const bindIntf = this._getBindIntf();
+      if (bindIntf !== this._bindIntf) {
+        await this._resetBindIntfRule().catch((err) => {});
+        await this._bindToWAN(await routing.createCustomizedRoutingTable(`${this.name}_local`));
+      }
+      return;
+    }
+    delete this._appliedConfig;
+    await super.apply();
+    this._appliedConfig = JSON.parse(JSON.stringify(this.networkConfig));
   }
 
   _disposeAutomata() {
@@ -232,31 +282,7 @@ class WireguardInterfacePlugin extends InterfaceBasePlugin {
     }
 
     await this._resetBindIntfRule().catch((err) => {});
-    // add specific routing for wireguard outgoing packets
-    let bindIntf = this.networkConfig.bindIntf || null;
-    // try to find active interface as bindIntf if it is unspecified in config
-    if (!_.has(this.networkConfig, "bindIntf")) {
-      const routingPlugin = pl.getPluginInstance("routing", "global");
-      if (routingPlugin) {
-        this.subscribeChangeFrom(routingPlugin);
-        const wanIntfPlugins = routingPlugin.getActiveWANPlugins();
-        if (_.isArray(wanIntfPlugins) && !_.isEmpty(wanIntfPlugins)) {
-          bindIntf = wanIntfPlugins[0].name;
-        } else {
-          const wanIntfPlugin = routingPlugin.getPrimaryWANPlugin();
-          bindIntf = wanIntfPlugin && wanIntfPlugin.name;
-        }
-      }
-    }
-    if (bindIntf) {
-      this.log.info(`${this.wireguardType} ${this.name} will bind to WAN ${bindIntf}`);
-      await routing.createPolicyRoutingRule("all", "lo", `${bindIntf}_default`, bindIntfRulePriority, `${rtid}/${routing.MASK_REG}`, 4).catch((err) => { });
-      await routing.createPolicyRoutingRule("all", "lo", `${bindIntf}_default`, bindIntfRulePriority, `${rtid}/${routing.MASK_REG}`, 6).catch((err) => { });
-      this._bindIntf = bindIntf;
-    } else {
-      // if bindIntf is null, no need to bind it to any wan interface
-      this._bindIntf = null;
-    }
+    await this._bindToWAN(rtid);
 
     if (this.networkConfig.autonomous) {
       const WG_KEY_RE = /^[A-Za-z0-9+/]{43}=$/;
