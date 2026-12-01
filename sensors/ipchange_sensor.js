@@ -66,6 +66,8 @@ class IPChangeSensor extends Sensor {
         } else {
           intfPlugin.propagateEvent(e);
         }
+        if (eventType === event.EVENT_IP_CHANGE && typeof intfPlugin.onLeaseChanged === "function")
+          intfPlugin.onLeaseChanged();
         const uuid = intfPlugin.networkConfig && intfPlugin.networkConfig.meta && intfPlugin.networkConfig.meta.uuid;
         if (uuid) {
           // publish to redis db used by Firewalla
