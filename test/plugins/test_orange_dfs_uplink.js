@@ -151,6 +151,18 @@ describe('Test Orange uplink on a 5G channel the AP cannot switch to', function(
     expect(platform._parseScanFreq(undefined)).to.equal(null);
   });
 
+  it('holds the STA to the BSS its own switch held the AP off for, not to one a concurrent config apply prepared', async() => {
+    const switchAPChannel = platform._switchAPChannelForUplink.bind(platform);
+    platform._switchAPChannelForUplink = async (...args) => {
+      const result = await switchAPChannel(...args);
+      // a config apply preparing the AP for another uplink meanwhile
+      await switchAPChannel("other", null, {}, null, {});
+      return result;
+    };
+    await platform.prepareSelectWifi("wlan0", "uplink", null, "1");
+    expect(stub.matching("set_network 1 bssid 20:6d:31:00:00:0f").length).to.equal(1);
+  });
+
   it('switches the AP instead when the uplink 5G needs no CAC', async() => {
     platform._getUplinkBSSes = async () => [{bssid: "20:6D:31:00:00:0F", freq: 5180, signal: -50, ssid: "uplink"}];
     platform._switchAPChannel = async () => true;
