@@ -99,6 +99,27 @@ class DNSPlugin extends Plugin {
     await fs.writeFileAsync(marker, '').catch(() => {});
   }
 
+  // vc_<profileId>.conf sends a VPN client's devices to the VPN's DNS server, or drops them with
+  // server=// while the tunnel is down. The _soft/_hard confs only point at route directories
+  static _isVPNClientDnsConf(name) {
+    return /^vc_.+\.conf$/.test(name) && !/_(soft|hard)\.conf$/.test(name);
+  }
+
+  // firemain writes the confs back when it sets up the VPN clients
+  static async removeVPNClientDnsConfs() {
+    const confDir = `${r.getFirewallaUserConfigFolder()}/dnsmasq`;
+    const names = (await fs.readdirAsync(confDir).catch(() => [])).filter(name => this._isVPNClientDnsConf(name));
+    if (_.isEmpty(names))
+      return names;
+    log.warn(`Removing VPN client dns confs ${names.join(",")}, DNS of their devices goes out of the WAN until firemain restores them`);
+    for (const name of names)
+      await fs.unlinkAsync(`${confDir}/${name}`).catch((err) => {
+        log.error(`Failed to remove ${confDir}/${name}`, err.message);
+      });
+    this.scheduleRestartService();
+    return names;
+  }
+
   static async createDirectories() {
     await execFile("mkdir", ["-p", `${r.getUserConfigFolder()}/dnsmasq`]).catch((err) => {});
     await execFile("mkdir", ["-p", `${r.getRuntimeFolder()}/dnsmasq`]).catch((err) => {});
@@ -302,10 +323,14 @@ class DNSPlugin extends Plugin {
   }
 
   _restartService() {
+    DNSPlugin.scheduleRestartService();
+  }
+
+  static scheduleRestartService() {
     if (!_restartTask) {
       _restartTask = setTimeout(() => {
         exec("sudo systemctl stop firerouter_dns; sudo systemctl start firerouter_dns").catch((err) => {
-          this.log.warn("Failed to restart firerouter_dns", err.message);
+          log.warn("Failed to restart firerouter_dns", err.message);
         });
         _restartTask = null;
       }, 5000);
