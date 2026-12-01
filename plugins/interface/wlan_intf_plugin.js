@@ -37,6 +37,8 @@ const wpaSupplicantServiceFileTemplate = `${r.getFireRouterHome()}/scripts/firer
 const wpaSupplicantScript = `${r.getFireRouterHome()}/scripts/wpa_supplicant.sh`;
 // the routing apply of the config that switched the uplink runs right after it, a later one is about another change
 const UPLINK_CHANGE_MAX_AGE = 120000;
+// how long after the STA connected a missing lease is taken as on its way rather than as a failed uplink
+const LEASE_WAIT_MAX = 30000;
 
 const AP_SCAN_RESTORE_DEBOUNCE_MS = 2000;
 const AP_SCAN_RESTORE_WATCHDOG_MS = 35000;
@@ -335,6 +337,39 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     this._wanConnState.ready = true;
   }
 
+  // the STA connected and the lease of its uplink has not arrived yet: a WAN check now would fail on the missing address and
+  // take a new uplink for a failed one. Up to LEASE_WAIT_MAX, then a missing address counts as before. Only while no other WAN
+  // is ready, with one the check goes on so that traffic fails over to it
+  async isAwaitingLease() {
+    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
+      return false;
+    if (this._readyWANs().some(wan => wan.name !== this.name))
+      return false;
+    // the address of the old uplink may still be there until the flush below the connection, the wait ends on a new lease
+    return await this.carrierState().catch(() => null) === "1";
+  }
+
+  // a new IPv4 lease, noted as dhclient reports it: its ip change event is delivered after a delay, one of the old uplink could
+  // arrive after the switch
+  onLeaseChanged() {
+    this._leaseTs = Date.now();
+  }
+
+  // the DNS settings and routes of the lease are in place once its delayed ip change event is applied, a check before would fail
+  // on them. The event of a lease from before the connection does not end the wait
+  onIpChangeApplied() {
+    if (this._awaitingLeaseSince && !((this._leaseTs || 0) >= this._awaitingLeaseSince))
+      return;
+    this.ipChangeTs = Date.now();
+    delete this._awaitingLeaseSince;
+  }
+
+  // reads isReady() of each WAN, not the active list: single routing mode keeps a failed WAN active
+  _readyWANs() {
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    return ((routingPlugin && routingPlugin.getAllWANPlugins()) || []).filter(wan => wan.isReady());
+  }
+
   _getWpaSupplicantConfigPath() {
     return `${r.getUserConfigFolder()}/wpa_supplicant/${this.name}.conf`;
   }
@@ -564,10 +599,7 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     // no wpaSupplicant config means no wpa_supplicant service is running for this interface, there is nothing to scan
     if (!this.networkConfig || !this.networkConfig.wpaSupplicant)
       return;
-    // reads isReady() of each WAN, not the active list: single routing mode keeps a failed WAN active
-    const routingPlugin = pl.getPluginInstance("routing", "global");
-    const wans = (routingPlugin && routingPlugin.getAllWANPlugins()) || [];
-    if (this.isReady() || wans.some(wan => wan.isReady()))
+    if (this.isReady() || !_.isEmpty(this._readyWANs()))
       return;
     // a timestamp rather than the failure count, ifdown events trigger extra checks
     const now = Date.now();
@@ -588,9 +620,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   onEvent(e) {
     super.onEvent(e);
     const eventType = event.getEventType(e);
-    // when this WAN last got a new address, for the check after a switch of its uplink
-    if (eventType === event.EVENT_IP_CHANGE && _.get(event.getEventPayload(e), "intf") === this.name)
-      this.ipChangeTs = Date.now();
+    // the address is flushed below, a lease is on its way
+    if (eventType === event.EVENT_WPA_CONNECTED && this.isWAN() && this.networkConfig.dhcp)
+      this._awaitingLeaseSince = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);

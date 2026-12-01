@@ -2487,6 +2487,7 @@ class InterfaceBasePlugin extends Plugin {
           await this.applyDnsSettings().then(() => this.updateRouteForDNS()).catch((err) => {
             this.log.error(`Failed to apply DNS settings and update DNS route on ${this.name}`, err.message);
           })
+          this.onIpChangeApplied();
           this.markOutputConnection().catch((err) => {
             this.log.error(`Failed to add outgoing mark on ${this.name}`, err.message);
           })
@@ -2582,6 +2583,10 @@ class InterfaceBasePlugin extends Plugin {
 
   isReady() {
     return this._wanConnState && this._wanConnState.ready || false;
+  }
+
+  // called once the DNS settings and routes of a new address of this WAN are in place
+  onIpChangeApplied() {
   }
 
   // called on every failed wan connectivity check of this interface, after its ready state is updated

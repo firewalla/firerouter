@@ -356,13 +356,70 @@ describe('Test wlan interface plugin', function() {
   });
 
   describe('address change for the check after a switch', function() {
-    it('should note when its own address changed, not another interface\'s', () => {
+    it('should note a new address once its DNS settings and routes are applied', () => {
       const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'lan'}, enabled: true});
-      plugin.onEvent(event.buildEvent(event.EVENT_IP_CHANGE, {intf: "eth1"}));
+      plugin.onLeaseChanged();
       expect(plugin.ipChangeTs).to.equal(undefined);
       const before = Date.now();
-      plugin.onEvent(event.buildEvent(event.EVENT_IP_CHANGE, {intf: "wlan0"}));
+      plugin.onIpChangeApplied();
       expect(plugin.ipChangeTs).to.be.at.least(before);
+    });
+  });
+
+  describe('lease awaited after the STA connected', function() {
+    const wan = () => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      plugin.flushIP = async () => {};
+      plugin.applyIpSettings = async () => {};
+      plugin.applyDnsSettings = async () => {};
+      plugin.carrierState = async () => "1";
+      return plugin;
+    };
+
+    it('should wait for a lease while connected and without an address', async() => {
+      const plugin = wan();
+      plugin.getIPv4Addresses = async () => null;
+      plugin._awaitingLeaseSince = Date.now();
+      expect(await plugin.isAwaitingLease()).to.equal(true);
+    });
+    it('should wait although the old uplink\'s address is still there', async() => {
+      const plugin = wan();
+      plugin._awaitingLeaseSince = Date.now();
+      plugin.getIPv4Addresses = async () => ["192.168.133.83/24"];
+      expect(await plugin.isAwaitingLease()).to.equal(true);
+    });
+    it('should not wait once the link is down or the wait is over', async() => {
+      const plugin = wan();
+      plugin._awaitingLeaseSince = Date.now();
+      plugin.getIPv4Addresses = async () => null;
+      plugin.carrierState = async () => "0";
+      expect(await plugin.isAwaitingLease()).to.equal(false);
+      plugin.carrierState = async () => "1";
+      plugin._awaitingLeaseSince = Date.now() - 31000;
+      expect(await plugin.isAwaitingLease()).to.equal(false);
+    });
+    it('should not wait while another WAN is ready, so traffic fails over to it', async() => {
+      const plugin = wan();
+      plugin.getIPv4Addresses = async () => null;
+      plugin._awaitingLeaseSince = Date.now();
+      pl.getPluginInstance = (category, name) => category === "routing"
+        ? {getAllWANPlugins: () => [plugin, {name: "eth0", isReady: () => true}]} : origGetPluginInstance(category, name);
+      try {
+        expect(await plugin.isAwaitingLease()).to.equal(false);
+      } finally {
+        pl.getPluginInstance = origGetPluginInstance;
+      }
+    });
+    it('should stop waiting once a new lease is applied, not on the late ip change of an old one or on the lease alone', () => {
+      const plugin = wan();
+      plugin._leaseTs = Date.now() - 5000;
+      plugin._awaitingLeaseSince = Date.now();
+      plugin.onIpChangeApplied();
+      expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
+      plugin.onLeaseChanged();
+      expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
+      plugin.onIpChangeApplied();
+      expect(plugin._awaitingLeaseSince).to.equal(undefined);
     });
   });
 });
