@@ -48,6 +48,9 @@ system to drive it:
 
 Applying a configuration is transactional: if it fails to come up, FireRouter rolls back to the
 previous one rather than leaving the box unreachable.
+A transactional `config/set` append (`transactionOp: "append"`) takes an optional `transactionTimeout`
+in seconds (an integer from 1 to 1200, default 120): FireRouter rolls back to the persisted
+configuration after that time unless it receives a commit or revert.
 
 ## Repository layout
 
