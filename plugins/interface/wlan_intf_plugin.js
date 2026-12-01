@@ -318,7 +318,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       const prevNetworks = list(this.networkConfig);
       const networks = list(networkConfig);
       this._changedNetworks = this.networkConfig ? networks.filter(network => !prevNetworks.some(prev => _.isEqual(prev, network))) : [];
-      if (!_.isEmpty(this._changedNetworks))
+      // a removed network can be the one the STA was on, wpa_supplicant then joins another one
+      const removed = this.networkConfig ? prevNetworks.filter(prev => !networks.some(network => _.isEqual(prev, network))) : [];
+      if (!_.isEmpty(this._changedNetworks) || !_.isEmpty(removed))
         this._uplinkChangeTs = Date.now();
     }
     await super.configure(networkConfig);

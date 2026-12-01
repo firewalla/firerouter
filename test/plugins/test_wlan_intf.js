@@ -339,6 +339,20 @@ describe('Test wlan interface plugin', function() {
       await plugin.configure(next);
       expect(plugin._changedNetworks).to.eql([]);
     });
+    it('should take a removed network for an uplink change, although it reports none', async() => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', config([{ssid: "home"}, {ssid: "venue"}]));
+      await plugin.configure(config([{ssid: "venue"}]));
+      expect(plugin._changedNetworks).to.eql([]);
+      expect(plugin.takeUplinkChange()).to.equal(true);
+      expect(plugin.takeUplinkChange()).to.equal(false);
+    });
+    it('should not take other settings for an uplink change', async() => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', config([{ssid: "home"}]));
+      const next = config([{ssid: "home"}]);
+      next.wpaSupplicant.bgscan = "simple";
+      await plugin.configure(next);
+      expect(plugin.takeUplinkChange()).to.equal(false);
+    });
     it('should not throw on networks that are not a list', async() => {
       const plugin = stub.build(WLANInterfacePlugin, 'wlan0', config([{ssid: "home"}]));
       await plugin.configure(config({ssid: "venue"}));
