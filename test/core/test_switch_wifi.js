@@ -31,7 +31,7 @@ const EVENT = (id, reason) => `<3>CTRL-EVENT-SSID-TEMP-DISABLED id=${id} ssid="l
 describe('Test switchWifi early failure', function() {
   this.timeout(15000);
 
-  let ncm, calls, monitor, hooks, origGetInterface;
+  let ncm, calls, monitor, hooks, origGetInterface, getInterfaceArgs;
 
   before(() => {
     // network_config_mgr captures exec, execFile, the platform and the wpa_cli helper at load, so load
@@ -99,7 +99,10 @@ describe('Test switchWifi early failure', function() {
     }
 
     origGetInterface = ns.getInterface;
-    ns.getInterface = async () => ({ config: { enabled: true, meta: { type: 'wan' }, wpaSupplicant: {} } });
+    ns.getInterface = async (intf, withState) => {
+      getInterfaceArgs.push(withState);
+      return { config: { enabled: true, meta: { type: 'wan' }, wpaSupplicant: {} } };
+    };
   });
 
   after(() => {
@@ -107,12 +110,20 @@ describe('Test switchWifi early failure', function() {
   });
 
   beforeEach(() => {
+    getInterfaceArgs = [];
     calls = [];
     monitor = null;
     hooks = { pong: true, completed: false, onCommand: null, failSet: false, failSelect: false, disconnected: false, replyFail: [], list: '0\tOld\tany\t[CURRENT]\n' };
   });
 
   const emitLater = (line) => setTimeout(() => monitor.opts.onLine(line), 20);
+
+  it('should read only the interface config, not its state', async () => {
+    hooks.list = '0\tlab\tany\t[CURRENT]\n';
+    hooks.completed = true;
+    await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' });
+    expect(getInterfaceArgs).to.eql([false]);
+  });
 
   it('should fail right after a TEMP-DISABLED event for the selected network and restore', async () => {
     hooks.onCommand = (cmd) => {
