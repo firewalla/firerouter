@@ -46,8 +46,26 @@ class OpenVPNInterfacePlugin extends InterfaceBasePlugin {
     // stub implmentation
     const up = await execFile("ip", ["link", "show", "dev", this.name]).then(() => true).catch(() => false);
     // a tricky to change enabled status of networkConfig in memory, other plugins that are dependent on this plugin can read this change
+    this._linkUp = up;
     this.networkConfig.enabled = up;
     return true;
+  }
+
+  // the configured enabled stays apart from the link state written over it in memory
+  async configure(networkConfig) {
+    this._configuredEnabled = networkConfig && networkConfig.enabled;
+    await super.configure(networkConfig);
+    if (this.networkConfig && this._linkUp !== undefined)
+      this.networkConfig.enabled = this._linkUp;
+  }
+
+  // a config that differs only by the link state written over enabled is not a change, so that every config apply does not
+  // rebuild the interface and the plugins that depend on it. A reapply another change asked for is kept
+  getConfigChangeType(newConfig) {
+    if (this._linkUp !== undefined && newConfig && newConfig.enabled === this._configuredEnabled
+      && _.isEqual(_.omit(this.networkConfig, "enabled"), _.omit(newConfig, "enabled")))
+      return this.isReapplyNeeded() ? Plugin.CHANGE_FULL : Plugin.CHANGE_NONE;
+    return super.getConfigChangeType(newConfig);
   }
 
   async interfaceUpDown() {
