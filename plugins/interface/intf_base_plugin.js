@@ -59,6 +59,10 @@ const OFF_ON_THRESHOLD = 5;
 const CONNTRACK_MONITOR_SEC_DEFAULT = 5;
 const CONNTRACK_MONITOR_SEC_AFTER_SUCCESS = 8;
 const CONNTRACK_MONITOR_SEC_AFTER_FAILURE = 10;
+// seconds, matches the timeout osi_exception_set is created with in prepare_network_env.sh
+const OSI_EXCEPTION_TIMEOUT = 600;
+// firemain creates it on start, /dev/shm is empty after a reboot
+const FIREMAIN_TOUCH_FILE = "/dev/shm/main.touch";
 // dhclient syntax of the dhcpOptions keys the app and MSP write, any other key is sent as text
 const DHCLIENT_SEND_FORMATS = {
   "dhcp-lease-time": "uint32",
@@ -1895,9 +1899,48 @@ class InterfaceBasePlugin extends Plugin {
     if(result.statusCode >= 300 && result.statusCode < 400) {
       this.log.info(`looks like ${this.name} has captive on, sending bluetooth control message...`);
       await pclient.publishAsync(Message.MSG_FIRERESET_BLUETOOTH_CONTROL, "1").catch((err) => {});
+      await this._onCaptivePortal(true);
+    } else if (result.statusCode >= 200 && result.statusCode < 300) {
+      await this._onCaptivePortal(false);
     }
 
     return result;
+  }
+
+  async _onCaptivePortal(detected) {
+    await this._setOSIException(detected);
+    // until firemain brings the VPN clients up, their dns confs send queries into a tunnel that is
+    // down, so the portal could not be resolved. Leaking that DNS to the WAN is the accepted cost
+    if (detected && !await this._isFireMainStarted()) {
+      const DNSPlugin = require('../dns/dns_plugin.js');
+      await DNSPlugin.removeVPNClientDnsConfs();
+    }
+  }
+
+  async _isFireMainStarted() {
+    return fs.accessAsync(FIREMAIN_TOUCH_FILE).then(() => true).catch(() => false);
+  }
+
+  // OSI drops kill-switch devices at boot, which would keep the one that has to log in to the
+  // captive portal away from it. Let new connections out of this wan, and DNS to the box, skip OSI
+  // while the portal is up. A failure leaves OSI in place, the pre-existing behaviour
+  async _setOSIException(on) {
+    const op = on ? "add" : "del";
+    const entries = [
+      ["osi_exception_set", `0.0.0.0/1,${this.name}`], ["osi_exception_set", `128.0.0.0/1,${this.name}`],
+      ["osi_exception_set6", `::/1,${this.name}`], ["osi_exception_set6", `8000::/1,${this.name}`],
+      // DNS to the box has no outgoing wan, so this knob is shared by all wans. Another wan still behind
+      // a portal adds it back on its next check
+      ["osi_dns_exception_knob", "0.0.0.0/1"], ["osi_dns_exception_knob", "128.0.0.0/1"],
+      ["osi_dns_exception_knob6", "::/1"], ["osi_dns_exception_knob6", "8000::/1"],
+    ];
+    for (const [set, entry] of entries) {
+      // re-adding with an explicit timeout pushes the expiry out while the portal is still detected
+      const args = ["ipset", op, "-!", set, entry].concat(on ? ["timeout", String(OSI_EXCEPTION_TIMEOUT)] : []);
+      await execFile("sudo", args).catch((err) => {
+        this.log.error(`Failed to ${op} OSI exception ${entry} in ${set} on ${this.name}`, err.message);
+      });
+    }
   }
 
   getWanStatus() {
@@ -2487,6 +2530,7 @@ class InterfaceBasePlugin extends Plugin {
           await this.applyDnsSettings().then(() => this.updateRouteForDNS()).catch((err) => {
             this.log.error(`Failed to apply DNS settings and update DNS route on ${this.name}`, err.message);
           })
+          this.onIpChangeApplied();
           this.markOutputConnection().catch((err) => {
             this.log.error(`Failed to add outgoing mark on ${this.name}`, err.message);
           })
@@ -2582,6 +2626,10 @@ class InterfaceBasePlugin extends Plugin {
 
   isReady() {
     return this._wanConnState && this._wanConnState.ready || false;
+  }
+
+  // called once the DNS settings and routes of a new address of this WAN are in place
+  onIpChangeApplied() {
   }
 
   // called on every failed wan connectivity check of this interface, after its ready state is updated

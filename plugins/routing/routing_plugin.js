@@ -129,9 +129,10 @@ class RoutingPlugin extends Plugin {
       return;
     for (const srcIntf of Object.keys(this._wanStatus)) {
       const srcIntfPlugin = this._wanStatus[srcIntf].plugin;
-      const state = await srcIntfPlugin.state();
-      if (state && state.ip4s) {
-        for (const ip4 of state.ip4s) {
+      // only the addresses, a full state() forks a few dozen commands per WAN
+      const ip4s = await srcIntfPlugin.getIPv4Addresses();
+      if (ip4s) {
+        for (const ip4 of ip4s) {
           const ip4Addr = ip4.split('/')[0];
           for (const dstIntf of Object.keys(this._wanStatus)) {
             if (dstIntf !== srcIntf) {
@@ -960,6 +961,18 @@ class RoutingPlugin extends Plugin {
     if (last) {
       wanStatus[viaIntf].active = last.active;
       wanStatus[viaIntf].ready = last.ready;
+    }
+    // a Wi-Fi WAN switched to another uplink is a new WAN for its ready, not the lost uplink it replaces, while no other WAN
+    // is ready: traffic then has no way out anyway, and the first check judges it as it does a new WAN. With another WAN
+    // ready it waits for that check, so a working WAN is not left for an untested one
+    // taken on every apply, so a change marked while the WAN was ready does not linger for a later apply
+    const uplinkChanged = Boolean(viaIntfPlugin.takeUplinkChange && viaIntfPlugin.takeUplinkChange());
+    if (last && !last.ready && uplinkChanged
+      && !Object.keys(lastWanStatus).some(i => i !== viaIntf && lastWanStatus[i].ready === true)) {
+      this.log.info(`${viaIntf} switched to another uplink while no other WAN is ready, taking it as ready until its first check`);
+      wanStatus[viaIntf].ready = true;
+      wanStatus[viaIntf].untested = true;
+      viaIntfPlugin.markReadyUntilChecked();
     }
     if (backup)
       wanStatus[viaIntf].backup = true;

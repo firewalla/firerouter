@@ -285,6 +285,8 @@ class BridgePortStateSync {
     // ts of the last change published per port
     this._lastTs = new Map();
     this._warnedStates = new Set();
+    // AP ports set as edge ports since they last came up
+    this._edgePorts = new Set();
   }
 
   // Kill the bridge monitor link subprocess and wait for any in-flight apply to finish, so that
@@ -298,6 +300,8 @@ class BridgePortStateSync {
     this._lastStates.clear();
     this._lastTs.clear();
     this._warnedStates.clear();
+    // a bridge recreated after this has lost the edge settings of its ports
+    this._edgePorts.clear();
     await Promise.all(this._runLoopPromises.values());
   }
 
@@ -359,7 +363,13 @@ class BridgePortStateSync {
 
   _handleLine(line) {
     const masterMatch = line.match(/master\s+(\S+)/);
-    if (!masterMatch) return;
+    if (!masterMatch) {
+      // a port that left the bridge, e.g. an AP interface hostapd removed, has lost its edge setting in mstpd
+      const detached = line.match(/^\s*(?:Deleted\s+)?\d+:\s+(\S+?)(?:\s+state\s+\S+)?(?:@\S+)?\s*:/);
+      if (detached)
+        this._edgePorts.delete(detached[1]);
+      return;
+    }
     // some iproute2 builds (e.g. iproute2-ss180129 on gold) insert an extra "state <ADMIN-STATE>"
     // token between the ifname and the trailing colon, e.g. "4: eth2 state UP : <flags> ...".
     const intfMatch = line.match(/^\s*\d+:\s+(\S+?)(?:\s+state\s+\S+)?(?:@\S+)?\s*:/);
@@ -394,6 +404,27 @@ class BridgePortStateSync {
     // here, not in _runLoop: _pendingStates keeps only the last state and would drop the ones in between
     this._publishPortState(physicalIntf, stateNum, stateMatch[1]);
     this._scheduleApply(physicalIntf, stateNum);
+    // once per time the port comes up, mstpd keeps the setting until the port leaves the bridge
+    if (stateNum === BridgePortStateSync.STATE_NUMBERS.disabled)
+      this._edgePorts.delete(physicalIntf);
+    if ((stateNum === BridgePortStateSync.STATE_NUMBERS.blocking || stateNum === BridgePortStateSync.STATE_NUMBERS.listening)
+      && !this._edgePorts.has(physicalIntf)) {
+      this._edgePorts.add(physicalIntf);
+      this._setEdgeIfAP(physicalIntf).catch((err) => {
+        this._edgePorts.delete(physicalIntf);
+        this._log.warn(`Failed to set ${physicalIntf} as an edge port of ${this._bridgeName}`, err.message);
+      });
+    }
+  }
+
+  // a port of an AP that comes back, e.g. after hostapd was stopped, is not point-to-point, so RSTP takes it for an edge port
+  // only after max age (20s) without a BPDU: its associated clients have no LAN meanwhile. The clients of an AP are no bridges,
+  // and an edge port that gets a BPDU is a normal port again. A WDS station interface (<ap>.staN) can be a bridge, it is left
+  async _setEdgeIfAP(port) {
+    if (port.includes(".sta") || !await fsp.access(`/sys/class/net/${port}/phy80211`).then(() => true).catch(() => false))
+      return;
+    await mstpctl("setportadminedge", this._bridgeName, port, "yes");
+    this._log.info(`Set ${port} as an edge port of ${this._bridgeName}`);
   }
 
   // A port seen for the first time publishes its state: the box saves the first message of a key
