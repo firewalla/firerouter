@@ -378,6 +378,44 @@ describe('Test config service routes', function() {
       expect(res.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
     });
 
+    it('should skip an auto-revert that fires after a manual revert', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+      expect(applied).to.have.length(2);
+      await callbacks[0]();
+      expect(applied).to.have.length(2);
+      // a new transaction opened afterwards is left alone
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      await callbacks[0]();
+      expect(applied).to.have.length(3);
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should skip an auto-revert that fires while a commit is saving', async () => {
+      expect((await append({ transactionTimeout: 1 })).statusCalls).to.deep.equal([200]);
+      const staleRevert = callbacks[0];
+      const originalSave = ncm.saveConfig;
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      ncm.saveConfig = async (config, inTransaction) => {
+        await held;
+        return originalSave(config, inTransaction);
+      };
+      try {
+        const pending = commit();
+        await new Promise((resolve) => setImmediate(resolve));
+        const staleDone = staleRevert();
+        release();
+        const res = await pending;
+        await staleDone;
+        expect(res.statusCalls).to.deep.equal([200]);
+        expect(applied).to.have.length(1, 'the stale auto-revert must not apply the persisted config');
+        expect(store[false]).to.deep.equal(store[true]);
+      } finally {
+        release();
+      }
+    });
+
     it('should auto-revert to the persisted config when the current window expires', async () => {
       expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
       await callbacks[0]();
