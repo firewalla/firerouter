@@ -384,6 +384,11 @@ class NetworkConfigManager {
     if (!intfPlugin.isWAN())
       throw new Error(`Interface ${iface} is not a WAN interface`);
 
+    // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before
+    // fails and the app checks again a round later. Up to 20s, the check then goes on as before
+    for (let i = 0; i < 20 && intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false); i++)
+      await util.delay(1000);
+
     let result = {};
 
     // always enable ping/dns test in manual test
