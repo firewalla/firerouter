@@ -961,6 +961,18 @@ class RoutingPlugin extends Plugin {
       wanStatus[viaIntf].active = last.active;
       wanStatus[viaIntf].ready = last.ready;
     }
+    // a Wi-Fi WAN switched to another uplink is a new WAN for its ready, not the lost uplink it replaces, while no other WAN
+    // is ready: traffic then has no way out anyway, and the first check judges it as it does a new WAN. With another WAN
+    // ready it waits for that check, so a working WAN is not left for an untested one
+    // taken on every apply, so a change marked while the WAN was ready does not linger for a later apply
+    const uplinkChanged = Boolean(viaIntfPlugin.takeUplinkChange && viaIntfPlugin.takeUplinkChange());
+    if (last && !last.ready && uplinkChanged
+      && !Object.keys(lastWanStatus).some(i => i !== viaIntf && lastWanStatus[i].ready === true)) {
+      this.log.info(`${viaIntf} switched to another uplink while no other WAN is ready, taking it as ready until its first check`);
+      wanStatus[viaIntf].ready = true;
+      wanStatus[viaIntf].untested = true;
+      viaIntfPlugin.markReadyUntilChecked();
+    }
     if (backup)
       wanStatus[viaIntf].backup = true;
     // a WAN new to this plugin holds a default or another WAN's ready until its first check here, and firewalla has not

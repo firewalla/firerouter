@@ -35,6 +35,8 @@ const _ = require('lodash');
 
 const wpaSupplicantServiceFileTemplate = `${r.getFireRouterHome()}/scripts/firerouter_wpa_supplicant@.template.service`;
 const wpaSupplicantScript = `${r.getFireRouterHome()}/scripts/wpa_supplicant.sh`;
+// the routing apply of the config that switched the uplink runs right after it, a later one is about another change
+const UPLINK_CHANGE_MAX_AGE = 120000;
 
 const AP_SCAN_RESTORE_DEBOUNCE_MS = 2000;
 const AP_SCAN_RESTORE_WATCHDOG_MS = 35000;
@@ -314,8 +316,23 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       const prevNetworks = list(this.networkConfig);
       const networks = list(networkConfig);
       this._changedNetworks = this.networkConfig ? networks.filter(network => !prevNetworks.some(prev => _.isEqual(prev, network))) : [];
+      if (!_.isEmpty(this._changedNetworks))
+        this._uplinkChangeTs = Date.now();
     }
     await super.configure(networkConfig);
+  }
+
+  // whether a config since the last call switched this WAN to another uplink, for the routing apply of the same config
+  takeUplinkChange() {
+    const changed = Boolean(this._uplinkChangeTs) && Date.now() - this._uplinkChangeTs < UPLINK_CHANGE_MAX_AGE;
+    delete this._uplinkChangeTs;
+    return changed;
+  }
+
+  // ready as a new WAN is until its first check, which the apply of the config already made pending
+  markReadyUntilChecked() {
+    this._wanConnState = this._wanConnState || {};
+    this._wanConnState.ready = true;
   }
 
   _getWpaSupplicantConfigPath() {

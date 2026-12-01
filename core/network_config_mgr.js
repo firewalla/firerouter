@@ -342,6 +342,9 @@ class NetworkConfigManager {
               if (!testOnly) {
                 log.info(`WPA state complete on new SSID ${ssid}, enabling other networks`);
                 await finish([], () => enableOthers(selectedNetwork.id));
+                this._checkSwitchedWan(intf).catch((err) => {
+                  log.warn(`Failed to check the WAN switched to ${ssid} on ${intf}`, err.message);
+                });
                 return;
               }
             } else {
@@ -421,6 +424,21 @@ class NetworkConfigManager {
     }
 
     return result;
+  }
+
+  // a WAN that switched uplink and is not ready waits for the periodic check, up to 20s apart and skipped while a config is
+  // applied. A live check as soon as it has an address lets routing take it at once, its result propagates like a manual one
+  async _checkSwitchedWan(intf) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const intfPlugin = pluginLoader.getPluginInstance("interface", intf);
+    if (!intfPlugin || intfPlugin.isReady())
+      return;
+    for (let i = 0; i < 20 && _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)); i++)
+      await util.delay(1000);
+    if (intfPlugin.isReady())
+      return;
+    log.info(`Checking the WAN connectivity of ${intf} after it switched uplink`);
+    await this.checkWanConnectivity(intf);
   }
 
   getWanTestResult() {
