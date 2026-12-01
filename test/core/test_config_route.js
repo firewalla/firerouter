@@ -221,4 +221,209 @@ describe('Test config service routes', function() {
       expect(validateCalls[0]).to.not.exist;
     });
   });
+
+  describe('transactionTimeout', function() {
+    const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
+      'saveConfig', 'getActiveConfig'];
+    const originals = {};
+    const originalSetTimeout = global.setTimeout;
+    const originalClearTimeout = global.clearTimeout;
+    let timers, callbacks, validated, applied, saved, store, lockTail;
+
+    beforeEach(() => {
+      for (const m of methods)
+        originals[m] = ncm[m];
+      timers = [];
+      callbacks = [];
+      validated = [];
+      applied = [];
+      saved = [];
+      // persisted config under false, transaction config under true
+      store = { false: { interface: {}, persisted: true }, true: null };
+      // serialize like the real config RW lock, so a fired auto-revert waits for an in-flight /set
+      lockTail = Promise.resolve();
+      ncm.acquireConfigRWLock = (callback) => {
+        const run = lockTail.then(() => callback());
+        lockTail = run.catch(() => {});
+        return run;
+      };
+      ncm.validateConfig = async (config) => { validated.push(JSON.parse(JSON.stringify(config))); return []; };
+      ncm.validateNcidOrReqId = async () => [];
+      ncm.tryApplyConfig = async (config) => { applied.push(JSON.parse(JSON.stringify(config))); return []; };
+      ncm.saveConfig = async (config, inTransaction) => {
+        const copy = JSON.parse(JSON.stringify(config));
+        saved.push({ config: copy, inTransaction });
+        store[inTransaction] = copy;
+      };
+      ncm.getActiveConfig = async (inTransaction) =>
+        JSON.parse(JSON.stringify(store[inTransaction] || store[false]));
+      global.setTimeout = (fn, ms) => { timers.push(ms); callbacks.push(fn); return { fake: true }; };
+      global.clearTimeout = () => {};
+    });
+
+    afterEach(async () => {
+      // close a transaction a failed case left open, so later cases start clean
+      ncm.tryApplyConfig = async () => [];
+      await post({ transactionOp: 'revert', transID: 't1' });
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+      for (const m of methods)
+        ncm[m] = originals[m];
+    });
+
+    const post = async (body) => {
+      const res = createResponse();
+      await getHandler('/set')({ body, url: '/set' }, res, () => {});
+      return res;
+    };
+
+    const append = (extra) => post(Object.assign({ interface: {}, transactionOp: 'append', transID: 't1' }, extra));
+    const revert = () => post({ transactionOp: 'revert', transID: 't1' });
+
+    const hasTimeoutKey = (configs) => configs.some((c) => Object.prototype.hasOwnProperty.call(c, 'transactionTimeout'));
+
+    it('should arm the revert timer with transactionTimeout and keep it out of the config', async () => {
+      const res = await append({ transactionTimeout: 30 });
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([30000]);
+      expect(hasTimeoutKey(validated)).to.equal(false);
+      expect(hasTimeoutKey(applied)).to.equal(false);
+      expect(hasTimeoutKey(saved.map((s) => s.config))).to.equal(false);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should arm the revert timer with 120 s when transactionTimeout is absent', async () => {
+      const res = await append({});
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([120000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should re-arm with 120 s on an append without transactionTimeout after one with it', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([30000, 120000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should accept the upper bound of 1200 s', async () => {
+      const res = await append({ transactionTimeout: 1200 });
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(timers).to.deep.equal([1200000]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+    });
+
+    for (const value of [0, -5, 1201, 1.5, '120', null]) {
+      it(`should reject transactionTimeout ${JSON.stringify(value)} without applying or opening a transaction`, async () => {
+        const res = await append({ transactionTimeout: value });
+        expect(res.statusCalls).to.deep.equal([400]);
+        expect(res.jsonCalls[0].errors[0]).to.match(/^Invalid transactionTimeout/);
+        expect(applied).to.have.length(0);
+        expect(saved).to.have.length(0);
+        expect(timers).to.have.length(0);
+        const commit = await post({ transactionOp: 'commit', transID: 't1' });
+        expect(commit.statusCalls).to.deep.equal([400]);
+        expect(commit.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+      });
+    }
+
+    it('should commit a config without transactionTimeout', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      const res = await post({ transactionOp: 'commit', transID: 't1' });
+      expect(res.statusCalls).to.deep.equal([200]);
+      const committed = saved[saved.length - 1];
+      expect(committed.inTransaction).to.equal(false);
+      expect(committed.config).to.not.have.property('transactionTimeout');
+      expect(committed.config.interface).to.deep.equal({});
+    });
+
+    const commit = () => post({ transactionOp: 'commit', transID: 't1' });
+
+    it('should skip a stale auto-revert that fires while a later append is applying', async () => {
+      expect((await append({ transactionTimeout: 1 })).statusCalls).to.deep.equal([200]);
+      const staleRevert = callbacks[0];
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      ncm.tryApplyConfig = async (config) => {
+        applied.push(JSON.parse(JSON.stringify(config)));
+        await held;
+        return [];
+      };
+      try {
+        const pending = append({ transactionTimeout: 300 });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(applied).to.have.length(2, 'the second append should be applying');
+        const staleDone = staleRevert();
+        release();
+        const res = await pending;
+        await staleDone;
+        expect(res.statusCalls).to.deep.equal([200]);
+        expect(applied).to.have.length(2, 'the stale auto-revert must not apply the persisted config');
+        expect(timers).to.deep.equal([1000, 300000]);
+        expect((await commit()).statusCalls).to.deep.equal([200]);
+      } finally {
+        release();
+      }
+    });
+
+    it('should skip an auto-revert that fires after a commit', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      const savedBefore = saved.length;
+      await callbacks[0]();
+      expect(applied).to.have.length(1);
+      expect(saved).to.have.length(savedBefore);
+      const res = await commit();
+      expect(res.statusCalls).to.deep.equal([400]);
+      expect(res.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+    });
+
+    it('should skip an auto-revert that fires after a manual revert', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+      expect(applied).to.have.length(2);
+      await callbacks[0]();
+      expect(applied).to.have.length(2);
+      // a new transaction opened afterwards is left alone
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      await callbacks[0]();
+      expect(applied).to.have.length(3);
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should skip an auto-revert that fires while a commit is saving', async () => {
+      expect((await append({ transactionTimeout: 1 })).statusCalls).to.deep.equal([200]);
+      const staleRevert = callbacks[0];
+      const originalSave = ncm.saveConfig;
+      let release;
+      const held = new Promise((resolve) => { release = resolve; });
+      ncm.saveConfig = async (config, inTransaction) => {
+        await held;
+        return originalSave(config, inTransaction);
+      };
+      try {
+        const pending = commit();
+        await new Promise((resolve) => setImmediate(resolve));
+        const staleDone = staleRevert();
+        release();
+        const res = await pending;
+        await staleDone;
+        expect(res.statusCalls).to.deep.equal([200]);
+        expect(applied).to.have.length(1, 'the stale auto-revert must not apply the persisted config');
+        expect(store[false]).to.deep.equal(store[true]);
+      } finally {
+        release();
+      }
+    });
+
+    it('should auto-revert to the persisted config when the current window expires', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      await callbacks[0]();
+      expect(applied).to.have.length(2);
+      expect(applied[1]).to.deep.equal({ interface: {}, persisted: true });
+      const res = await commit();
+      expect(res.statusCalls).to.deep.equal([400]);
+      expect(res.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+    });
+  });
 });
