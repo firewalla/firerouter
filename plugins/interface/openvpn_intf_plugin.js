@@ -94,20 +94,16 @@ class OpenVPNInterfacePlugin extends InterfaceBasePlugin {
             this.log.verbose(`No subnet6 file for openvpn ${this.name} ${this.networkConfig.instance}`, err.message);
             return null;
           });
-        const peer = await fs.readFileAsync(`/etc/openvpn/ovpn_server/${this.networkConfig.instance || "server"}.gateway6`, {encoding: "utf8"})
-          .then(content => content.trim())
-          .catch((err) => {
-            this.log.verbose(`No gateway6 file for openvpn ${this.name} ${this.networkConfig.instance}`, err.message);
-            return null;
-          });
         if (subnet) {
-          await routing.addRouteToTable(`${subnet}`, peer, this.name, routing.RT_WAN_ROUTABLE, null, 6).catch((err) => {});
+          // no via ifconfig_ipv6_remote: DCO drops packets whose route nexthop is not a peer.
+          // replace so a via route left by an older version is overwritten
+          await routing.addRouteToTable(`${subnet}`, null, this.name, routing.RT_WAN_ROUTABLE, null, 6, true).catch((err) => {});
           if (this.networkConfig.isolated !== true) {
             // routable to/from other routable lans
-            await routing.addRouteToTable(`${subnet}`, peer, this.name, routing.RT_LAN_ROUTABLE, null, 6).catch((err) => {});
+            await routing.addRouteToTable(`${subnet}`, null, this.name, routing.RT_LAN_ROUTABLE, null, 6, true).catch((err) => {});
           }
-          await routing.addRouteToTable(`${subnet}`, peer, this.name, `${this.name}_local`, null, 6).catch((err) => {});
-          await routing.addRouteToTable(`${subnet}`, peer, this.name, `${this.name}_default`, null, 6).catch((err) => {});
+          await routing.addRouteToTable(`${subnet}`, null, this.name, `${this.name}_local`, null, 6, true).catch((err) => {});
+          await routing.addRouteToTable(`${subnet}`, null, this.name, `${this.name}_default`, null, 6, true).catch((err) => {});
         }
       }
     }
