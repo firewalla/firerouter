@@ -26,7 +26,7 @@ const r = require('../../util/firerouter');
 const DNSPlugin = stub.load(require.resolve('../../plugins/dns/dns_plugin.js'));
 
 describe('Test dns upstream from the WAN resolv.conf', function() {
-  const orig = {existsSync: fs.existsSync, symlinkAsync: fs.symlinkAsync};
+  const orig = {existsSync: fs.existsSync, symlinkAsync: fs.symlinkAsync, readlinkAsync: fs.readlinkAsync, renameAsync: fs.renameAsync, unlinkAsync: fs.unlinkAsync};
   let resolvFiles;
   let links;
   let plugin;
@@ -63,6 +63,9 @@ describe('Test dns upstream from the WAN resolv.conf', function() {
     links = [];
     fs.existsSync = (p) => resolvFiles.has(p);
     fs.symlinkAsync = async (target, p) => { links.push(target); };
+    fs.readlinkAsync = async () => { throw new Error("ENOENT"); };
+    fs.renameAsync = async () => {};
+    fs.unlinkAsync = async () => { throw new Error("ENOENT"); };
     plugin = new DNSPlugin("br0");
   });
   afterEach(() => {
@@ -275,5 +278,74 @@ describe('Test dns upstream from the WAN resolv.conf', function() {
     const wlan0 = wan("wlan0", null);
     await plugin._linkWANResolvConf(routing([eth1, wlan0], [], [eth1]));
     expect(linked()).to.eql([]);
+  });
+
+  it('keeps a link that already points to the WAN, so dnsmasq is not restarted', async() => {
+    const wlan0 = wan("wlan0", ["10.0.1.1"]);
+    fs.readlinkAsync = async () => r.getInterfaceResolvConfPath("wlan0");
+    expect(await plugin._linkWANResolvConf(routing([wlan0], [wlan0], [wlan0]))).to.equal(false);
+    expect(linked()).to.eql([]);
+  });
+
+  it('replaces a link to another WAN through a renamed temporary link', async() => {
+    const wlan0 = wan("wlan0", ["10.0.1.1"]);
+    const renames = [];
+    fs.readlinkAsync = async () => r.getInterfaceResolvConfPath("eth1");
+    fs.renameAsync = async (from, to) => { renames.push([from, to]); };
+    expect(await plugin._linkWANResolvConf(routing([wlan0], [wlan0], [wlan0]))).to.equal(true);
+    expect(linked()).to.eql(["wlan0.resolv.conf"]);
+    expect(renames).to.eql([[`${plugin._getResolvFilePath()}.tmp`, plugin._getResolvFilePath()]]);
+  });
+
+  describe('restart of the instance', function() {
+    const origRead = fs.readFileAsync;
+    let restarted;
+    const files = (pidContent, cmdline) => {
+      fs.readFileAsync = async (p) => {
+        if (p.endsWith(`dnsmasq.${plugin.name}.pid`) && pidContent !== null)
+          return pidContent;
+        if (p === "/proc/123/cmdline" && cmdline !== null)
+          return cmdline;
+        throw new Error("ENOENT");
+      };
+    };
+    beforeEach(() => {
+      stub.reset();
+      restarted = 0;
+      plugin._restartService = () => { restarted++; };
+    });
+    afterEach(() => { fs.readFileAsync = origRead; });
+
+    it('stops only its own dnsmasq, which the launcher starts again', async() => {
+      files("123\n", `dnsmasq\0-C\0${plugin._getConfFilePath()}\0`);
+      await plugin._restartInstance();
+      expect(stub.matching("kill 123").length).to.equal(1);
+      expect(restarted).to.equal(0);
+    });
+
+    it('restarts the service when the pid is stale or missing', async() => {
+      files("123\n", "sshd\0");
+      await plugin._restartInstance();
+      files(null, null);
+      await plugin._restartInstance();
+      expect(stub.matching("kill").length).to.equal(0);
+      expect(restarted).to.equal(2);
+    });
+  });
+
+  it('restarts dnsmasq for a recreated interface or other addresses', () => {
+    expect(plugin._updateBindState("7", {ip4: "192.168.1.1/24", ip6: ["fe80::2", "fe80::1"]})).to.equal(true);
+    expect(plugin._updateBindState("7", {ip4: "192.168.1.1/24", ip6: ["fe80::1", "fe80::2"]})).to.equal(false);
+    expect(plugin._updateBindState("8", {ip4: "192.168.1.1/24", ip6: ["fe80::1", "fe80::2"]})).to.equal(true);
+    expect(plugin._updateBindState("8", {ip4: "192.168.2.1/24", ip6: ["fe80::1", "fe80::2"]})).to.equal(true);
+    expect(plugin._updateBindState("8", {ip4: "192.168.2.1/24", ip4s: ["192.168.2.1/24", "10.0.0.1/24"], ip6: ["fe80::1", "fe80::2"]})).to.equal(true);
+    expect(plugin._updateBindState("8", {ip4: "192.168.2.1/24", ip4s: ["10.0.0.1/24", "192.168.2.1/24"], ip6: ["fe80::1", "fe80::2"]})).to.equal(false);
+    expect(plugin._updateBindState("8", {ip4: "192.168.2.1/24", ip4s: ["192.168.2.1/24", "10.0.0.2/24"], ip6: ["fe80::1", "fe80::2"]})).to.equal(true);
+  });
+
+  it('flushes only on a change of its own config', () => {
+    plugin.networkConfig = {useNameserversFromWAN: true};
+    expect(plugin.isFlushNeeded({useNameserversFromWAN: true})).to.equal(false);
+    expect(plugin.isFlushNeeded({nameservers: ["1.1.1.1"]})).to.equal(true);
   });
 });

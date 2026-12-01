@@ -41,6 +41,11 @@ const pluginConfig = require('../util/config.js').getConfig();
 
 const LOCK_SWITCH_WIFI = "LOCK_SWITCH_WIFI";
 const LOCK_CONFIG_RW = "LOCK_CONFIG_RW";
+// the shortest interval between WLAN scans while the Wi-Fi client is connected
+const WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED = 60000;
+// right after the Wi-Fi client connected, a list scanned up to WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED ago is returned without scanning
+const WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED = 120000;
+const WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED = 300000;
 
 // TEMP-DISABLED reasons that mean the credentials were rejected, wpa_supplicant's retry won't help
 const EARLY_FAIL_REASONS = new Set(['WRONG_KEY', 'AUTH_FAILED']);
@@ -165,7 +170,8 @@ class NetworkConfigManager {
         };
         let undoDisable = null;
         try {
-          const iface = await ns.getInterface(intf);
+          // only the config is needed, the state of the interface takes many commands while a config apply keeps the box busy
+          const iface = await ns.getInterface(intf, false);
           const ssidHex = util.getHexStrArray(ssid).map(hex => `\\x${hex}`).join("");
           if (!iface) {
             await finish([`Interface ${intf} is not found`]);
@@ -227,6 +233,11 @@ class NetworkConfigManager {
           if (isCurrentSsid && state === true) {
             log.info(`WPA state is already complete on current SSID ${ssid}, no need to switch`);
             await finish([]);
+            // e.g. joined while the config that added it was applied
+            if (!testOnly)
+              this._checkSwitchedWan(intf, 0).catch((err) => {
+                log.warn(`Failed to check the WAN switched to ${ssid} on ${intf}`, err.message);
+              });
             return;
           }
           await platform.prepareSwitchWifi();
@@ -318,7 +329,7 @@ class NetworkConfigManager {
           }
           // only now that the network is set up, as preparing may disconnect the current uplink
           const bssid = params.bssid || (selectedNetwork.bssid && selectedNetwork.bssid !== "any" ? selectedNetwork.bssid : null);
-          const disconnected = await platform.prepareSelectWifi(intf, ssid, bssid).catch((err) => {
+          const disconnected = await platform.prepareSelectWifi(intf, ssid, bssid, selectedNetwork.id).catch((err) => {
             log.error(`Failed to prepare selecting ${ssid} on ${intf}`, err.message);
             return false;
           });
@@ -342,6 +353,9 @@ class NetworkConfigManager {
               if (!testOnly) {
                 log.info(`WPA state complete on new SSID ${ssid}, enabling other networks`);
                 await finish([], () => enableOthers(selectedNetwork.id));
+                this._checkSwitchedWan(intf, t1 * 1000).catch((err) => {
+                  log.warn(`Failed to check the WAN switched to ${ssid} on ${intf}`, err.message);
+                });
                 return;
               }
             } else {
@@ -375,6 +389,11 @@ class NetworkConfigManager {
       throw new Error(`Interface ${iface} is not found in network config`);
     if (!intfPlugin.isWAN())
       throw new Error(`Interface ${iface} is not a WAN interface`);
+
+    // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before
+    // fails and the app checks again a round later. Up to 20s, the check then goes on as before
+    for (let i = 0; i < 20 && intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false); i++)
+      await util.delay(1000);
 
     let result = {};
 
@@ -421,6 +440,26 @@ class NetworkConfigManager {
     }
 
     return result;
+  }
+
+  // a WAN that switched uplink and is not ready waits for the periodic check, up to 20s apart and skipped while a config is
+  // applied. A live check as soon as it has the lease of the new uplink lets routing take it at once, its result propagates
+  // like a manual one. The address of the old uplink stays until that lease replaces it, a lease with the same address
+  // changes nothing and the check runs after the wait. since: when the switch selected the uplink, 0 if it had joined already
+  async _checkSwitchedWan(intf, since) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const intfPlugin = pluginLoader.getPluginInstance("interface", intf);
+    if (!intfPlugin || intfPlugin.isReady())
+      return;
+    // a static IPv4 address raises no address change
+    const awaitingLease = async () => (Boolean(_.get(intfPlugin, "networkConfig.dhcp")) && (intfPlugin.ipChangeTs || 0) < since)
+      || Boolean(intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false));
+    for (let i = 0; i < 20 && await awaitingLease(); i++)
+      await util.delay(1000);
+    if (intfPlugin.isReady() || _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)))
+      return;
+    log.info(`Checking the WAN connectivity of ${intf} after it switched uplink`);
+    await this.checkWanConnectivity(intf);
   }
 
   getWanTestResult() {
@@ -578,6 +617,20 @@ class NetworkConfigManager {
     log.info(`getWlansViaWpaSupplicant ${waitForScan ? '' : 'without waiting result'}`)
     const pluginLoader = require('../plugins/plugin_loader.js')
     const WLANInterfacePlugin = require('../plugins/interface/wlan_intf_plugin');
+    if (!waitForScan && this.getRecentWlanScan(WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED)) {
+      // a scan takes the radio off the connected STA's channel for seconds, cutting the WAN and the AP on the same radio,
+      // while clients poll the list every few seconds. Right after the STA connected the list from before is still good
+      const staIntf = platform.getWifiClientInterface();
+      const staPlugin = staIntf && pluginLoader.getPluginInstance('interface', staIntf);
+      if (staPlugin && _.get(await staPlugin.getWpaStatus().catch(() => null), "wpa_state") === "COMPLETED") {
+        const justConnected = Date.now() - (staPlugin.wpaConnectedTs || 0) < WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED;
+        const recent = this.getRecentWlanScan(justConnected ? WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED : WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED);
+        if (recent) {
+          log.info(`${staIntf} is connected, returning the ${recent.length} SSIDs scanned ${Math.round((Date.now() - this.lastWlanScan.ts) / 1000)}s ago`);
+          return recent;
+        }
+      }
+    }
     const apScanInterface = platform.getAPScanInterface();
     const intfPlugin = pluginLoader.getPluginInstance('interface', apScanInterface);
     if (!intfPlugin) {
