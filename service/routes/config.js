@@ -43,6 +43,7 @@ const { exec } = require('child-process-promise');
 let transactionTask = null;
 let inTransaction = false;
 let currentTransID = null;
+let transactionGen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
 
 const T_OP_APPEND = "append";
 const T_OP_COMMIT = "commit";
@@ -307,6 +308,7 @@ router.post('/set',
             await ncm.saveConfig(newConfig, false); // save transaction config to persisted config
             if (transactionTask)
               clearTimeout(transactionTask)
+            transactionGen++;
             inTransaction = false;
             currentTransID = null;
             log.info("Commit config change transaction: " + JSON.stringify(newConfig));
@@ -318,6 +320,7 @@ router.post('/set',
             log.info("Manually revert back to previous persisted config: " + JSON.stringify(newConfig));
             if (transactionTask)
               clearTimeout(transactionTask);
+            transactionGen++;
             inTransaction = false;
             currentTransID = null;
             break;
@@ -351,7 +354,12 @@ router.post('/set',
               currentTransID = transID;
               // create or extend the timeout task
               if (transactionTask) clearTimeout(transactionTask);
-              transactionTask = setTimeout(async () => {
+              const gen = ++transactionGen;
+              transactionTask = setTimeout(() => ncm.acquireConfigRWLock(async () => {
+                if (gen !== transactionGen || !inTransaction) {
+                  log.info("Skip stale automatic revert, the transaction was extended, committed or reverted");
+                  return;
+                }
                 const oldConfig = await ncm.getActiveConfig(false);
                 log.info(
                   "Automatically revert back to previous persisted config: " +
@@ -366,7 +374,9 @@ router.post('/set',
                 transactionTask = null;
                 inTransaction = false;
                 currentTransID = null;
-              }, revertTimeout);
+              }).catch((err) => {
+                log.error("Failed to automatically revert config change transaction", err.message);
+              }), revertTimeout);
             }
             newConfig.ncid = util.generateUUID();
             log.info("New ncid generated", newConfig.ncid);
