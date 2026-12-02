@@ -88,6 +88,11 @@ const MAX_DEPRECATED_PREFIX_LIFETIME = 7200;
 // than staying silent.
 const MIN_DEPRECATED_PREFIX_LIFETIME = 120;
 
+// A LAN that finds every /64 claimed tries again once a claim may have gone: a snapshot is gone after the apply it was
+// taken in, a deprecated address when it expires. Spread over up to PREFIX_RETRY_JITTER_MS so LANs do not retry together.
+const SNAPSHOT_CLAIM_RETRY_SECONDS = 10;
+const PREFIX_RETRY_JITTER_MS = 5000;
+
 const IP6_NUM_DISCARD_DEPRECATED = 100;
 const IP6_NUM_MAX = 1000;
 
@@ -151,6 +156,8 @@ class InterfaceBasePlugin extends Plugin {
         this._previousDeprecatedIP6s = (await this._getGlobalIPv6Addresses(true)).map(({addr, validLft}) => ({
           addr, expiresAt: _.isNumber(validLft) ? snapshotTs + validLft : null
         }));
+        // the config about to be replaced, which says what of the live addresses is not a delegated /64
+        this._previousStaticPrefixes = this._getStaticIPv6Prefixes();
       }
       // make sure to stop dhcpv6 client no matter if dhcp6 is enabled
       if (this.networkConfig.dhcp6) {
@@ -179,6 +186,7 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async flush() {
+    this._clearPrefixRetry();
     if (!this.networkConfig) {
       this.log.error(`Network config for ${this.name} is not set`);
       return;
@@ -445,32 +453,68 @@ class InterfaceBasePlugin extends Plugin {
     });
   }
 
+  // The /64 of the delegated prefixes for this LAN: the one it holds already, so that a reapply does not move it, else
+  // the first one no other LAN claims. A static address is not a prior delegation, the snapshot knows which it was.
   async _findSubPrefix(fromIface, prefixes) {
-    const pdCacheDir = r.getInterfacePDCacheDirectory(fromIface);
     if (!_.isArray(prefixes))
       return null;
-    const prefixIfaceMap = {};
-    const files = await fs.readdirAsync(pdCacheDir);
-    for (const file of files) {
-      const addr = await fs.readFileAsync(`${pdCacheDir}/${file}`, { encoding: 'utf8' }).then(r => r.trim());
-      if (addr) {
-        if (new Address6(addr).isValid()) {
-          prefixIfaceMap[addr] = file;
-          if (file === this.name && this._isInPrefixes(addr, prefixes))
-            return addr;
-        }
-      }
+    const claims = await this._getPrefixClaims();
+    const blockedBy = (prefix, use) => claims.filter(claim => claim.prefix === prefix && this._isClaimBlocking(claim, use));
+    const cached = await fs.readFileAsync(`${r.getInterfacePDCacheDirectory(fromIface)}/${this.name}`, {encoding: 'utf8'}).then(c => c.trim()).catch(() => null);
+    const staticPrefixes = new Set(this._previousStaticPrefixes);
+    const candidates = cached ? [cached] : [];
+    for (const {addr} of this.getIPv6Snapshot().live) {
+      if (!staticPrefixes.has(this._getIPv6PrefixCidr(addr)))
+        candidates.push(addr);
     }
+    for (const candidate of candidates) {
+      const prefix = this._getIPv6PrefixCidr(candidate);
+      if (prefix && prefix.endsWith("/64") && this._isInPrefixes(prefix, prefixes) && blockedBy(prefix, "own").length === 0)
+        return prefix;
+    }
+    const exhausted = [];
     for (const prefix of prefixes) {
       for (let i = 0; true; i++) {
         const addr = this._calculateSubPrefix(prefix, i);
         if (!addr)
           break;
-        if (!prefixIfaceMap.hasOwnProperty(addr))
+        const claimed = blockedBy(this._getIPv6PrefixCidr(addr), "fresh");
+        if (claimed.length === 0)
           return addr;
+        exhausted.push(claimed);
       }
     }
+    if (exhausted.length > 0) {
+      this.log.error(`No /64 of ${prefixes.join(", ")} is free for ${this.name}, other LANs claim all of them`);
+      this._armPrefixRetry(exhausted);
+    }
     return null;
+  }
+
+  // seconds until a claim may be gone, Infinity for one that does not go by itself
+  _getClaimClearSeconds(claim) {
+    if (claim.source === "snapshot")
+      return SNAPSHOT_CLAIM_RETRY_SECONDS;
+    return claim.state === "deprecated" && _.isNumber(claim.validLft) ? Math.min(claim.validLft, MAX_DEPRECATED_PREFIX_LIFETIME) : Infinity;
+  }
+
+  // A retry for when the first /64 of the ones claimed could be free. A /64 that only live claims hold is not retried, it
+  // needs the other LAN to change first, and that LAN's own apply then reads this LAN's state.
+  _armPrefixRetry(slots) {
+    const seconds = Math.min(...slots.map(claims => Math.max(...claims.map(claim => this._getClaimClearSeconds(claim)))));
+    if (!isFinite(seconds))
+      return;
+    this._clearPrefixRetry();
+    this._prefixRetryTimer = setTimeout(() => {
+      this._prefixRetryTimer = null;
+      this.reapplyIpv6Settings(() => pl.getPluginInstance("interface", this.name) === this && this.networkConfig.enabled && this.networkConfig.ipv6DelegateFrom);
+    }, seconds * 1000 + Math.random() * PREFIX_RETRY_JITTER_MS);
+    this._prefixRetryTimer.unref();
+  }
+
+  _clearPrefixRetry() {
+    clearTimeout(this._prefixRetryTimer);
+    this._prefixRetryTimer = null;
   }
 
   async prepareEnvironment() {
@@ -529,6 +573,7 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async applyIpv6Settings() {
+    this._clearPrefixRetry();
     const disabled = this.isIPv6Enabled() ? 0 : 1;
     await execFile("sudo", ["sysctl", "-w", `net.ipv6.conf.${this.getEscapedNameForSysctl()}.disable_ipv6=${disabled}`])
       .catch((err) => {
@@ -651,7 +696,8 @@ class InterfaceBasePlugin extends Plugin {
                 this.log.error(`Invalid sub-prefix ${subPrefix.correctForm()} for ${this.name}`);
               } else {
                 // the suffix of the delegated interface is always 1
-                await execFile("sudo", ["ip", "-6", "addr", "add", `${addr.correctForm()}1/${addr.subnetMask}`, "dev", this.name]).catch((err) => {
+                // replace, so that a deprecated entry of the same address is live again, add fails with File exists
+                await execFile("sudo", ["ip", "-6", "addr", "replace", `${addr.correctForm()}1/${addr.subnetMask}`, "dev", this.name]).catch((err) => {
                   this.log.debug(`Failed to set ipv6 addr ${subPrefix} for interface ${this.name}`, err.message);
                 });
                 ipChanged = true;
@@ -734,6 +780,13 @@ class InterfaceBasePlugin extends Plugin {
   clearIPv6Snapshot() {
     this._previousIP6s = null;
     this._previousDeprecatedIP6s = null;
+    this._previousStaticPrefixes = null;
+  }
+
+  // the prefixes of the static ipv6 addresses in the config
+  _getStaticIPv6Prefixes() {
+    const ipv6 = this.networkConfig.ipv6;
+    return (_.isString(ipv6) ? [ipv6] : _.isArray(ipv6) ? ipv6 : []).map(addr => this._getIPv6PrefixCidr(addr)).filter(Boolean);
   }
 
   // the addresses this LAN held when it was flushed, deprecated ones that have not expired yet with what is left of them
@@ -808,8 +861,11 @@ class InterfaceBasePlugin extends Plugin {
       pl.scheduleReapply();
   }
 
-  async reapplyIpv6Settings() {
-    pl.acquireApplyLock(async () => {
+  // stillWanted is checked once the lock is held, for a reapply that was scheduled earlier
+  async reapplyIpv6Settings(stillWanted = () => true) {
+    return pl.acquireApplyLock(async () => {
+      if (!stillWanted())
+        return;
       await this.flushIP(6).then(() => this.applyIpv6Settings()).then(() => this.changeRoutingTables()).then(() => {
         // trigger downstream plugins to reapply, e.g., nat for ipv6
         this.notifyIpChanged();
