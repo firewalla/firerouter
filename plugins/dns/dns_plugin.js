@@ -364,10 +364,17 @@ class DNSPlugin extends Plugin {
     return cmdline && cmdline.includes(this._getConfFilePath()) ? pid : null;
   }
 
+  // stops this instance's dnsmasq, the launcher starts it again. false if it was not running or the kill failed
+  async _killInstancePid() {
+    const pid = await this._getInstancePid();
+    if (!pid)
+      return false;
+    return execFile("sudo", ["kill", pid]).then(() => true).catch(() => false);
+  }
+
   // the launcher starts a stopped instance again with its current conf, an instance it does not run needs a restart of all
   async _restartInstance() {
-    const pid = await this._getInstancePid();
-    if (pid && await execFile("sudo", ["kill", pid]).then(() => true).catch(() => false)) {
+    if (await this._killInstancePid()) {
       this.log.info(`Restarted dnsmasq of ${this.name}`);
       return;
     }
