@@ -159,9 +159,22 @@ function getLastAppliedTimestamp() {
   return lastAppliedTimestamp;
 }
 
+// what flushIP took of a LAN's addresses is only good for the lock hold it was taken in. An apply that was skipped or
+// failed must not keep a prefix reserved after it. Through exports so that a test can substitute the instances
+function clearIPv6Snapshots() {
+  for (const instance of Object.values(module.exports.getPluginInstances("interface") || {}))
+    instance.clearIPv6Snapshot();
+}
+
 // the one place the apply lock is taken
 function withApplyLock(func) {
-  return lock.acquire(LOCK_REAPPLY, func);
+  return lock.acquire(LOCK_REAPPLY, async () => {
+    try {
+      return await func();
+    } finally {
+      clearIPv6Snapshots();
+    }
+  });
 }
 
 async function acquireApplyLock(func) {

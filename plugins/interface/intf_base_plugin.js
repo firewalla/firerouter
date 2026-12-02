@@ -536,7 +536,7 @@ class InterfaceBasePlugin extends Plugin {
       });
 
     if(disabled) {
-      this._previousIP6s = null;
+      this.clearIPv6Snapshot();
       return;
     }
 
@@ -659,6 +659,7 @@ class InterfaceBasePlugin extends Plugin {
               if (ipChanged) {
                 // write newly assigned prefixes to the cache file
                 await fs.writeFileAsync(`${r.getInterfacePDCacheDirectory(fromIface)}/${this.name}`, subPrefix, { encoding: 'utf8' }).catch((err) => { });
+                await this._evictForeignDeprecatedCopies(this._getIPv6PrefixCidr(subPrefix));
               }
             }
           });
@@ -726,8 +727,85 @@ class InterfaceBasePlugin extends Plugin {
     }
     // the new addresses are in place now, so this can tell which prefixes are really gone
     await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s, this._previousDeprecatedIP6s);
+    this.clearIPv6Snapshot();
+  }
+
+  // what flushIP took lives until the apply after it ends, or the apply lock is released if that apply never ran
+  clearIPv6Snapshot() {
     this._previousIP6s = null;
     this._previousDeprecatedIP6s = null;
+  }
+
+  // the addresses this LAN held when it was flushed, deprecated ones that have not expired yet with what is left of them
+  getIPv6Snapshot() {
+    const now = Date.now() / 1000;
+    return {
+      live: this._previousIP6s || [],
+      deprecated: (this._previousDeprecatedIP6s || [])
+        .filter(({expiresAt}) => !_.isNumber(expiresAt) || expiresAt > now)
+        .map(({addr, expiresAt}) => ({addr, validLft: _.isNumber(expiresAt) ? Math.round(expiresAt - now) : null}))
+    };
+  }
+
+  // The prefixes the other LANs hold, from the kernel, from what flushIP took of them and from the pd_cache entries.
+  // A failed scan is no claims, which leaves the caller on its own LAN's view.
+  async _getPrefixClaims() {
+    const lans = Object.values(pl.getPluginInstances("interface") || {}).filter(i => i !== this && i.isLAN());
+    const claims = [];
+    const add = (iface, addr, state, source, validLft) => {
+      const prefix = this._getIPv6PrefixCidr(addr);
+      if (prefix)
+        claims.push({iface, addr, prefix, state, source, validLft});
+    };
+    const lines = await exec("ip -6 -o addr show scope global", {encoding: "utf8"})
+      .then(result => result.stdout.trim().split("\n").filter(line => line.length > 0))
+      .catch((err) => {
+        this.log.debug("Failed to list ipv6 addresses of all interfaces", err.message);
+        return [];
+      });
+    for (const line of lines) {
+      const {dev, addr, validLft, deprecated} = this._parseIPv6AddrLine(line);
+      if (addr && addr.includes("/") && lans.some(lan => lan.name === dev))
+        add(dev, addr, deprecated ? "deprecated" : "live", "kernel", validLft);
+    }
+    for (const lan of lans) {
+      const {live, deprecated} = lan.getIPv6Snapshot();
+      live.forEach(({addr}) => add(lan.name, addr, "live", "snapshot", null));
+      deprecated.forEach(({addr, validLft}) => add(lan.name, addr, "deprecated", "snapshot", validLft));
+    }
+    const fromIfaces = new Set([this, ...lans].map(i => i.networkConfig && i.networkConfig.ipv6DelegateFrom).filter(Boolean));
+    for (const fromIface of fromIfaces) {
+      const dir = r.getInterfacePDCacheDirectory(fromIface);
+      for (const file of await fs.readdirAsync(dir).catch(() => [])) {
+        const addr = file === this.name ? null : await fs.readFileAsync(`${dir}/${file}`, {encoding: "utf8"}).then(c => c.trim()).catch(() => null);
+        if (addr)
+          add(file, addr, "live", "cache", null);
+      }
+    }
+    return claims;
+  }
+
+  // Whether another LAN's claim keeps this LAN off a prefix. A live claim always does. A deprecated one does for a new
+  // pick ("fresh") and, from the kernel, for a deprecated copy ("guard"), never for a prefix this LAN held live ("own").
+  _isClaimBlocking(claim, use) {
+    return claim.state === "live" || use === "fresh" || (use === "guard" && claim.source === "kernel");
+  }
+
+  // The other LANs' deprecated copies of a /64 this LAN holds live are removed, they would keep dnsmasq of one of the two
+  // LANs from binding it. What depends on those LANs is marked, the LANs themselves are not applied again.
+  async _evictForeignDeprecatedCopies(prefix) {
+    const copies = (await this._getPrefixClaims()).filter(c => c.state === "deprecated" && c.source === "kernel" && c.prefix === prefix);
+    const evicted = new Set();
+    for (const {iface, addr} of copies) {
+      this.log.info(`Removing deprecated ${addr} from ${iface}, ${prefix} is live on ${this.name}`);
+      await execFile("sudo", ["ip", "-6", "addr", "del", addr, "dev", iface]).then(() => evicted.add(iface)).catch((err) => {
+        this.log.warn(`Failed to remove deprecated ipv6 addr ${addr} from ${iface}`, err.message);
+      });
+    }
+    for (const iface of evicted)
+      pl.getPluginInstance("interface", iface).notifyIpChanged();
+    if (evicted.size)
+      pl.scheduleReapply();
   }
 
   async reapplyIpv6Settings() {
@@ -831,7 +909,15 @@ class InterfaceBasePlugin extends Plugin {
       return;
     await this._flushDeprecatedIPv6Addresses();
     const currentPrefixes = await this._getLivePrefixSet();
-    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes);
+    const claims = (await this._getPrefixClaims()).filter(claim => this._isClaimBlocking(claim, "guard"));
+    const toDeprecate = [];
+    for (const entry of this._selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes)) {
+      const holder = claims.find(claim => claim.prefix === entry.prefix);
+      if (holder)
+        this.log.info(`Not keeping previous ipv6 prefix ${entry.prefix} on ${this.name}, ${holder.iface} holds it`);
+      else
+        toDeprecate.push(entry);
+    }
 
     for (const {addr, prefix, expiresAt} of toDeprecate) {
       let lifetime;
