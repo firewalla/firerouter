@@ -599,13 +599,7 @@ class NetworkConfigManager {
 
     if (wlan) results.push(wlan)
 
-    const selfWlanMacs = []
-    const config = await this.getActiveConfig()
-    const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
-    for (const intf of hostapdIntf) {
-      const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
-      selfWlanMacs.push(buffer.toString().trim().toUpperCase())
-    }
+    const selfWlanMacs = await this._getSelfWlanMacs()
     await platform.setDFSScanState(false);
 
     return _.sortBy(results.filter(r => !selfWlanMacs.includes(r.mac)), 'channel')
@@ -635,6 +629,14 @@ class NetworkConfigManager {
       }
     }
     const apScanInterface = platform.getAPScanInterface();
+    if (!waitForScan) {
+      const searching = await this._getSearchingStaWlans(apScanInterface).catch((err) => {
+        log.warn('Failed to read the scan results of the Wi-Fi client', err.message);
+        return null;
+      });
+      if (searching)
+        return searching;
+    }
     const intfPlugin = pluginLoader.getPluginInstance('interface', apScanInterface);
     if (!intfPlugin) {
       log.warn(`AP scan interface ${apScanInterface} is not found in network config`);
@@ -713,25 +715,11 @@ class NetworkConfigManager {
                 break
               }
 
-              const split = line.split('\t');
-              if (split.length < 4) { 
+              const wlan = this._parseBssLine(line)
+              if (!wlan) {
                 log.verbose('ignoring line', line)
                 break
               }
-
-              const mac = split.shift().toUpperCase()
-              const freq = parseInt(split.shift())
-              const signal = parseInt(split.shift())
-              const flags = split.shift().split(/[\[\]]/).filter(Boolean)
-
-              const wlan = { mac, freq, signal, flags }
-
-              wlan.ssid = util.parseEscapedString(split.shift())
-              const testSet = new Set(wlan.ssid)
-              if (testSet.size == 1 && testSet.values().next().value == '\x00') {
-                wlan.ssid = ""
-              }
-
               results.push(wlan)
 
               break
@@ -771,13 +759,7 @@ class NetworkConfigManager {
         }
       })
 
-      const selfWlanMacs = []
-      const config = await this.getActiveConfig()
-      const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
-      for (const intf of hostapdIntf) {
-        const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
-        selfWlanMacs.push(buffer.toString().trim().toUpperCase())
-      }
+      const selfWlanMacs = await this._getSelfWlanMacs()
 
       return await new Promise((resolve, reject) => {
         deferred.promise.then(() => {
@@ -798,6 +780,58 @@ class NetworkConfigManager {
         WLANInterfacePlugin.releaseAPScanInterface();
       }
     }
+  }
+
+  // a Wi-Fi client searching for its network scans all channels every few seconds on the radio the AP scan interface shares,
+  // which then has its scans refused and nothing to return for a minute. The client's own results are as fresh, null if it
+  // has none or is not searching
+  async _getSearchingStaWlans(apScanInterface) {
+    const staIntf = platform.getWifiClientInterface();
+    if (!staIntf || staIntf === apScanInterface)
+      return null;
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const WLANInterfacePlugin = require('../plugins/interface/wlan_intf_plugin');
+    const staPlugin = pluginLoader.getPluginInstance('interface', staIntf);
+    if (!staPlugin || _.get(await staPlugin.getWpaStatus().catch(() => null), "wpa_state") !== "SCANNING")
+      return null;
+    const result = await WLANInterfacePlugin.execWpaCli(staIntf, `${r.getRuntimeFolder()}/wpa_supplicant/${staIntf}`, [platform.getWpaCliScanResultCommand()]);
+    const selfWlanMacs = await this._getSelfWlanMacs();
+    const wlans = result.stdout.split('\n').slice(1).map(line => this._parseBssLine(line)).filter(wlan => wlan && !selfWlanMacs.includes(wlan.mac));
+    if (_.isEmpty(wlans))
+      return null;
+    log.info(`${staIntf} is searching for its network, returning the ${wlans.length} SSIDs of its scans`);
+    this.lastWlanScan = {ts: Date.now(), wlans};
+    return wlans;
+  }
+
+  // a row of scan_result or all_bss: bssid, frequency, signal level, flags and ssid separated by tabs, null for anything else
+  _parseBssLine(line) {
+    const split = line.split('\t');
+    if (split.length < 4)
+      return null;
+    const mac = split.shift().toUpperCase()
+    const freq = parseInt(split.shift())
+    const signal = parseInt(split.shift())
+    const flags = split.shift().split(/[\[\]]/).filter(Boolean)
+    const wlan = { mac, freq, signal, flags }
+    wlan.ssid = util.parseEscapedString(split.shift())
+    const testSet = new Set(wlan.ssid)
+    if (testSet.size == 1 && testSet.values().next().value == '\x00') {
+      wlan.ssid = ""
+    }
+    return wlan
+  }
+
+  // MAC addresses of the box's own APs, left out of scan results
+  async _getSelfWlanMacs() {
+    const selfWlanMacs = []
+    const config = await this.getActiveConfig()
+    const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
+    for (const intf of hostapdIntf) {
+      const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
+      selfWlanMacs.push(buffer.toString().trim().toUpperCase())
+    }
+    return selfWlanMacs
   }
 
   // the most recent non-empty result of getWlansViaWpaSupplicant, null if older than maxAge milliseconds
