@@ -159,8 +159,13 @@ function getLastAppliedTimestamp() {
   return lastAppliedTimestamp;
 }
 
+// the one place the apply lock is taken
+function withApplyLock(func) {
+  return lock.acquire(LOCK_REAPPLY, func);
+}
+
 async function acquireApplyLock(func) {
-  return lock.acquire(LOCK_REAPPLY, async () => {
+  return withApplyLock(async () => {
     await func()
   }).catch((err) => {
     log.error(`Failed to run async function with apply lock`, err.message);
@@ -230,7 +235,7 @@ async function publishChangeFlags() {
 
 async function reapply(config, dryRun = false) {
   let t1, t2;
-  return await lock.acquire(LOCK_REAPPLY, async () => {
+  return await withApplyLock(async () => {
    try {
     t1 = Date.now() / 1000;
     applyInProgress = true;
@@ -405,7 +410,7 @@ async function reapply(config, dryRun = false) {
 // stays marked, so the next reapply retries it although its config did not change. Returns the errors, or null if configs
 // names an instance that does not exist
 async function reapplyInstances(category, configs) {
-  return lock.acquire(LOCK_REAPPLY, async () => {
+  return withApplyLock(async () => {
     const t1 = Date.now() / 1000;
     const existing = pluginCategoryMap[category] || {};
     if (Object.keys(configs).some(name => !existing[name]))
