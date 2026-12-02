@@ -884,7 +884,11 @@ class InterfaceBasePlugin extends Plugin {
       subscriber.propagateConfigChanged(Plugin.CHANGE_IP_ONLY);
   }
 
+  // null for anything that is not a valid address string: a bad config entry must not throw here, flush paths
+  // (and so the rollback of a failed apply) call this with whatever the config holds
   _getIPv6PrefixCidr(ip6) {
+    if (!_.isString(ip6))
+      return null;
     const addr = new Address6(ip6);
     if (!addr.isValid())
       return null;

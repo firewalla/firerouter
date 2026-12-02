@@ -963,6 +963,14 @@ describe('Test ipv6 prefix ownership between LANs', function(){
       expect(await pick(a)).to.equal(cidr(0));
     });
 
+    it('should skip an entry of the static ipv6 config that is not an address, instead of throwing in the flush', async() => {
+      const a = lan("br1", {ipv6: [null, {}, 5, "garbage", `${slot(1)}1/64`]});
+      own("br1", live("br1", 1), live("br1", 0));
+      await a.flushIP(6);
+      a.configure({enabled: true, meta: {type: "lan"}, ipv6DelegateFrom: 'eth0'});
+      expect(await pick(a)).to.equal(cidr(0));
+    });
+
     it('should pick the first slot nobody else claims', async() => {
       const a = lan("br1");
       const b = lan("br2");
