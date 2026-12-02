@@ -72,6 +72,14 @@ describe('Test ipv6 prefix renumbering', function(){
       expect(this.plugin._parseIPv6AddrShow('')).to.be.eql([]);
     });
 
+    it('should parse the device and the deprecated flag of an ip addr show line', async() => {
+      const line = (flags, lft) => `5: br0    inet6 2001:db8:aa::1/64 scope global ${flags}\\       valid_lft ${lft} preferred_lft 0sec`;
+      expect(this.plugin._parseIPv6AddrLine(line('deprecated ', '7195sec')))
+        .to.be.eql({dev: 'br0', addr: '2001:db8:aa::1/64', validLft: 7195, deprecated: true});
+      expect(this.plugin._parseIPv6AddrLine(line('', 'forever')))
+        .to.be.eql({dev: 'br0', addr: '2001:db8:aa::1/64', validLft: null, deprecated: false});
+    });
+
     it('should pick the prefix that just went away', async() => {
       const live = new Set(['2001:db8:9:1::/64']);
       const picked = this.plugin._selectPrefixesToDeprecate(

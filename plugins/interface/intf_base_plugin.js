@@ -437,6 +437,14 @@ class InterfaceBasePlugin extends Plugin {
     return `${subPrefix.correctForm()}/64`;
   }
 
+  _isInPrefixes(addr, prefixes) {
+    const addr6 = new Address6(addr);
+    return addr6.isValid() && prefixes.some(p => {
+      const prefix6 = new Address6(p);
+      return prefix6.isValid() && addr6.isInSubnet(prefix6);
+    });
+  }
+
   async _findSubPrefix(fromIface, prefixes) {
     const pdCacheDir = r.getInterfacePDCacheDirectory(fromIface);
     if (!_.isArray(prefixes))
@@ -446,17 +454,10 @@ class InterfaceBasePlugin extends Plugin {
     for (const file of files) {
       const addr = await fs.readFileAsync(`${pdCacheDir}/${file}`, { encoding: 'utf8' }).then(r => r.trim());
       if (addr) {
-        const addr6 = new Address6(addr);
-        if (addr6.isValid()) {
+        if (new Address6(addr).isValid()) {
           prefixIfaceMap[addr] = file;
-          if (file === this.name
-            && prefixes.some(p => {
-              const prefix6 = new Address6(p);
-              return prefix6.isValid() && addr6.isInSubnet(prefix6)
-            })
-          ) {
+          if (file === this.name && this._isInPrefixes(addr, prefixes))
             return addr;
-          }
         }
       }
     }
@@ -733,7 +734,7 @@ class InterfaceBasePlugin extends Plugin {
     pl.acquireApplyLock(async () => {
       await this.flushIP(6).then(() => this.applyIpv6Settings()).then(() => this.changeRoutingTables()).then(() => {
         // trigger downstream plugins to reapply, e.g., nat for ipv6
-        this.propagateConfigChanged(Plugin.CHANGE_IP_ONLY);
+        this.notifyIpChanged();
         this._reapplyNeeded = false;
         pl.scheduleReapply();
         return pl.publishIfaceChangeApplied();
@@ -741,6 +742,12 @@ class InterfaceBasePlugin extends Plugin {
         this.log.error(`Failed to reapply IPv6 settings on ${this.name}`, err.message);
       });
     });
+  }
+
+  // marks what depends on this interface (nat, dns, dhcp6), not the interface itself
+  notifyIpChanged() {
+    for (const subscriber of this.changeSubscribers)
+      subscriber.propagateConfigChanged(Plugin.CHANGE_IP_ONLY);
   }
 
   _getIPv6PrefixCidr(ip6) {
@@ -759,18 +766,27 @@ class InterfaceBasePlugin extends Plugin {
       });
   }
 
+  // one line of `ip -6 -o addr show`
+  _parseIPv6AddrLine(line) {
+    const validLft = line.match(/valid_lft (\d+)sec/);
+    const fields = line.trim().split(/\s+/);
+    return {dev: fields[1], addr: fields[3], validLft: validLft && Number(validLft[1]), deprecated: /\sdeprecated\s/.test(line)};
+  }
+
   _parseIPv6AddrShow(stdout) {
-    return (stdout || "").trim().split("\n").filter(line => line.length > 0).map((line) => {
-      const validLft = line.match(/valid_lft (\d+)sec/);
-      return {addr: line.trim().split(/\s+/)[3], validLft: validLft && Number(validLft[1])};
-    }).filter(a => a.addr && a.addr.includes("/"));
+    return (stdout || "").trim().split("\n").filter(line => line.length > 0).map(line => this._parseIPv6AddrLine(line))
+      .filter(a => a.addr && a.addr.includes("/")).map(({addr, validLft}) => ({addr, validLft}));
+  }
+
+  async _getLivePrefixSet() {
+    return new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
   }
 
   async getDeprecatedIPv6Prefixes() {
     const deprecated = await this._getGlobalIPv6Addresses(true);
     if (_.isEmpty(deprecated))
       return [];
-    const livePrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
+    const livePrefixes = await this._getLivePrefixSet();
     const prefixes = [];
     for (const {addr, validLft} of deprecated) {
       const prefix = this._getIPv6PrefixCidr(addr);
@@ -814,7 +830,7 @@ class InterfaceBasePlugin extends Plugin {
     if (!this.isLAN() || !this.isIPv6Enabled() || (_.isEmpty(previousIP6s) && _.isEmpty(previousDeprecatedIP6s)))
       return;
     await this._flushDeprecatedIPv6Addresses();
-    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
+    const currentPrefixes = await this._getLivePrefixSet();
     const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes);
 
     for (const {addr, prefix, expiresAt} of toDeprecate) {
