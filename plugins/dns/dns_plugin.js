@@ -36,6 +36,10 @@ const log = require('../../util/logger.js')('DNSPlugin');
 
 let _restartTask = null;
 
+// how long a stopped sibling instance gets to give up its socket, checked every interval
+const RELEASE_POLLS = 5;
+const RELEASE_POLL_INTERVAL_MS = 200;
+
 const dnsConfTemplate = r.getFireRouterHome() + "/etc/dnsmasq.dns.conf.template";
 
 class DNSPlugin extends Plugin {
@@ -372,6 +376,81 @@ class DNSPlugin extends Plugin {
     return execFile("sudo", ["kill", pid]).then(() => true).catch(() => false);
   }
 
+  // the listeners on port 53 as [{addr, pids}], null if ss failed
+  async _getDnsListeners() {
+    // no -H: older iproute2 does not have it, the header line is skipped below
+    const stdout = await execFile("sudo", ["ss", "-lntup", "sport = :53"], {encoding: "utf8"}).then(result => result.stdout).catch((err) => {
+      this.log.warn("Failed to list the listeners on port 53", err.message);
+      return null;
+    });
+    if (stdout === null)
+      return null;
+    // tcp and udp of one address are one listener
+    const pidsOf = {};
+    for (const line of stdout.split("\n").filter(l => /^\s*(tcp|udp)/.test(l))) {
+      const local = line.trim().split(/\s+/)[4];
+      const addr6 = local && new Address6(local.slice(0, local.lastIndexOf(":")).replace(/^\[|\]$/g, "").replace(/%.*$/, ""));
+      if (addr6 && addr6.isValid())
+        pidsOf[addr6.correctForm()] = _.union(pidsOf[addr6.correctForm()], (line.match(/pid=\d+/g) || []).map(m => m.slice(4)));
+    }
+    return Object.keys(pidsOf).map(addr => ({addr, pids: pidsOf[addr]}));
+  }
+
+  // A socket outlives the address it is bound to, so the dnsmasq of a LAN that gave up the address keeps listening on it.
+  // Stops that dnsmasq, the launcher starts it again without the address, and waits for the socket to go.
+  async _releaseStaleSiblingListeners(ip6s) {
+    const own = new Set(ip6s.map(a => new Address6(a.split("/")[0])).filter(a => a.isValid()).map(a => a.correctForm()));
+    const listeners = await this._getDnsListeners();
+    if (!listeners)
+      return;
+    const ownPid = await this._getInstancePid();
+    const siblings = Object.values(pl.getPluginInstances("dns") || {}).filter(i => i !== this && i.name !== "default");
+    const released = [];
+    const stopped = new Set();
+    for (const {addr, pids} of listeners.filter(l => own.has(l.addr) && !l.pids.includes(ownPid))) {
+      let sibling = null;
+      for (const candidate of siblings) {
+        const pid = await candidate._getInstancePid();
+        if (pid && pids.includes(pid))
+          sibling = candidate;
+      }
+      if (!sibling) {
+        this.log.warn(`${addr} is listened on by pid ${pids.join()}, which is no dnsmasq of ours, ${this.name} may fail to bind it`);
+        continue;
+      }
+      const siblingIntf = pl.getPluginInstance("interface", sibling.name);
+      const siblingAddrs = siblingIntf && await siblingIntf.getIPv6Addresses();
+      if (!siblingAddrs || siblingAddrs.some(a => a.split("/")[0] === addr)) {
+        this.log.warn(`${addr} may still be on ${sibling.name}, ${this.name} may fail to bind it`);
+        continue;
+      }
+      if (stopped.has(sibling.name) || await sibling._killInstancePid()) {
+        stopped.add(sibling.name);
+        // the launcher starts it again on the addresses its bridge has now, forget what it was applied with so the
+        // next apply restarts it when the address is given back, even if the set is then the same as it was
+        sibling._bindState = null;
+        released.push({addr, pids, name: sibling.name, killedAt: Date.now()});
+      }
+    }
+    for (const {addr, pids, name, killedAt} of released) {
+      let gone = false;
+      let unverified = false;
+      for (let i = 0; i < RELEASE_POLLS && !gone; i++) {
+        await Promise.delay(RELEASE_POLL_INTERVAL_MS);
+        const now = await this._getDnsListeners();
+        unverified = !now;
+        gone = unverified || !now.some(l => l.addr === addr && l.pids.some(pid => pids.includes(pid)));
+      }
+      const waited = Date.now() - killedAt;
+      if (unverified)
+        this.log.info(`Stopped dnsmasq of ${name}, which no longer has ${addr}, ss failed so its socket was not checked after ${waited}ms`);
+      else if (gone)
+        this.log.info(`Stopped dnsmasq of ${name}, which no longer has ${addr}, and its socket was gone after ${waited}ms`);
+      else
+        this.log.warn(`Stopped dnsmasq of ${name}, which no longer has ${addr}, but its socket was still there after ${waited}ms`);
+    }
+  }
+
   // the launcher starts a stopped instance again with its current conf, an instance it does not run needs a restart of all
   async _restartInstance() {
     if (await this._killInstancePid()) {
@@ -442,9 +521,10 @@ class DNSPlugin extends Plugin {
     const ifindex = await fs.readFileAsync(`/sys/class/net/${this.name}/ifindex`, {encoding: "utf8"}).then(c => c.trim()).catch(() => null);
     const bindChanged = this._updateBindState(ifindex, state);
     if (await this.writeDNSConfFile() || bindChanged) {
-      if (confExisted)
+      if (confExisted) {
+        await this._releaseStaleSiblingListeners(state.ip6 || []);
         await this._restartInstance();
-      else
+      } else
         this._restartService();
     } else if (!await this._getInstancePid()) {
       // an unchanged conf from before a boot, or a stopped firerouter_dns

@@ -632,14 +632,16 @@ describe('Test interface base dhcp6', function(){
     });
 
     describe('VPN client dns confs', () => {
-      const DNSPlugin = require('../../plugins/dns/dns_plugin.js');
-      const origRemove = DNSPlugin.removeVPNClientDnsConfs;
-      let removals;
+      // required when each case starts, the plugin code requires it at run time too: another suite
+      // may have dropped the module from the require cache since this file was loaded
+      let DNSPlugin, origRemove, removals;
       beforeEach(() => {
+        DNSPlugin = require('../../plugins/dns/dns_plugin.js');
+        origRemove = DNSPlugin.removeVPNClientDnsConfs;
         removals = 0;
         DNSPlugin.removeVPNClientDnsConfs = async () => { removals++; return []; };
       });
-      after(() => { DNSPlugin.removeVPNClientDnsConfs = origRemove; });
+      afterEach(() => { DNSPlugin.removeVPNClientDnsConfs = origRemove; });
 
       it('should remove them on a redirect before firemain has started', async() => {
         await check("302,http://portal.example.com/", "wlan0", false);
