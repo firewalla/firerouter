@@ -361,4 +361,57 @@ describe('Test switchWifi early failure', function() {
     expect(result).to.eql(['FAIL']);
     expect(wpaOf().slice(-2)).to.eql(['reconfigure', 'select_network 0']);
   });
+
+  // end the attempt right away whichever network is selected, so a wrong pick fails the test, not the timeout
+  const failSelected = (cmd) => {
+    const selected = cmd.match(/ select_network (\d+)$/);
+    if (selected)
+      emitLater(EVENT(selected[1], 'WRONG_KEY'));
+  };
+
+  // list_networks prints an ssid as wpa_supplicant's printf_encode does: a quote, a backslash and a
+  // tab come out as \", \\ and \t, other bytes outside printable ascii as \xNN
+  it('should not switch when the current network is an ssid with an escaped quote', async () => {
+    hooks.list = '0\tJoe\'s \\"lab\\"\tany\t[CURRENT]\n';
+    hooks.completed = true;
+    const result = await ncm.switchWifi('wlan0', 'Joe\'s "lab"', { key_mgmt: 'NONE' });
+    expect(result).to.eql([]);
+    expect(wpaOf()).to.eql([]);
+  });
+
+  it('should reuse a configured network whose ssid has a backslash or a tab', async () => {
+    for (const [printed, ssid] of [['C:\\\\lab', 'C:\\lab'], ['lab\\t2', 'lab\t2']]) {
+      calls = [];
+      hooks.list = `0\tOld\tany\t[CURRENT]\n1\t${printed}\tany\t\n`;
+      hooks.onCommand = failSelected;
+      await ncm.switchWifi('wlan0', ssid, { key_mgmt: 'NONE' });
+      expect(wpaOf()).to.not.include('add_network');
+      expect(wpaOf()).to.include('select_network 1');
+    }
+  });
+
+  it('should not read an escaped backslash followed by x as a hex byte', async () => {
+    // the ssid a\x41 is printed a\\x41, it is not aA
+    hooks.list = '0\tOld\tany\t[CURRENT]\n1\taA\tany\t\n2\ta\\\\x41\tany\t\n';
+    hooks.onCommand = failSelected;
+    await ncm.switchWifi('wlan0', 'a\\x41', { key_mgmt: 'NONE' });
+    expect(wpaOf()).to.include('select_network 2');
+    expect(wpaOf()).to.not.include('select_network 1');
+  });
+
+  it('should still match a non ascii ssid printed as hex bytes', async () => {
+    hooks.list = '0\tcaf\\xc3\\xa9\tany\t[CURRENT]\n';
+    hooks.completed = true;
+    const result = await ncm.switchWifi('wlan0', 'caf\u00e9', { key_mgmt: 'NONE' });
+    expect(result).to.eql([]);
+    expect(wpaOf()).to.eql([]);
+  });
+
+  it('should add the network when none is configured yet', async () => {
+    hooks.list = '';
+    hooks.onCommand = failSelected;
+    await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' });
+    expect(wpaOf()).to.include('add_network');
+    expect(wpaOf().filter(c => /^(enable|select)_network\s*$/.test(c))).to.eql([]);
+  });
 });
