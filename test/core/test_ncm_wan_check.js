@@ -63,21 +63,24 @@ describe('Test manual WAN connectivity check', function() {
 
   describe('reuse of a live check that just passed', function() {
     let intfPlugin, checks, result, http;
-    const origNow = Date.now;
+    const origNow = ncm._now;
     let now;
 
     beforeEach(() => {
       now = 1000000;
-      Date.now = () => now;
+      ncm._now = () => now;
       checks = 0;
       result = {active: true, carrier: true, failures: []};
       http = {statusCode: 200, expectedCode: 200, redirectURL: "", contentMismatch: false};
       ncm._livePass = {};
       ncm._otherChecks = {};
+      ncm._runningChecks = {};
       intfPlugin = {
         isWAN: () => true,
         networkConfig: {dhcp: true},
         stateChangeCount: 1,
+        ip4s: ["192.0.2.10/24"],
+        getIPv4Addresses: async () => intfPlugin.ip4s,
         ready: true,
         isReady: () => intfPlugin.ready,
         checkWanConnectivity: async () => { checks++; return _.cloneDeep(result); },
@@ -88,7 +91,7 @@ describe('Test manual WAN connectivity check', function() {
       pl.getPluginInstance = (category, name) => category === "interface" && name === "wlan0" ? intfPlugin : null;
     });
     afterEach(() => {
-      Date.now = origNow;
+      ncm._now = origNow;
       ncm._livePass = {};
     });
 
@@ -105,12 +108,15 @@ describe('Test manual WAN connectivity check', function() {
 
     it('should check again once the WAN changed or is no longer ready', async () => {
       const changes = [
-        () => { intfPlugin.networkConfig = {dhcp: true}; },
+        () => { intfPlugin.networkConfig = {dhcp: false}; },
         () => { intfPlugin.stateChangeCount++; },
+        // a lease that expired, no event
+        () => { intfPlugin.ip4s = null; },
         () => { intfPlugin.ready = false; },
       ];
       for (const change of changes) {
         ncm._livePass = {};
+        intfPlugin.ip4s = ["192.0.2.10/24"];
         intfPlugin.ready = true;
         checks = 0;
         await ncm._liveCheckWan("wlan0");
@@ -118,6 +124,59 @@ describe('Test manual WAN connectivity check', function() {
         await ncm._liveCheckWan("wlan0");
         expect(checks, change.toString()).to.equal(2);
       }
+    });
+
+    it('should take a check across a reapply that configured the WAN again with an equal config', async () => {
+      await ncm._liveCheckWan("wlan0");
+      intfPlugin.networkConfig = _.cloneDeep(intfPlugin.networkConfig);
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(1);
+    });
+
+    it('should join a check of the WAN that is running, unless the WAN changed since it started', async () => {
+      let release;
+      const gate = new Promise(resolve => release = resolve);
+      intfPlugin.checkWanConnectivity = async () => { checks++; await gate; return _.cloneDeep(result); };
+      const first = ncm._liveCheckWan("wlan0");
+      const second = ncm._liveCheckWan("wlan0");
+      await new Promise(resolve => setImmediate(resolve));
+      intfPlugin.stateChangeCount++;
+      const third = ncm._liveCheckWan("wlan0");
+      await new Promise(resolve => setImmediate(resolve));
+      release();
+      const results = await Promise.all([first, second, third]);
+      expect(checks).to.equal(2);
+      expect(results.every(r => r.active)).to.equal(true);
+    });
+
+    it('should see a change counted while it looks up the addresses', async () => {
+      await ncm._liveCheckWan("wlan0");
+      // e.g. the periodic check finds a portal meanwhile
+      intfPlugin.getIPv4Addresses = async () => { intfPlugin.stateChangeCount++; return intfPlugin.ip4s; };
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
+    });
+
+    it('should not take a check of an instance the WAN was created again as', async () => {
+      await ncm._liveCheckWan("wlan0");
+      intfPlugin = Object.assign({}, intfPlugin);
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
+    });
+
+    it('should not take a check from a time ahead of the clock', async () => {
+      await ncm._liveCheckWan("wlan0");
+      now -= 60000;
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
+    });
+
+    it('should not take a check after a check of the interface by anyone found a captive portal', async () => {
+      await ncm._liveCheckWan("wlan0");
+      // e.g. the periodic check, it counts it on the interface
+      intfPlugin.stateChangeCount++;
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
     });
 
     it('should not take a check that failed', async () => {
