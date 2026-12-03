@@ -311,13 +311,13 @@ router.post('/set',
             transactionGen++;
             inTransaction = false;
             currentTransID = null;
-            log.info("Commit config change transaction: " + JSON.stringify(newConfig));
+            log.info("Commit config change transaction, ncid", newConfig.ncid);
             res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
             return;
           case T_OP_REVERT:
             // previous persisted config will be applied in the code below
             newConfig = await ncm.getActiveConfig(false);
-            log.info("Manually revert back to previous persisted config: " + JSON.stringify(newConfig));
+            log.info("Manually revert back to previous persisted config, ncid", newConfig.ncid);
             if (transactionTask)
               clearTimeout(transactionTask);
             transactionGen++;
@@ -361,10 +361,7 @@ router.post('/set',
                   return;
                 }
                 const oldConfig = await ncm.getActiveConfig(false);
-                log.info(
-                  "Automatically revert back to previous persisted config: " +
-                  JSON.stringify(oldConfig)
-                );
+                log.info("Automatically revert back to previous persisted config, ncid", oldConfig && oldConfig.ncid);
                 await ncm.tryApplyConfig(oldConfig).catch((err) => {
                   log.error(
                     `Failed to automatically revert to old config`,
