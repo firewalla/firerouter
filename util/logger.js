@@ -47,11 +47,19 @@ if (process.env.FWDEBUG) {
   console.log("LOGGER SET TO", globalLogLevel);
 }
 
-const keysToRedact = new Set(["password", "passwd", "psk", "key", "psks"]);
+// hostapd params and wpa_supplicant networks pass these through from the network config by name
+const keysToRedact = new Set([
+  "password", "passwd", "psk", "key", "psks", "privateKey", "presharedKey",
+  "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
+  "private_key_passwd", "private_key2_passwd"
+]);
 
 function redactLog(obj, redactRequired = false, depth) {
-  if (!obj || depth > 5)
+  if (!obj)
     return obj;
+  // past the limit nothing below is checked, so it must not be printed either
+  if (depth > 5)
+    return _.isArray(obj) ? "[Array]" : "[Object]";
   // obj should be either object or array
   const objCopy = _.isArray(obj) ? [] : Object.create(obj);
   try {
@@ -264,3 +272,5 @@ module.exports = function (component) {
 
   return wrap;
 };
+
+module.exports.argumentsToString = argumentsToString;
