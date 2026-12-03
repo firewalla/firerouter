@@ -20,6 +20,7 @@ const path = require('path');
 process.env.FIREROUTER_HOME = process.env.FIREROUTER_HOME || path.resolve(__dirname, '../..');
 
 const expect = require('chai').expect;
+const _ = require('lodash');
 const pl = require('../../plugins/plugin_loader.js');
 const ncm = require('../../core/network_config_mgr.js');
 
@@ -58,5 +59,142 @@ describe('Test manual WAN connectivity check', function() {
     await ncm.checkWanConnectivity("wlan0", {});
     expect(local).to.eql([]);
     expect(propagated).to.eql([]);
+  });
+
+  describe('reuse of a live check that just passed', function() {
+    let intfPlugin, checks, result, http;
+    const origNow = Date.now;
+    let now;
+
+    beforeEach(() => {
+      now = 1000000;
+      Date.now = () => now;
+      checks = 0;
+      result = {active: true, carrier: true, failures: []};
+      http = {statusCode: 200, expectedCode: 200, redirectURL: "", contentMismatch: false};
+      ncm._livePass = {};
+      ncm._otherChecks = {};
+      intfPlugin = {
+        isWAN: () => true,
+        networkConfig: {dhcp: true},
+        stateChangeCount: 1,
+        ready: true,
+        isReady: () => intfPlugin.ready,
+        checkWanConnectivity: async () => { checks++; return _.cloneDeep(result); },
+        checkHttpStatus: async () => _.cloneDeep(http),
+        onEvent: () => {},
+        propagateEvent: () => {},
+      };
+      pl.getPluginInstance = (category, name) => category === "interface" && name === "wlan0" ? intfPlugin : null;
+    });
+    afterEach(() => {
+      Date.now = origNow;
+      ncm._livePass = {};
+    });
+
+    it('should take a check that passed less than 10s ago', async () => {
+      await ncm._liveCheckWan("wlan0");
+      now += 9000;
+      const second = await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(1);
+      expect(second).to.include({active: true});
+      now += 2000;
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
+    });
+
+    it('should check again once the WAN changed or is no longer ready', async () => {
+      const changes = [
+        () => { intfPlugin.networkConfig = {dhcp: true}; },
+        () => { intfPlugin.stateChangeCount++; },
+        () => { intfPlugin.ready = false; },
+      ];
+      for (const change of changes) {
+        ncm._livePass = {};
+        intfPlugin.ready = true;
+        checks = 0;
+        await ncm._liveCheckWan("wlan0");
+        change();
+        await ncm._liveCheckWan("wlan0");
+        expect(checks, change.toString()).to.equal(2);
+      }
+    });
+
+    it('should not take a check that failed', async () => {
+      result = {active: true, carrier: true, failures: [{type: "http"}]};
+      await ncm._liveCheckWan("wlan0");
+      await ncm._liveCheckWan("wlan0");
+      result = {active: false, carrier: true, failures: [{type: "ping"}]};
+      await ncm._liveCheckWan("wlan0");
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(4);
+    });
+
+    it('should not take a check that found a captive portal or got no http answer', async () => {
+      for (const portal of [{statusCode: 302, expectedCode: 200, redirectURL: "http://portal/login"},
+        {statusCode: 302, expectedCode: 200, redirectURL: "http://captive.firewalla.com", contentMismatch: true}, null]) {
+        ncm._livePass = {};
+        checks = 0;
+        http = portal;
+        await ncm._liveCheckWan("wlan0");
+        await ncm._liveCheckWan("wlan0");
+        expect(checks, JSON.stringify(portal)).to.equal(2);
+      }
+      // logged in: the pass is taken again until the portal is back
+      http = {statusCode: 200, expectedCode: 200, redirectURL: "", contentMismatch: false};
+      checks = 0;
+      await ncm._liveCheckWan("wlan0");
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(1);
+      http = {statusCode: 302, expectedCode: 200, redirectURL: "http://portal/login"};
+      await ncm.checkWanConnectivity("wlan0", {});
+      const after = await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(3);
+      expect(after.http.statusCode).to.equal(302);
+    });
+
+    it('should check again after a failed check of the WAN asked for elsewhere', async () => {
+      await ncm._liveCheckWan("wlan0");
+      result = {active: false, carrier: true, failures: [{type: "ping"}]};
+      await ncm.checkWanConnectivity("wlan0", {});
+      result = {active: true, carrier: true, failures: []};
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(3);
+    });
+
+    it('should not take a check during which the WAN changed', async () => {
+      intfPlugin.checkWanConnectivity = async () => { checks++; intfPlugin.stateChangeCount++; return _.cloneDeep(result); };
+      await ncm._liveCheckWan("wlan0");
+      await ncm._liveCheckWan("wlan0");
+      expect(checks).to.equal(2);
+    });
+  });
+
+  describe('state changes an interface counts', function() {
+    const InterfaceBasePlugin = require('../../plugins/interface/intf_base_plugin.js');
+    const event = require('../../core/event.js');
+
+    it('should count the events of its link, uplink, address and DNS and a check with failures', () => {
+      const plugin = new InterfaceBasePlugin("wlan0");
+      plugin.onEvent = () => {};
+      const count = () => plugin.stateChangeCount || 0;
+      plugin.propagateEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: "wlan0", active: true, forceState: true}));
+      expect(count()).to.equal(0);
+      for (const type of [event.EVENT_WPA_DISCONNECTED, event.EVENT_WPA_CONNECTED, event.EVENT_IP_CHANGE, event.EVENT_IF_DOWN,
+        event.EVENT_DNS6_CHANGE])
+        plugin.propagateEvent(event.buildEvent(type, {intf: "wlan0"}));
+      plugin.propagateEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: "wlan0", active: false}));
+      plugin.propagateEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: "wlan0", active: true, failures: [{type: "http"}]}));
+      expect(count()).to.equal(7);
+    });
+
+    it('should count those of the interface it is set up on, e.g. the link of a pppoe', () => {
+      const eth = new InterfaceBasePlugin("eth1");
+      const pppoe = new InterfaceBasePlugin("pppoe0");
+      eth.onEvent = pppoe.onEvent = () => {};
+      eth.changeSubscribers.push(pppoe);
+      eth.propagateEvent(event.buildEvent(event.EVENT_IF_DOWN, {intf: "eth1"}));
+      expect(pppoe.stateChangeCount).to.equal(1);
+    });
   });
 });
