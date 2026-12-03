@@ -340,7 +340,9 @@ class NetworkConfigManager {
           for (const key of Object.keys(params)) {
             const value = await util.generateWpaSupplicantConfig(key, params);
             // the key is allowlisted above but the value is caller supplied, keep it out of a shell
-            const error = await wpaCliOK("set_network", String(selectedNetwork.id), key, String(value)).then(() => null).catch((err) => err.message);
+            // a failed run's message carries the command line, which holds the psk or password
+            const error = await wpaCliOK("set_network", String(selectedNetwork.id), key, String(value)).then(() => null)
+              .catch((err) => err.code !== undefined ? `Failed to set ${key} on ${intf}, wpa_cli exited with ${err.code}` : err.message);
             if (error) {
               await finish([error], undoDisable);
               return;
