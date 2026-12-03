@@ -206,16 +206,31 @@ describe('Test interface base dhcp6', function(){
     this.timeout(30000);
 
     before(async () => {
+        // the duid code writes to the runtime folder through `sudo tee`, reads the link address of the
+        // interface and keeps a record in redis. off-box that is a temp folder, a sudo that runs its
+        // arguments, a fixed address and no record
+        this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'firerouter_duid_'));
+        fs.mkdirSync(`${this.tmp}/run`);
+        fs.mkdirSync(`${this.tmp}/bin`);
+        fs.writeFileSync(`${this.tmp}/bin/sudo`, '#!/bin/sh\nexec "$@"\n', {mode: 0o755});
+        this.origRuntimeFolder = r.getRuntimeFolder;
+        this.origPath = process.env.PATH;
+        r.getRuntimeFolder = () => `${this.tmp}/run`;
+        process.env.PATH = `${this.tmp}/bin:${this.origPath}`;
         this.plugin = new InterfaceBasePlugin("eth0");
         this.plugin.configure({dhcp6:{}});
+        this.plugin.getLinkAddress = async () => "00:15:5d:58:de:4b";
+        this.plugin.saveDuidRecord = async () => {};
         // _genDuid returns early, with no value, when the duid on disk already carries the type
         // being asked for, so the first case only generates from an empty file. the name to empty
         // is the per-interface one _getDuid reads
-        await exec(`cat /dev/null | sudo tee ${r.getRuntimeFolder()}/dhcpcd-${this.plugin.name}.duid`).catch((err) => {});
+        fs.writeFileSync(`${r.getRuntimeFolder()}/dhcpcd-${this.plugin.name}.duid`, "");
     });
 
-    after((done) => {
-      done();
+    after(() => {
+      r.getRuntimeFolder = this.origRuntimeFolder;
+      process.env.PATH = this.origPath;
+      fs.rmSync(this.tmp, {recursive: true, force: true});
     });
 
     it('should generate duid', async()=> {
