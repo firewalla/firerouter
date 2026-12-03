@@ -120,6 +120,11 @@ const ndppdConfDir = `${r.getUserConfigFolder()}/ndppd`;
 const mcproxyConfDir = `${r.getUserConfigFolder()}/mcproxy`;
 const dhcpcd6ConfDir = `${r.getUserConfigFolder()}/dhcpcd6`;
 
+// what a WAN check of the interface finds may differ after these: its link, uplink, address, DNS or presence changed
+const STATE_CHANGE_EVENTS = new Set([event.EVENT_IF_UP, event.EVENT_IF_DOWN, event.EVENT_WLAN_UP, event.EVENT_WLAN_DOWN,
+  event.EVENT_IP_CHANGE, event.EVENT_IP6_CHANGE, event.EVENT_DNS6_CHANGE, event.EVENT_IF_PRESENT, event.EVENT_IF_DISAPPEAR,
+  event.EVENT_WPA_CONNECTED, event.EVENT_WPA_DISCONNECTED]);
+
 class InterfaceBasePlugin extends Plugin {
 
   static async preparePlugin() {
@@ -2445,6 +2450,22 @@ class InterfaceBasePlugin extends Plugin {
       wanTestResult = this._wanStatus; // use a different name to differentiate from existing wanConnState
     }
     return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs, activeIntfs};
+  }
+
+  // counts the events after which a check of this interface, e.g. one that passed seconds ago, no longer holds; a check with
+  // failures is one of them. Those of the interfaces it is set up on, e.g. the link of a pppoe, arrive here too and count as well
+  propagateEvent(e) {
+    const payload = event.getEventPayload(e);
+    const eventType = event.getEventType(e);
+    if (STATE_CHANGE_EVENTS.has(eventType)
+      || eventType === event.EVENT_WAN_CONN_CHECK && !(payload && payload.active && _.isEmpty(payload.failures)))
+      this.noteStateChange();
+    super.propagateEvent(e);
+  }
+
+  // also when a change is known before its event arrives, e.g. a lease whose event is delayed
+  noteStateChange() {
+    this.stateChangeCount = (this.stateChangeCount || 0) + 1;
   }
 
   onEvent(e) {
