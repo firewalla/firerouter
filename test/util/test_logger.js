@@ -32,6 +32,7 @@ describe('Test logger redaction', function() {
       params: {
         ssid: "home", wpa_passphrase: "S3cret-pass", wpa_psk: "a1b2c3d4e5f6", sae_password: "S3cret-sae",
         wep_key0: "S3cret-wep0", wep_key1: "S3cret-wep1", wep_key2: "S3cret-wep2", wep_key3: "S3cret-wep3",
+        auth_server_shared_secret: "S3cret-radius-auth", acct_server_shared_secret: "S3cret-radius-acct",
         channel: 36
       }
     };
