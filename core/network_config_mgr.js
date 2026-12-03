@@ -115,6 +115,7 @@ class NetworkConfigManager {
       this.wanTestResult = {};
       this._livePass = {};
       this._otherChecks = {};
+      this._runningChecks = {};
       instance = this;
     }
 
@@ -474,27 +475,57 @@ class NetworkConfigManager {
     if (intfPlugin.isReady() || _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)))
       return;
     log.info(`Checking the WAN connectivity of ${intf} after it switched uplink`);
-    await this.checkWanConnectivity(intf);
+    await this._liveCheckWan(intf);
   }
 
   // a live check of a WAN that passed seconds ago without a captive portal is taken again while nothing of the WAN changed
-  // since: its config, no event of its link, uplink, address or DNS, no check with another result, and it is still ready
+  // since: its config, no event of its link, uplink, address or DNS, no check with another result, and it is still ready.
+  // A caller joins a check of the WAN that is running already: the app's check runs while the one after an uplink switch does,
+  // and the http check of the second one would be skipped and fall back to other sites
   async _liveCheckWan(name) {
     const pluginLoader = require('../plugins/plugin_loader.js');
     const intfPlugin = pluginLoader.getPluginInstance("interface", name);
-    const state = () => intfPlugin && [intfPlugin.networkConfig, intfPlugin.stateChangeCount, this._otherChecks[name]];
+    // a reapply configures every instance again with an equal copy of its config. The addresses, as a lease that expires or
+    // fails raises no event
+    // the counters read after the lookup, a change meanwhile is in them
+    const state = async () => {
+      if (!intfPlugin)
+        return null;
+      const ip4s = await intfPlugin.getIPv4Addresses().catch(() => null);
+      return _.cloneDeep([intfPlugin.networkConfig, intfPlugin.stateChangeCount, this._otherChecks[name], ip4s]);
+    };
     const last = this._livePass[name];
-    if (last && Date.now() - last.ts < LIVE_PASS_REUSE_MAX_AGE && intfPlugin && intfPlugin.isReady()
-      && state().every((v, i) => v === last.state[i])) {
-      log.info(`Taking the live check of ${name} that passed ${Date.now() - last.ts}ms ago`);
+    const age = last && this._now() - last.ts;
+    // the same instance, not one the WAN was created again as
+    if (last && last.plugin === intfPlugin && age >= 0 && age < LIVE_PASS_REUSE_MAX_AGE && intfPlugin && intfPlugin.isReady()
+      && _.isEqual(await state(), last.state)) {
+      log.info(`Taking the live check of ${name} that passed ${age}ms ago`);
       return _.cloneDeep(last.result);
     }
     delete this._livePass[name];
-    const before = state();
-    const result = await this.checkWanConnectivity(name);
-    if (isCleanPass(result) && intfPlugin && state().every((v, i) => v === before[i]))
-      this._livePass[name] = {ts: Date.now(), state: before, result: _.cloneDeep(result)};
+    const before = await state();
+    const running = this._runningChecks[name];
+    if (running && running.plugin === intfPlugin && _.isEqual(running.state, before)) {
+      log.info(`Joining the running live check of ${name}`);
+      return _.cloneDeep(await running.promise);
+    }
+    const check = {plugin: intfPlugin, state: before, promise: this.checkWanConnectivity(name)};
+    this._runningChecks[name] = check;
+    let result;
+    try {
+      result = await check.promise;
+    } finally {
+      if (this._runningChecks[name] === check)
+        delete this._runningChecks[name];
+    }
+    if (isCleanPass(result) && intfPlugin && _.isEqual(await state(), before))
+      this._livePass[name] = {plugin: intfPlugin, ts: this._now(), state: before, result: _.cloneDeep(result)};
     return result;
+  }
+
+  // a monotonic clock, unlike Date.now() not moved by a clock correction
+  _now() {
+    return Number(process.hrtime.bigint() / 1000000n);
   }
 
   getWanTestResult() {
