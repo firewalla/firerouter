@@ -58,6 +58,13 @@ function wrapIptables(rule) {
   }
 }
 
+// wpa_cli exits 0 when wpa_supplicant replies FAIL, so the reply to a command expecting OK is checked
+function expectWpaCliOK(result, args) {
+  const reply = result.stdout.trim();
+  if (reply !== "OK")
+    throw new Error(reply || `no reply to ${args[0]}`);
+}
+
 async function generatePSK(ssid, passphrase) {
   const platform = require('../platform/PlatformLoader.js').getPlatform()
   const ssidHex = _getCLangHexString(ssid);
@@ -397,6 +404,7 @@ async function writeFileAtomic(path, content) {
 }
 
 module.exports = {
+  expectWpaCliOK: expectWpaCliOK,
   writeFileAtomic: writeFileAtomic,
   extend: extend,
   delay: delay,
