@@ -206,12 +206,7 @@ class NetworkConfigManager {
           const wpaCliPath = await platform.getWpaCliBinPath();
           const socketDir = `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`;
           const wpaCli = (...args) => execFile("sudo", [wpaCliPath, "-p", socketDir, "-i", intf, ...args]);
-          // wpa_cli exits 0 when wpa_supplicant replies FAIL
-          const wpaCliOK = (...args) => wpaCli(...args).then((result) => {
-            const reply = result.stdout.trim();
-            if (reply !== "OK")
-              throw new Error(reply || `no reply to ${args[0]}`);
-          });
+          const wpaCliOK = (...args) => wpaCli(...args).then((result) => util.expectWpaCliOK(result, args));
           const isWPAComplate = async () => {
             return await exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} status | grep wpa_state`).then(result => result.stdout.trim().endsWith("=COMPLETED")).catch((err) => false);
           };
