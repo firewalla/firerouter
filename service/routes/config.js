@@ -317,7 +317,7 @@ router.post('/set',
           case T_OP_REVERT:
             // previous persisted config will be applied in the code below
             newConfig = await ncm.getActiveConfig(false);
-            log.info("Manually revert back to previous persisted config, ncid", newConfig.ncid);
+            log.info("Manually revert back to previous persisted config, ncid", newConfig && newConfig.ncid);
             if (transactionTask)
               clearTimeout(transactionTask);
             transactionGen++;

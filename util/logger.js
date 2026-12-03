@@ -51,7 +51,7 @@ if (process.env.FWDEBUG) {
 const keysToRedact = new Set([
   "password", "passwd", "psk", "key", "psks", "privateKey", "presharedKey",
   "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
-  "private_key_passwd", "private_key2_passwd"
+  "private_key_passwd", "private_key2_passwd", "auth_server_shared_secret", "acct_server_shared_secret"
 ]);
 
 function redactLog(obj, redactRequired = false, depth) {
