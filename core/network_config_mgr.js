@@ -47,6 +47,16 @@ const WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED = 60000;
 const WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED = 120000;
 const WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED = 300000;
 
+// the app checks a WAN live again right after it passed, before it finishes the setup of a WAN
+const LIVE_PASS_REUSE_MAX_AGE = 10000;
+
+// no failure, and the http check got the expected page: no captive portal, whose login the app may be waiting for
+function isCleanPass(result) {
+  const http = result && result.http;
+  return Boolean(result && result.active && _.isEmpty(result.failures) && http && http.statusCode === http.expectedCode
+    && !http.redirectURL && !http.contentMismatch);
+}
+
 // TEMP-DISABLED reasons that mean the credentials were rejected, wpa_supplicant's retry won't help
 const EARLY_FAIL_REASONS = new Set(['WRONG_KEY', 'AUTH_FAILED']);
 
@@ -103,6 +113,8 @@ class NetworkConfigManager {
   constructor() {
     if(instance === null) {
       this.wanTestResult = {};
+      this._livePass = {};
+      this._otherChecks = {};
       instance = this;
     }
 
@@ -431,6 +443,9 @@ class NetworkConfigManager {
     result.ts = Math.floor(new Date() / 1000);
 
     this.wanTestResult[iface] = result.ts;
+    // whoever asked, a pass from before is not taken again after a check with another result, e.g. a captive portal
+    if (!isCleanPass(result))
+      this._otherChecks[iface] = (this._otherChecks[iface] || 0) + 1;
 
     if (result.active) {
       // if the wan is active after live check, immediately set the wan connectivity status to true on this wan to speed up the status update
@@ -462,6 +477,26 @@ class NetworkConfigManager {
     await this.checkWanConnectivity(intf);
   }
 
+  // a live check of a WAN that passed seconds ago without a captive portal is taken again while nothing of the WAN changed
+  // since: its config, no event of its link, uplink, address or DNS, no check with another result, and it is still ready
+  async _liveCheckWan(name) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const intfPlugin = pluginLoader.getPluginInstance("interface", name);
+    const state = () => intfPlugin && [intfPlugin.networkConfig, intfPlugin.stateChangeCount, this._otherChecks[name]];
+    const last = this._livePass[name];
+    if (last && Date.now() - last.ts < LIVE_PASS_REUSE_MAX_AGE && intfPlugin && intfPlugin.isReady()
+      && state().every((v, i) => v === last.state[i])) {
+      log.info(`Taking the live check of ${name} that passed ${Date.now() - last.ts}ms ago`);
+      return _.cloneDeep(last.result);
+    }
+    delete this._livePass[name];
+    const before = state();
+    const result = await this.checkWanConnectivity(name);
+    if (isCleanPass(result) && intfPlugin && state().every((v, i) => v === before[i]))
+      this._livePass[name] = {ts: Date.now(), state: before, result: _.cloneDeep(result)};
+    return result;
+  }
+
   getWanTestResult() {
     return this.wanTestResult;
   }
@@ -486,8 +521,7 @@ class NetworkConfigManager {
 
       for(const name in wans) {
         let checkFunc = async () => {
-          const result = await this.checkWanConnectivity(name);
-          results[name] = result;
+          results[name] = await this._liveCheckWan(name);
         };
         promises.push(checkFunc());
       }
