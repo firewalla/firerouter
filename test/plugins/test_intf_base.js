@@ -72,6 +72,14 @@ describe('Test ipv6 prefix renumbering', function(){
       expect(this.plugin._parseIPv6AddrShow('')).to.be.eql([]);
     });
 
+    it('should parse the device and the deprecated flag of an ip addr show line', async() => {
+      const line = (flags, lft) => `5: br0    inet6 2001:db8:aa::1/64 scope global ${flags}\\       valid_lft ${lft} preferred_lft 0sec`;
+      expect(this.plugin._parseIPv6AddrLine(line('deprecated ', '7195sec')))
+        .to.be.eql({dev: 'br0', addr: '2001:db8:aa::1/64', validLft: 7195, deprecated: true});
+      expect(this.plugin._parseIPv6AddrLine(line('', 'forever')))
+        .to.be.eql({dev: 'br0', addr: '2001:db8:aa::1/64', validLft: null, deprecated: false});
+    });
+
     it('should pick the prefix that just went away', async() => {
       const live = new Set(['2001:db8:9:1::/64']);
       const picked = this.plugin._selectPrefixesToDeprecate(
@@ -198,16 +206,31 @@ describe('Test interface base dhcp6', function(){
     this.timeout(30000);
 
     before(async () => {
+        // the duid code writes to the runtime folder through `sudo tee`, reads the link address of the
+        // interface and keeps a record in redis. off-box that is a temp folder, a sudo that runs its
+        // arguments, a fixed address and no record
+        this.tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'firerouter_duid_'));
+        fs.mkdirSync(`${this.tmp}/run`);
+        fs.mkdirSync(`${this.tmp}/bin`);
+        fs.writeFileSync(`${this.tmp}/bin/sudo`, '#!/bin/sh\nexec "$@"\n', {mode: 0o755});
+        this.origRuntimeFolder = r.getRuntimeFolder;
+        this.origPath = process.env.PATH;
+        r.getRuntimeFolder = () => `${this.tmp}/run`;
+        process.env.PATH = `${this.tmp}/bin:${this.origPath}`;
         this.plugin = new InterfaceBasePlugin("eth0");
         this.plugin.configure({dhcp6:{}});
+        this.plugin.getLinkAddress = async () => "00:15:5d:58:de:4b";
+        this.plugin.saveDuidRecord = async () => {};
         // _genDuid returns early, with no value, when the duid on disk already carries the type
         // being asked for, so the first case only generates from an empty file. the name to empty
         // is the per-interface one _getDuid reads
-        await exec(`cat /dev/null | sudo tee ${r.getRuntimeFolder()}/dhcpcd-${this.plugin.name}.duid`).catch((err) => {});
+        fs.writeFileSync(`${r.getRuntimeFolder()}/dhcpcd-${this.plugin.name}.duid`, "");
     });
 
-    after((done) => {
-      done();
+    after(() => {
+      r.getRuntimeFolder = this.origRuntimeFolder;
+      process.env.PATH = this.origPath;
+      fs.rmSync(this.tmp, {recursive: true, force: true});
     });
 
     it('should generate duid', async()=> {
@@ -624,14 +647,16 @@ describe('Test interface base dhcp6', function(){
     });
 
     describe('VPN client dns confs', () => {
-      const DNSPlugin = require('../../plugins/dns/dns_plugin.js');
-      const origRemove = DNSPlugin.removeVPNClientDnsConfs;
-      let removals;
+      // required when each case starts, the plugin code requires it at run time too: another suite
+      // may have dropped the module from the require cache since this file was loaded
+      let DNSPlugin, origRemove, removals;
       beforeEach(() => {
+        DNSPlugin = require('../../plugins/dns/dns_plugin.js');
+        origRemove = DNSPlugin.removeVPNClientDnsConfs;
         removals = 0;
         DNSPlugin.removeVPNClientDnsConfs = async () => { removals++; return []; };
       });
-      after(() => { DNSPlugin.removeVPNClientDnsConfs = origRemove; });
+      afterEach(() => { DNSPlugin.removeVPNClientDnsConfs = origRemove; });
 
       it('should remove them on a redirect before firemain has started', async() => {
         await check("302,http://portal.example.com/", "wlan0", false);
@@ -722,3 +747,616 @@ describe('Test interface base dhcp6', function(){
       expect(await writes("bond9", {"mtu": "1500"})).to.deep.equal([]);
     });
   });
+
+describe('Test ipv6 prefix ownership between LANs', function(){
+  const pl = require('../../plugins/plugin_loader.js');
+  // slot n of the delegated prefix 2001:db8:a:10::/62
+  const PD = '2001:db8:a:10::/62';
+  const slot = (n) => `2001:db8:a:1${n}::`;
+  const live = (dev, n) => `5: ${dev}    inet6 ${slot(n)}1/64 scope global \\       valid_lft forever preferred_lft forever`;
+  const deprecated = (dev, n) => `5: ${dev}    inet6 ${slot(n)}1/64 scope global deprecated \\       valid_lft 3000sec preferred_lft 0sec`;
+  const kernel = (...lines) => stub.outputFor("ip -6 -o addr show scope global", lines.join("\n"));
+  // the live addresses of one LAN, as _getGlobalIPv6Addresses reads them
+  const own = (dev, ...lines) => stub.outputFor(`ip -6 -o addr show dev ${dev} scope global -deprecated`, lines.join("\n"));
+  const deprecateCmd = (dev, n) => `sudo ip -6 addr add ${slot(n)}1/64 dev ${dev} preferred_lft 0 valid_lft 7200`;
+  const origs = {};
+  let lans, scheduled, tmp;
+
+  // a LAN that delegates from eth0, or a static one
+  const lan = (name, config = {ipv6DelegateFrom: 'eth0'}) => {
+    lans[name] = stub.build(StubbedInterfaceBasePlugin, name, Object.assign({enabled: true, meta: {type: "lan"}}, config));
+    return lans[name];
+  };
+  const snapshot = (plugin, liveSlots, deprecatedSlots = [], expiresIn = 1000) => {
+    plugin._previousIP6s = liveSlots.map(n => ({addr: `${slot(n)}1/64`, validLft: null}));
+    plugin._previousDeprecatedIP6s = deprecatedSlots.map(n => ({addr: `${slot(n)}1/64`, expiresAt: Date.now() / 1000 + expiresIn}));
+  };
+  const cache = (iface, n, fromIface = 'eth0') => fs.writeFileSync(`${tmp}/${fromIface}/pd_cache/${iface}`, `${slot(n)}/64`);
+  const claimsOf = async (plugin) => (await plugin._getPrefixClaims()).map(c => `${c.iface} ${c.prefix} ${c.state} ${c.source}`).sort();
+
+  beforeEach(() => {
+    stub.reset();
+    lans = {};
+    scheduled = 0;
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'firerouter_pd_'));
+    fs.mkdirSync(`${tmp}/eth0/pd_cache`, {recursive: true});
+    for (const [obj, name] of [[pl, 'getPluginInstances'], [pl, 'getPluginInstance'], [pl, 'scheduleReapply'], [r, 'getInterfacePDCacheDirectory'], [r, 'getInterfaceDelegatedPrefixPath']])
+      origs[name] = obj[name];
+    pl.getPluginInstances = (category) => category === "interface" ? lans : undefined;
+    pl.getPluginInstance = (category, name) => category === "interface" ? lans[name] : undefined;
+    pl.scheduleReapply = () => { scheduled++; };
+    r.getInterfacePDCacheDirectory = (iface) => `${tmp}/${iface}/pd_cache`;
+    r.getInterfaceDelegatedPrefixPath = (iface) => `${tmp}/${iface}/delegated_prefix`;
+  });
+
+  afterEach(() => {
+    pl.getPluginInstances = origs.getPluginInstances;
+    pl.getPluginInstance = origs.getPluginInstance;
+    pl.scheduleReapply = origs.scheduleReapply;
+    r.getInterfacePDCacheDirectory = origs.getInterfacePDCacheDirectory;
+    r.getInterfaceDelegatedPrefixPath = origs.getInterfaceDelegatedPrefixPath;
+    fs.rmSync(tmp, {recursive: true, force: true});
+  });
+
+  describe('claims', () => {
+    it('should read the other LANs from the kernel, the snapshots and the pd_cache', async() => {
+      const a = lan("br1");
+      const b = lan("br2");
+      lan("br3", {ipv6: `${slot(3)}1/64`});
+      lans.eth0 = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true, dhcp: true});
+      // br1 is the caller, eth0 is a WAN and br9 is not an interface plugin
+      kernel(live("br1", 0), deprecated("br1", 1), live("eth0", 2), live("br9", 2), live("br2", 1), deprecated("br3", 0));
+      snapshot(b, [2], [3]);
+      cache("br3", 3);
+      cache("br1", 0);
+      expect(await claimsOf(a)).to.eql([
+        `br2 ${slot(1)}/64 live kernel`,
+        `br2 ${slot(2)}/64 live snapshot`,
+        `br2 ${slot(3)}/64 deprecated snapshot`,
+        `br3 ${slot(0)}/64 deprecated kernel`,
+        `br3 ${slot(3)}/64 live cache`,
+      ].sort());
+    });
+
+    it('should include a LAN that does not delegate any more', async() => {
+      const a = lan("br1");
+      lan("br2", {ipv6: `${slot(5)}1/64`});
+      kernel(deprecated("br2", 0));
+      expect(await claimsOf(a)).to.eql([`br2 ${slot(0)}/64 deprecated kernel`]);
+    });
+
+    it('should leave out a deprecated snapshot that has expired', async() => {
+      const a = lan("br1");
+      snapshot(lan("br2"), [], [0], -5);
+      expect(await claimsOf(a)).to.eql([]);
+    });
+
+    it('should fall back to the snapshots and the cache when the kernel scan fails', async() => {
+      const a = lan("br1");
+      snapshot(lan("br2"), [1]);
+      cache("br3", 2);
+      stub.failOn("ip -6 -o addr show scope global");
+      expect(await claimsOf(a)).to.eql([`br2 ${slot(1)}/64 live snapshot`, `br3 ${slot(2)}/64 live cache`]);
+    });
+
+    it('should let a live claim block everything and a deprecated one only what the matrix says', () => {
+      const a = lan("br1");
+      const claim = (state, source) => ({state, source});
+      for (const use of ["own", "fresh", "guard"])
+        expect(a._isClaimBlocking(claim("live", "kernel"), use), `live ${use}`).to.be.true;
+      expect(a._isClaimBlocking(claim("deprecated", "kernel"), "own")).to.be.false;
+      expect(a._isClaimBlocking(claim("deprecated", "snapshot"), "own")).to.be.false;
+      expect(a._isClaimBlocking(claim("deprecated", "kernel"), "fresh")).to.be.true;
+      expect(a._isClaimBlocking(claim("deprecated", "snapshot"), "fresh")).to.be.true;
+      expect(a._isClaimBlocking(claim("deprecated", "kernel"), "guard")).to.be.true;
+      expect(a._isClaimBlocking(claim("deprecated", "snapshot"), "guard")).to.be.false;
+    });
+  });
+
+  describe('deprecation guard', () => {
+    const keep = async (plugin, liveSlots, deprecatedSlots = []) => {
+      stub.calls.length = 0;
+      snapshot(plugin, liveSlots, deprecatedSlots);
+      await plugin._deprecateObsoleteIPv6Prefixes(plugin._previousIP6s, plugin._previousDeprecatedIP6s);
+      return stub.matching("preferred_lft 0");
+    };
+
+    it('should carry a prefix nobody else holds', async() => {
+      const a = lan("br1", {ipv6: `${slot(3)}1/64`});
+      lan("br2");
+      kernel(live("br2", 1));
+      expect(await keep(a, [0])).to.eql([deprecateCmd("br1", 0)]);
+    });
+
+    it('should not carry a prefix another LAN holds live, in the kernel, the pd_cache or its snapshot', async() => {
+      const a = lan("br1", {ipv6: `${slot(3)}1/64`});
+      const b = lan("br2");
+      kernel(live("br2", 0));
+      expect(await keep(a, [0]), "kernel").to.eql([]);
+      kernel();
+      cache("br2", 0);
+      expect(await keep(a, [0]), "pd_cache").to.eql([]);
+      fs.unlinkSync(`${tmp}/eth0/pd_cache/br2`);
+      snapshot(b, [0]);
+      stub.calls.length = 0;
+      await a._deprecateObsoleteIPv6Prefixes([{addr: `${slot(0)}1/64`}], []);
+      expect(stub.matching("preferred_lft 0"), "snapshot").to.eql([]);
+    });
+
+    it('should not carry a prefix another LAN keeps deprecated in the kernel', async() => {
+      const a = lan("br1", {ipv6: `${slot(3)}1/64`});
+      lan("br2");
+      kernel(deprecated("br2", 0));
+      expect(await keep(a, [0])).to.eql([]);
+    });
+
+    it('should carry a prefix that only another LAN keeps as a deprecated snapshot', async() => {
+      const a = lan("br1", {ipv6: `${slot(3)}1/64`});
+      snapshot(lan("br2"), [], [0]);
+      stub.calls.length = 0;
+      await a._deprecateObsoleteIPv6Prefixes([{addr: `${slot(0)}1/64`}], []);
+      expect(stub.matching("preferred_lft 0")).to.eql([deprecateCmd("br1", 0)]);
+    });
+
+    it('should resolve two LANs that swapped a prefix, in either apply order', async() => {
+      // br1 holds slot 0 live and 1 deprecated, br2 the other way round, both flushed, then both live again
+      for (const order of [["br1", "br2"], ["br2", "br1"]]) {
+        stub.reset();
+        lans = {};
+        const a = lan("br1", {ipv6: `${slot(4)}1/64`});
+        const b = lan("br2", {ipv6: `${slot(5)}1/64`});
+        kernel(live("br1", 0), live("br2", 1));
+        own("br1", live("br1", 0));
+        own("br2", live("br2", 1));
+        snapshot(a, [0], [1]);
+        snapshot(b, [1], [0]);
+        for (const name of order) {
+          const plugin = lans[name];
+          await plugin._deprecateObsoleteIPv6Prefixes(plugin._previousIP6s, plugin._previousDeprecatedIP6s);
+          plugin.clearIPv6Snapshot();
+        }
+        expect(stub.matching("preferred_lft 0"), order.join()).to.eql([]);
+      }
+    });
+
+    it('should keep one deprecated copy of a prefix two LANs held, the first applier', async() => {
+      for (const order of [["br1", "br2"], ["br2", "br1"]]) {
+        stub.reset();
+        lans = {};
+        const a = lan("br1", {ipv6: `${slot(4)}1/64`});
+        const b = lan("br2", {ipv6: `${slot(5)}1/64`});
+        snapshot(a, [], [0]);
+        snapshot(b, [], [0]);
+        const added = [];
+        for (const name of order) {
+          const plugin = lans[name];
+          stub.calls.length = 0;
+          await plugin._deprecateObsoleteIPv6Prefixes(plugin._previousIP6s, plugin._previousDeprecatedIP6s);
+          plugin.clearIPv6Snapshot();
+          if (stub.matching("preferred_lft 0").length) {
+            added.push(name);
+            kernel(deprecated(name, 0));   // visible to the next applier
+          }
+        }
+        expect(added, order.join()).to.eql([order[0]]);
+      }
+    });
+  });
+
+  describe('picker', () => {
+    const pick = (plugin) => plugin._findSubPrefix('eth0', [PD]);
+    const cidr = (n) => `${slot(n)}/64`;
+
+    it('should keep the prefix in its own pd_cache entry', async() => {
+      const a = lan("br1");
+      cache("br1", 2);
+      expect(await pick(a)).to.equal(cidr(2));
+    });
+
+    it('should keep a live prefix from its snapshot when the cache and the kernel are empty', async() => {
+      const a = lan("br1");
+      snapshot(a, [2]);
+      a._previousStaticPrefixes = [];
+      expect(await pick(a)).to.equal(cidr(2));
+    });
+
+    it('should not take a static prefix for the prefix it had delegated', async() => {
+      // br1 held a delegated slot 0 and a static address in slot 1, and the kernel still shows the static one
+      const a = lan("br1");
+      snapshot(a, [1, 0]);
+      a._previousStaticPrefixes = [cidr(1)];
+      kernel(live("br1", 1));
+      expect(await pick(a)).to.equal(cidr(0));
+    });
+
+    it('should read the static prefixes from the config that flushIP is about to replace', async() => {
+      const a = lan("br1", {ipv6: [`${slot(1)}1/64`]});
+      own("br1", live("br1", 1), live("br1", 0));
+      await a.flushIP(6);
+      // the app moved the interface from the static address to delegation
+      a.configure({enabled: true, meta: {type: "lan"}, ipv6DelegateFrom: 'eth0'});
+      expect(await pick(a)).to.equal(cidr(0));
+    });
+
+    it('should skip an entry of the static ipv6 config that is not an address, instead of throwing in the flush', async() => {
+      const a = lan("br1", {ipv6: [null, {}, 5, "garbage", `${slot(1)}1/64`]});
+      own("br1", live("br1", 1), live("br1", 0));
+      await a.flushIP(6);
+      a.configure({enabled: true, meta: {type: "lan"}, ipv6DelegateFrom: 'eth0'});
+      expect(await pick(a)).to.equal(cidr(0));
+    });
+
+    it('should pick the first slot nobody else claims', async() => {
+      const a = lan("br1");
+      const b = lan("br2");
+      const claimsOnFirst = [
+        ["kernel live", () => kernel(live("br2", 0))],
+        ["kernel deprecated", () => kernel(deprecated("br2", 0))],
+        ["pd_cache", () => cache("br2", 0)],
+        ["snapshot live", () => snapshot(b, [0])],
+        ["snapshot deprecated", () => snapshot(b, [], [0])],
+      ];
+      expect(await pick(a), "no claim").to.equal(cidr(0));
+      for (const [name, claim] of claimsOnFirst) {
+        stub.reset();
+        b.clearIPv6Snapshot();
+        fs.rmSync(`${tmp}/eth0/pd_cache/br2`, {force: true});
+        claim();
+        expect(await pick(a), name).to.equal(cidr(1));
+      }
+    });
+
+    it('should not be kept off its own prefix by another LAN\'s deprecated copy of it', async() => {
+      const a = lan("br1");
+      const b = lan("br2");
+      cache("br1", 0);
+      kernel(deprecated("br2", 0));
+      expect(await pick(a), "deprecated in the kernel").to.equal(cidr(0));
+      kernel();
+      snapshot(b, [], [0]);
+      expect(await pick(a), "deprecated in a snapshot").to.equal(cidr(0));
+    });
+
+    it('should be kept off its own prefix by another LAN that holds it live', async() => {
+      const a = lan("br1");
+      lan("br2");
+      cache("br1", 0);
+      kernel(live("br2", 0));
+      expect(await pick(a)).to.equal(cidr(1));
+    });
+
+    it('should fall back to the cache when the kernel scan fails', async() => {
+      const a = lan("br1");
+      cache("br2", 0);
+      stub.failOn("ip -6 -o addr show scope global");
+      expect(await pick(a)).to.equal(cidr(1));
+    });
+
+    describe('when no slot is free', () => {
+      let timers, cleared, errors;
+      const origs = {};
+      beforeEach(() => {
+        timers = [];
+        cleared = [];
+        errors = [];
+        origs.setTimeout = global.setTimeout;
+        origs.clearTimeout = global.clearTimeout;
+        origs.random = Math.random;
+        global.setTimeout = (fn, ms) => { const timer = {fn, ms, unref() {}}; timers.push(timer); return timer; };
+        global.clearTimeout = (timer) => { if (timer) cleared.push(timer); };
+        Math.random = () => 0.5;
+      });
+      afterEach(() => {
+        global.setTimeout = origs.setTimeout;
+        global.clearTimeout = origs.clearTimeout;
+        Math.random = origs.random;
+      });
+      const exhaust = (plugin, lines) => {
+        plugin.log = {error: (m) => errors.push(m), info() {}, warn() {}, debug() {}};
+        kernel(...lines);
+      };
+      const wholePD = [0, 1, 2, 3];
+
+      it('should log one error and retry once the earliest deprecated copy has expired', async() => {
+        const a = lan("br1");
+        lan("br2");
+        exhaust(a, wholePD.map(n => deprecated("br2", n)));
+        expect(await pick(a)).to.equal(null);
+        // the scan also logs that it ran out of sub prefixes
+        const claimed = errors.filter(m => m.includes("claim"));
+        expect(claimed).to.have.lengthOf(1);
+        expect(claimed[0]).to.contain("br1");
+        expect(timers.map(t => t.ms)).to.eql([3000 * 1000 + 2500]);
+      });
+
+      it('should retry soon when the claim is a snapshot, which only lasts one apply', async() => {
+        const a = lan("br1");
+        const b = lan("br2");
+        exhaust(a, [deprecated("br2", 0), deprecated("br2", 1), deprecated("br2", 3)]);
+        snapshot(b, [2]);
+        expect(await pick(a)).to.equal(null);
+        expect(timers.map(t => t.ms)).to.eql([10 * 1000 + 2500]);
+      });
+
+      it('should wait for the longest claim of a slot, not the shortest', async() => {
+        const a = lan("br1");
+        const b = lan("br2");
+        // slot 0 is a snapshot and a deprecated copy that expires in 3000s, the others are deprecated for 3000s
+        exhaust(a, wholePD.map(n => deprecated("br2", n)));
+        snapshot(b, [], [0]);
+        expect(await pick(a)).to.equal(null);
+        expect(timers.map(t => t.ms)).to.eql([3000 * 1000 + 2500]);
+      });
+
+      it('should not retry when a live claim holds a slot for good', async() => {
+        const a = lan("br1");
+        lan("br2");
+        exhaust(a, wholePD.map(n => live("br2", n)));
+        expect(await pick(a)).to.equal(null);
+        expect(errors.filter(m => m.includes("claim"))).to.have.lengthOf(1);
+        expect(timers).to.eql([]);
+      });
+
+      it('should retry for the one slot that is not held live', async() => {
+        const a = lan("br1");
+        lan("br2");
+        exhaust(a, [live("br2", 0), live("br2", 1), live("br2", 2), deprecated("br2", 3)]);
+        expect(await pick(a)).to.equal(null);
+        expect(timers.map(t => t.ms)).to.eql([3000 * 1000 + 2500]);
+      });
+
+      it('should cap the wait at the longest a deprecated address can live', async() => {
+        const a = lan("br1");
+        lan("br2");
+        const forever = (n) => `5: br2    inet6 ${slot(n)}1/64 scope global deprecated \\       valid_lft 99999sec preferred_lft 0sec`;
+        exhaust(a, wholePD.map(forever));
+        await pick(a);
+        expect(timers.map(t => t.ms)).to.eql([7200 * 1000 + 2500]);
+      });
+
+      it('should log nothing and arm nothing when the delegated prefix is empty', async() => {
+        const a = lan("br1");
+        exhaust(a, []);
+        expect(await a._findSubPrefix('eth0', [])).to.equal(null);
+        expect(errors.filter(m => m.includes("claim"))).to.eql([]);
+        expect(timers).to.eql([]);
+      });
+
+      it('should drop the retry at the next apply and at a flush', async() => {
+        const a = lan("br1");
+        lan("br2");
+        exhaust(a, wholePD.map(n => deprecated("br2", n)));
+        await pick(a);
+        a.configure({enabled: true, meta: {type: "lan"}});
+        await a.applyIpv6Settings();
+        expect(cleared).to.eql([timers[0]]);
+        await pick(a);
+        // flush clears routing tables and rules, none of that may reach the machine the test runs on
+        const routingFns = ["flushRoutingTable", "removeInterfaceRoutingRules", "removeInterfaceGlobalRoutingRules", "removeInterfaceGlobalLocalRoutingRules"];
+        const origRouting = routingFns.map(fn => routing[fn]);
+        routingFns.forEach(fn => { routing[fn] = async () => {}; });
+        try {
+          await a.flush();
+        } finally {
+          routingFns.forEach((fn, i) => { routing[fn] = origRouting[i]; });
+        }
+        expect(cleared).to.eql([timers[0], timers[1]]);
+      });
+
+      it('should reapply only while the LAN still exists, is enabled and still delegates', async() => {
+        const a = lan("br1");
+        lan("br2");
+        exhaust(a, wholePD.map(n => deprecated("br2", n)));
+        await pick(a);
+        let stillWanted;
+        a.reapplyIpv6Settings = (predicate) => { stillWanted = predicate; };
+        timers[0].fn();
+        expect(stillWanted()).to.be.ok;
+        a.networkConfig.enabled = false;
+        expect(stillWanted()).to.not.be.ok;
+        a.networkConfig.enabled = true;
+        a.networkConfig.ipv6DelegateFrom = null;
+        expect(stillWanted()).to.not.be.ok;
+        a.networkConfig.ipv6DelegateFrom = 'eth0';
+        delete lans.br1;
+        expect(stillWanted()).to.not.be.ok;
+      });
+
+      it('should do nothing in the held lock when the LAN is no longer wanted', async() => {
+        const a = lan("br1");
+        let flushed = 0;
+        a.flushIP = async () => { flushed++; };
+        await a.reapplyIpv6Settings(() => false);
+        expect(flushed).to.equal(0);
+      });
+    });
+  });
+
+  describe('apply', () => {
+    const wholePD = [0, 1, 2, 3];
+    const addrOf = (name) => fs.readFileSync(`${tmp}/eth0/pd_cache/${name}`, 'utf8');
+
+    beforeEach(() => {
+      this.origSetValue = sysctl.setValue;
+      this.origAddRouteToTable = routing.addRouteToTable;
+      sysctl.setValue = async () => {};
+      routing.addRouteToTable = async () => {};
+      fs.writeFileSync(`${tmp}/eth0/delegated_prefix`, `${PD}\n`);
+      lans.eth0 = stub.fakeInterface({name: 'eth0', isLAN: () => false});
+    });
+    afterEach(() => {
+      sysctl.setValue = this.origSetValue;
+      routing.addRouteToTable = this.origAddRouteToTable;
+    });
+
+    it('should install the delegated /64 with replace, so a deprecated entry of it is live again', async() => {
+      const a = lan("br1");
+      cache("br1", 2);
+      await a.applyIpv6Settings();
+      expect(stub.matching("addr replace")).to.eql([`sudo ip -6 addr replace ${slot(2)}1/64 dev br1`]);
+      expect(stub.matching("addr add")).to.eql([]);
+    });
+
+    it('should keep every LAN on its prefix when a full apply flushes them all first', async() => {
+      // the first applier used to take slot 0, whoever held it before
+      const names = ["br1", "br2", "br3", "br4"];
+      for (const [i, name] of names.entries()) {
+        const plugin = lan(name);
+        snapshot(plugin, [i]);
+        plugin._previousStaticPrefixes = [];
+      }
+      for (const name of [...names].reverse())
+        await lans[name].applyIpv6Settings();
+      expect(names.map(addrOf)).to.eql(wholePD.map(n => `${slot(n)}/64`));
+    });
+
+    it('should give a LAN a free slot, not the one a former delegating LAN keeps deprecated in its snapshot', async() => {
+      // br1 stopped delegating and is flushed with slot 0 deprecated, br2 starts to delegate and applies first
+      const former = lan("br1", {ipv6: `${slot(5)}1/64`});
+      snapshot(former, [], [0]);
+      const next = lan("br2");
+      await next.applyIpv6Settings();
+      expect(addrOf("br2")).to.equal(`${slot(1)}/64`);
+    });
+
+    it('should take its prefix back from a former delegating LAN that kept it deprecated, and remove that copy', async() => {
+      const a = lan("br1");
+      const b = lan("br2", {ipv6: `${slot(5)}1/64`});
+      const marked = [];
+      b.changeSubscribers.push({propagateConfigChanged: (type) => marked.push(type)});
+      cache("br1", 0);
+      kernel(deprecated("br2", 0));
+      await a.applyIpv6Settings();
+      const cmds = stub.calls.filter(c => c.includes("addr replace") || c.includes("addr del"));
+      expect(cmds).to.eql([`sudo ip -6 addr replace ${slot(0)}1/64 dev br1`, `sudo ip -6 addr del ${slot(0)}1/64 dev br2`]);
+      expect(marked).to.eql(['ip_only']);
+      expect(scheduled).to.equal(1);
+    });
+
+    it('should give the same result when applied again', async() => {
+      const names = ["br1", "br2"];
+      names.forEach((name, i) => { cache(name, i + 1); lan(name); });
+      for (let round = 0; round < 3; round++) {
+        for (const name of names)
+          await lans[name].applyIpv6Settings();
+        expect(names.map(addrOf), `round ${round}`).to.eql([`${slot(1)}/64`, `${slot(2)}/64`]);
+      }
+    });
+
+    it('should recover a cleared pd_cache from the snapshots', async() => {
+      const names = ["br1", "br2"];
+      names.forEach((name, i) => { const plugin = lan(name); snapshot(plugin, [i + 2]); plugin._previousStaticPrefixes = []; });
+      for (const name of names)
+        await lans[name].applyIpv6Settings();
+      expect(names.map(addrOf)).to.eql([`${slot(2)}/64`, `${slot(3)}/64`]);
+    });
+  });
+
+  describe('eviction', () => {
+    it('should remove the deprecated copies of its prefix from the other LANs and mark what depends on them', async() => {
+      const a = lan("br1");
+      const b = lan("br2", {ipv6: `${slot(3)}1/64`});
+      const marked = [];
+      b.changeSubscribers.push({propagateConfigChanged: (type) => marked.push(type)});
+      kernel(live("br1", 0), deprecated("br2", 0), live("br2", 3), deprecated("br2", 1));
+      await a._evictForeignDeprecatedCopies(`${slot(0)}/64`);
+      expect(stub.matching("addr del")).to.eql([`sudo ip -6 addr del ${slot(0)}1/64 dev br2`]);
+      expect(marked).to.eql(['ip_only']);
+      expect(b.isReapplyNeeded()).to.be.false;
+      expect(scheduled).to.equal(1);
+    });
+
+    it('should never remove a live address', async() => {
+      const a = lan("br1");
+      lan("br2");
+      kernel(live("br1", 0), live("br2", 0));
+      await a._evictForeignDeprecatedCopies(`${slot(0)}/64`);
+      expect(stub.matching("addr del")).to.eql([]);
+      expect(scheduled).to.equal(0);
+    });
+
+    it('should not remove a deprecated snapshot, nothing in the kernel to remove', async() => {
+      const a = lan("br1");
+      snapshot(lan("br2"), [], [0]);
+      await a._evictForeignDeprecatedCopies(`${slot(0)}/64`);
+      expect(stub.matching("addr del")).to.eql([]);
+      expect(scheduled).to.equal(0);
+    });
+
+    it('should mark nothing when the removal fails', async() => {
+      const a = lan("br1");
+      const b = lan("br2");
+      const marked = [];
+      b.changeSubscribers.push({propagateConfigChanged: (type) => marked.push(type)});
+      kernel(deprecated("br2", 0));
+      stub.failOn("addr del");
+      await a._evictForeignDeprecatedCopies(`${slot(0)}/64`);
+      expect(marked).to.eql([]);
+      expect(scheduled).to.equal(0);
+    });
+  });
+
+  describe('snapshot', () => {
+    beforeEach(() => {
+      this.origSetValue = sysctl.setValue;
+      this.origAddRouteToTable = routing.addRouteToTable;
+      sysctl.setValue = async () => {};
+      routing.addRouteToTable = async () => {};
+    });
+    afterEach(() => {
+      sysctl.setValue = this.origSetValue;
+      routing.addRouteToTable = this.origAddRouteToTable;
+    });
+
+    it('should be cleared with both fields when the interface has no ipv6', async() => {
+      const a = lan("br1", {});
+      snapshot(a, [0], [1]);
+      await a.applyIpv6Settings();
+      expect(a._previousIP6s).to.equal(null);
+      expect(a._previousDeprecatedIP6s).to.equal(null);
+    });
+
+    it('should hold only a deprecated address that has not expired', () => {
+      const a = lan("br1");
+      a._previousIP6s = [{addr: `${slot(0)}1/64`, validLft: null}];
+      const now = Date.now() / 1000;
+      a._previousDeprecatedIP6s = [
+        {addr: `${slot(1)}1/64`, expiresAt: now + 100},
+        {addr: `${slot(2)}1/64`, expiresAt: now - 1},
+        {addr: `${slot(3)}1/64`, expiresAt: null},
+      ];
+      const {live, deprecated} = a.getIPv6Snapshot();
+      expect(live.map(l => l.addr)).to.eql([`${slot(0)}1/64`]);
+      expect(deprecated.map(d => d.addr)).to.eql([`${slot(1)}1/64`, `${slot(3)}1/64`]);
+      expect(deprecated[0].validLft).to.be.within(99, 100);
+      expect(deprecated[1].validLft).to.equal(null);
+    });
+  });
+
+  describe('apply lock', () => {
+    const instances = () => {
+      const cleared = [];
+      const map = {br1: {clearIPv6Snapshot: () => cleared.push("br1")}, br2: {clearIPv6Snapshot: () => cleared.push("br2")}};
+      pl.getPluginInstances = (category) => category === "interface" ? map : undefined;
+      return cleared;
+    };
+
+    it('should clear every snapshot when the hold ends, not before', async() => {
+      const cleared = instances();
+      await pl.acquireApplyLock(async () => { expect(cleared).to.eql([]); });
+      expect(cleared).to.eql(["br1", "br2"]);
+    });
+
+    it('should clear every snapshot when the held function throws', async() => {
+      const cleared = instances();
+      await pl.acquireApplyLock(async () => { throw new Error("apply failed"); });
+      expect(cleared).to.eql(["br1", "br2"]);
+    });
+
+    it('should clear every snapshot after reapplyInstances', async() => {
+      const cleared = instances();
+      await pl.reapplyInstances("interface", {});
+      expect(cleared).to.eql(["br1", "br2"]);
+    });
+  });
+});

@@ -156,7 +156,7 @@ function getTestTransport() {
     level: 'silly',
     name: 'log-file-test',
     filename: "test.log",
-    dirname: "/home/pi/.forever",
+    dirname: process.env.FIREROUTER_LOG_DIR || process.env.HOME + "/.forever",
     maxsize: 100000,
     maxFiles: 1,
     json: false,
