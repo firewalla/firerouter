@@ -209,19 +209,13 @@ class NetworkConfigManager {
               await execFile("sudo", ["ip", "link", "set", intf, "up"]).catch((err) => {});
             }
           };
-          const networks = await exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} list_networks | tail -n +2`).then(result => result.stdout.trim().split('\n').map(line => {
-            // TODO: taking care of SSID with '\t'?
-            const [id, ssid, bssid, flags] = line.split('\t', 4);
-            const hexArray = [];
-            for (let i = 0; i < ssid.length; i++) {
-              if (ssid.substring(i).startsWith("\\x")) {
-                hexArray.push(ssid.substr(i + 2, 2));
-                i += 3;
-              } else {
-                hexArray.push(util.getHexStrArray(ssid.substr(i, 1))[0]);
-              }
-            }
-            const ssidHex = hexArray.map(hex => `\\x${hex}`).join("");
+          const networks = await exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} list_networks | tail -n +2`).then(result => result.stdout.trim().split('\n').filter(line => line).map(line => {
+            // the ssid is printed escaped as wpa_supplicant's printf_encode does, a tab in it comes out as \t,
+            // so the split is safe, and a quote or a backslash as \" or \\, decode them all to compare
+            const [id, escapedSsid, bssid, flags] = line.split('\t', 4);
+            const ssidBytes = util.parseEscapedBytes(escapedSsid);
+            const ssid = ssidBytes.toString();
+            const ssidHex = [...ssidBytes].map(byte => `\\x${byte.toString(16).padStart(2, '0')}`).join("");
             return {id, ssid, ssidHex, bssid, flags};
           })).catch(err => {
             log.error('Failed to parse network list', err)
