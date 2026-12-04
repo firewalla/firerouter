@@ -16,6 +16,7 @@
 'use strict';
 
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
+const Plugin = require('../plugin.js');
 
 const { exec, execFile } = require('child-process-promise');
 const pl = require('../plugin_loader.js');
@@ -281,11 +282,129 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async apply() {
+    if (this._appending) {
+      const appended = this._appending;
+      delete this._appending;
+      if (await this._addNetworksLive(appended)) {
+        // no routing apply follows to take it, a later one would take the network added here for an uplink switched to
+        delete this._uplinkChangeTs;
+        return;
+      }
+      // rebuilt in this reapply as for any other change of its own: the switch the app sends once the config is saved needs
+      // wpa_supplicant running on the new list
+      await this.flush();
+    }
     if (platform.wifiSD && await this.isInterfacePresent() && !await r.verifyPermanentMAC(this.name)) {
       this.log.error(`Permanent MAC address of ${this.name} is not valid, ignore it`);
       return;
     }
     await super.apply();
+  }
+
+  // the networks appended to the list, if that is all newConfig changes on this Wi-Fi WAN. wpa_supplicant takes them as it runs,
+  // so the uplink it is connected to and everything set up on top of it stay, e.g. while the app adds an SSID to switch to
+  _appendedNetworks(newConfig) {
+    if (!this.networkConfig || !newConfig || !this.isWAN() || this.networkConfig.enabled !== true)
+      return null;
+    if (!_.isEqual(_.omit(this.networkConfig, ["wpaSupplicant"]), _.omit(newConfig, ["wpaSupplicant"])))
+      return null;
+    const prev = this.networkConfig.wpaSupplicant;
+    const next = newConfig.wpaSupplicant;
+    if (!_.isObject(prev) || !_.isObject(next) || !_.isEqual(_.omit(prev, ["networks"]), _.omit(next, ["networks"])))
+      return null;
+    const prevNetworks = prev.networks || [];
+    const networks = next.networks;
+    // the ids wpa_supplicant gives follow the order of the list, which only an append keeps
+    if (!Array.isArray(prevNetworks) || !Array.isArray(networks) || networks.length <= prevNetworks.length
+      || !_.isEqual(networks.slice(0, prevNetworks.length), prevNetworks))
+      return null;
+    return networks.slice(prevNetworks.length);
+  }
+
+  getConfigChangeType(newConfig) {
+    if (this._appendedNetworks(newConfig))
+      return Plugin.CHANGE_SELF;
+    return super.getConfigChangeType(newConfig);
+  }
+
+  // a change of its own only while no other one is pending, e.g. a full one from an event
+  onConfigChanged(changeType) {
+    const pendingOther = this._reapplyNeeded === true && !this._selfOnlyChange;
+    super.onConfigChanged(changeType);
+    this._selfOnlyChange = changeType === Plugin.CHANGE_SELF && !pendingOther;
+  }
+
+  isFlushNeeded(newConfig) {
+    this._appending = (this._selfOnlyChange && this._appendedNetworks(newConfig)) || null;
+    return !this._appending && super.isFlushNeeded(newConfig);
+  }
+
+  // adds the appended networks to the running wpa_supplicant with the ids of their place in the list, the config file is
+  // rewritten for its next start. False on any failure, the interface is then rebuilt
+  async _addNetworksLive(appended) {
+    const ctrlDir = `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}`;
+    const cli = async (...args) => (await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args)).stdout.trim();
+    const cliOK = async (...args) => util.expectWpaCliOK(await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args), args);
+    const networks = this.networkConfig.wpaSupplicant.networks;
+    const prevCount = networks.length - appended.length;
+    const changedNetworks = this._changedNetworks || [];
+    this._changedNetworks = [];
+    try {
+      const status = await this.getWpaStatus();
+      if (!status.wpa_state)
+        throw new Error("wpa_supplicant is not running");
+      const ids = (await cli("list_networks")).split("\n").slice(1).filter(line => line.trim()).map(line => line.split("\t")[0]);
+      if (ids.length !== prevCount || ids.some((id, i) => id !== String(i)))
+        throw new Error(`its network ids ${ids} do not follow the list`);
+      await this.writeConfigFile();
+      // not connected, it joins a new network as soon as it has it, which the platform prepares as for a start
+      if (status.wpa_state !== "COMPLETED")
+        await platform.prepareWpaSupplicantStart(this.name, changedNetworks).catch((err) => {
+          this.log.error(`Failed to prepare wpa_supplicant for the networks added on ${this.name}`, err.message);
+        });
+      const blocks = await this._readNetworkBlocks();
+      for (let i = prevCount; i < networks.length; i++) {
+        const id = await cli("add_network");
+        if (id !== String(i))
+          throw new Error(`add_network gave id ${id} to network ${i}`);
+        for (const [key, value] of blocks[i] || [])
+          await cliOK("set_network", id, key, value);
+        await cliOK("enable_network", id);
+      }
+      this.log.info(`Added ${appended.length} network(s) to the running wpa_supplicant on ${this.name}, wpa_state ${status.wpa_state}`);
+      return true;
+    } catch (err) {
+      this.log.error(`Failed to add networks to the running wpa_supplicant on ${this.name}, falling back to a full reapply`, err.message);
+      this._changedNetworks = changedNetworks;
+      // what is set up on top of it is rebuilt by the next reapply: marked during this one, the loader would apply it later in
+      // this one without its flush
+      pl.acquireApplyLock(async () => {
+        for (const instance of this.changeSubscribers)
+          instance.propagateConfigChanged(Plugin.CHANGE_FULL);
+        pl.scheduleReapply();
+      });
+      return false;
+    }
+  }
+
+  // [key, value] pairs of each network block in the config file, in its order
+  async _readNetworkBlocks() {
+    const content = await fs.readFileAsync(this._getWpaSupplicantConfigPath(), {encoding: "utf8"});
+    const blocks = [];
+    let block = null;
+    for (const line of content.split("\n")) {
+      if (line === "network={") {
+        block = [];
+        blocks.push(block);
+      } else if (block && line.trim() === "}") {
+        block = null;
+      } else if (block) {
+        const idx = line.indexOf("=");
+        if (idx > 0)
+          block.push([line.substring(0, idx).trim(), line.substring(idx + 1)]);
+      }
+    }
+    return blocks;
   }
 
   async flush() {
