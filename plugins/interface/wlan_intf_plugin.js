@@ -17,7 +17,7 @@
 
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
 
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 const pl = require('../plugin_loader.js');
 const ncm = require('../../core/network_config_mgr')
 const r = require('../../util/firerouter.js');
@@ -35,9 +35,17 @@ const _ = require('lodash');
 
 const wpaSupplicantServiceFileTemplate = `${r.getFireRouterHome()}/scripts/firerouter_wpa_supplicant@.template.service`;
 const wpaSupplicantScript = `${r.getFireRouterHome()}/scripts/wpa_supplicant.sh`;
+// the routing apply of the config that switched the uplink runs right after it, a later one is about another change
+const UPLINK_CHANGE_MAX_AGE = 120000;
+// how long after the STA connected a missing lease is taken as on its way rather than as a failed uplink
+const LEASE_WAIT_MAX = 30000;
 
 const AP_SCAN_RESTORE_DEBOUNCE_MS = 2000;
 const AP_SCAN_RESTORE_WATCHDOG_MS = 35000;
+
+const WPA_SCAN_MIN_INTERVAL_MS = 60 * 1000;
+// wpa_supplicant is connected or connecting, a scan would only get in its way
+const WPA_STATES_NO_SCAN = new Set(['COMPLETED', 'AUTHENTICATING', 'ASSOCIATING', 'ASSOCIATED', '4WAY_HANDSHAKE', 'GROUP_HANDSHAKE']);
 
 class WLANInterfacePlugin extends InterfaceBasePlugin {
 
@@ -46,25 +54,25 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     await platform.reloadWLANKernelModule();
     await platform.installWLANTools();
     await platform.setWifiDynamicDebug();
-    await exec(`sudo cp -f ${r.getFireRouterHome()}/scripts/rsyslog.d/14-wpa_supplicant.conf /etc/rsyslog.d/`);
-    await exec(`sudo cp -f ${r.getFireRouterHome()}/scripts/rsyslog.d/13-rtw.conf /etc/rsyslog.d/`);
+    await execFile("sudo", ["cp", "-f", `${r.getFireRouterHome()}/scripts/rsyslog.d/14-wpa_supplicant.conf`, "/etc/rsyslog.d/"]);
+    await execFile("sudo", ["cp", "-f", `${r.getFireRouterHome()}/scripts/rsyslog.d/13-rtw.conf`, "/etc/rsyslog.d/"]);
     pl.scheduleRestartRsyslog();
-    await exec(`sudo cp -f ${r.getFireRouterHome()}/scripts/logrotate.d/wpa_supplicant /etc/logrotate.d/`);
-    await exec(`sudo cp -f ${r.getFireRouterHome()}/scripts/logrotate.d/rtw /etc/logrotate.d/`);
+    await execFile("sudo", ["cp", "-f", `${r.getFireRouterHome()}/scripts/logrotate.d/wpa_supplicant`, "/etc/logrotate.d/"]);
+    await execFile("sudo", ["cp", "-f", `${r.getFireRouterHome()}/scripts/logrotate.d/rtw`, "/etc/logrotate.d/"]);
     // make crontab persistent, this actually depends on Firewalla code, but that's fine cuz
     // update_crontab.sh exists in both Gold and Purple's base image, and covers ~/.firewalla/config/crontab/
-    await exec(`mkdir -p ${r.getFirewallaUserConfigFolder()}/crontab`)
+    await execFile("mkdir", ["-p", `${r.getFirewallaUserConfigFolder()}/crontab`])
     await exec(`echo "*/10 * * * * sudo logrotate /etc/logrotate.d/rtw" > ${r.getFirewallaUserConfigFolder()}/crontab/rtw-logrotate`)
-    await exec(`${r.getFirewallaHome()}/scripts/update_crontab.sh`).catch(()=>{})
+    await execFile(`${r.getFirewallaHome()}/scripts/update_crontab.sh`, []).catch(()=>{})
     await this.createDirectories();
     await this.installWpaSupplicantScript();
     await this.installSystemService();
   }
 
   static async createDirectories() {
-    await exec(`mkdir -p ${r.getUserConfigFolder()}/wpa_supplicant`).catch((err) => {});
-    await exec(`mkdir -p ${r.getRuntimeFolder()}/wpa_supplicant`).catch((err) => {});
-    await exec(`mkdir -p ${r.getTempFolder()}`).catch((err) => {});
+    await execFile("mkdir", ["-p", `${r.getUserConfigFolder()}/wpa_supplicant`]).catch((err) => {});
+    await execFile("mkdir", ["-p", `${r.getRuntimeFolder()}/wpa_supplicant`]).catch((err) => {});
+    await execFile("mkdir", ["-p", r.getTempFolder()]).catch((err) => {});
   }
 
   static async installSystemService() {
@@ -72,11 +80,11 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     content = content.replace(/%WPA_SUPPLICANT_DIRECTORY%/g, r.getTempFolder());
     const targetFile = r.getTempFolder() + "/firerouter_wpa_supplicant@.service";
     await fs.writeFileAsync(targetFile, content);
-    await exec(`sudo cp ${targetFile} /etc/systemd/system`);
+    await execFile("sudo", ["cp", targetFile, "/etc/systemd/system"]);
   }
 
   static async installWpaSupplicantScript() {
-    await exec(`cp ${wpaSupplicantScript} ${r.getTempFolder()}/wpa_supplicant.sh`);
+    await execFile("cp", [wpaSupplicantScript, `${r.getTempFolder()}/wpa_supplicant.sh`]);
   }
 
   static async getInstanceWithWpaSupplicant(iwPhy) {
@@ -98,16 +106,23 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     return wpa
   }
 
-  static async simpleWpaCommand(iwPhy,  paramString) {
-    if (!_.isString(paramString) || !paramString.trim().length)
+  // args is the wpa_cli command as argv, one element per argument. it is not a command line: a
+  // value is passed through as it stands, so an SSID or a passphrase holding a space stays one
+  // argument rather than being split on whitespace the way a shell would
+  static async simpleWpaCommand(iwPhy, args) {
+    if (!_.isArray(args) || !args.length || !args.every(a => _.isString(a) && a.length))
       throw new Error('Empty command')
 
     const instance = await WLANInterfacePlugin.getInstanceWithWpaSupplicant(iwPhy)
     if (instance) {
-      const wpaCliPath = await platform.getWpaCliBinPath();
       const ctlSocket = `${r.getRuntimeFolder()}/wpa_supplicant/${instance.name}`
-      return exec(`sudo ${wpaCliPath} -p ${ctlSocket} -i ${instance.name} ${paramString}`)
+      return WLANInterfacePlugin.execWpaCli(instance.name, ctlSocket, args)
     }
+  }
+
+  // ctrlDir is the control socket directory of the interface's wpa_supplicant or hostapd
+  static async execWpaCli(ifname, ctrlDir, args) {
+    return execFile("sudo", [await platform.getWpaCliBinPath(), "-p", ctrlDir, "-i", ifname].concat(args));
   }
 
 
@@ -116,17 +131,17 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     const wpaService = `firerouter_wpa_supplicant@${iface}`;
 
     if (!up && isWifiClient) {
-      await exec(`sudo systemctl stop ${wpaService}`).catch((err) => {
+      await execFile("sudo", ["systemctl", "stop", wpaService]).catch((err) => {
         log.error(`Failed to stop ${wpaService}`, err.message);
       });
     }
 
-    await exec(`sudo ip link set ${iface} ${up ? 'up' : 'down'}`).catch((err) => {
+    await execFile("sudo", ["ip", "link", "set", iface, up ? 'up' : 'down']).catch((err) => {
       // interface link may not exist, ignore error here
     });
 
     if (up && isWifiClient) {
-      await exec(`sudo systemctl start ${wpaService}`).catch((err) => {
+      await execFile("sudo", ["systemctl", "start", wpaService]).catch((err) => {
         log.error(`Failed to start ${wpaService}`, err.message);
       });
     }
@@ -225,7 +240,7 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     if (!sibling) {
       return;
     }
-    await exec(`sudo ip link set ${sibling} down`).catch((err) => {
+    await execFile("sudo", ["ip", "link", "set", sibling, "down"]).catch((err) => {
       // interface link may not exist, ignore error here
     });
     return;
@@ -234,11 +249,11 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   async interfaceUpDown() {
     if (platform.shouldBringWLANInterfaceUp(this)) {
       await this._downExclusiveWLANSibling();
-      await exec(`sudo ip link set ${this.name} up`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", this.name, "up"]).catch((err) => {
         this.log.error(`Failed to turn on interface ${this.name}`, err.message);
       });
     } else {
-      await exec(`sudo ip link set ${this.name} down`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", this.name, "down"]).catch((err) => {
         this.log.error(`Failed to turn off interface ${this.name}`, err.message);
       });
     }
@@ -280,18 +295,81 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     await platform.removeWLANInterface(this);
 
     if (this.networkConfig && this.networkConfig.wpaSupplicant) {
-      await exec(`sudo systemctl stop firerouter_wpa_supplicant@${this.name}`).catch((err) => {});
+      await execFile("sudo", ["systemctl", "stop", `firerouter_wpa_supplicant@${this.name}`]).catch((err) => {});
       await fs.unlinkAsync(this._getWpaSupplicantConfigPath()).catch((err) => {});
     }
 
     if (baseIntf) {
-      const baseExists = await exec(`ip link show dev ${baseIntf}`).then(() => true).catch(() => false);
+      const baseExists = await execFile("ip", ["link", "show", "dev", baseIntf]).then(() => true).catch(() => false);
       if (baseExists) {
-        await exec(`sudo ip link set ${baseIntf} up`).catch((err) => {
+        await execFile("sudo", ["ip", "link", "set", baseIntf, "up"]).catch((err) => {
           this.log.warn(`Failed to restore base interface ${baseIntf} link up`, err.message);
         });
       }
     }
+  }
+
+  async configure(networkConfig) {
+    // the networks this config adds or changes, e.g. the uplink the app is switching to; none on the first config since
+    // firerouter started, while a config without networks yet counts as an empty list
+    if (networkConfig !== this.networkConfig) {
+      // a malformed list fails later where the wpa_supplicant config is written, not in here where nothing awaits it
+      const list = (config) => { const networks = _.get(config, ["wpaSupplicant", "networks"]); return Array.isArray(networks) ? networks : []; };
+      const prevNetworks = list(this.networkConfig);
+      const networks = list(networkConfig);
+      this._changedNetworks = this.networkConfig ? networks.filter(network => !prevNetworks.some(prev => _.isEqual(prev, network))) : [];
+      // a removed network can be the one the STA was on, wpa_supplicant then joins another one
+      const removed = this.networkConfig ? prevNetworks.filter(prev => !networks.some(network => _.isEqual(prev, network))) : [];
+      if (!_.isEmpty(this._changedNetworks) || !_.isEmpty(removed))
+        this._uplinkChangeTs = Date.now();
+    }
+    await super.configure(networkConfig);
+  }
+
+  // whether a config since the last call switched this WAN to another uplink, for the routing apply of the same config
+  takeUplinkChange() {
+    const changed = Boolean(this._uplinkChangeTs) && Date.now() - this._uplinkChangeTs < UPLINK_CHANGE_MAX_AGE;
+    delete this._uplinkChangeTs;
+    return changed;
+  }
+
+  // ready as a new WAN is until its first check, which the apply of the config already made pending
+  markReadyUntilChecked() {
+    this._wanConnState = this._wanConnState || {};
+    this._wanConnState.ready = true;
+  }
+
+  // the STA connected and the lease of its uplink has not arrived yet: a WAN check now would fail on the missing address and
+  // take a new uplink for a failed one. Up to LEASE_WAIT_MAX, then a missing address counts as before. Only while no other WAN
+  // is ready, with one the check goes on so that traffic fails over to it
+  async isAwaitingLease() {
+    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
+      return false;
+    if (this._readyWANs().some(wan => wan.name !== this.name))
+      return false;
+    // the address of the old uplink may still be there until the flush below the connection, the wait ends on a new lease
+    return await this.carrierState().catch(() => null) === "1";
+  }
+
+  // a new IPv4 lease, noted as dhclient reports it: its ip change event is delivered after a delay, one of the old uplink could
+  // arrive after the switch
+  onLeaseChanged() {
+    this._leaseTs = Date.now();
+  }
+
+  // the DNS settings and routes of the lease are in place once its delayed ip change event is applied, a check before would fail
+  // on them. The event of a lease from before the connection does not end the wait
+  onIpChangeApplied() {
+    if (this._awaitingLeaseSince && !((this._leaseTs || 0) >= this._awaitingLeaseSince))
+      return;
+    this.ipChangeTs = Date.now();
+    delete this._awaitingLeaseSince;
+  }
+
+  // reads isReady() of each WAN, not the active list: single routing mode keeps a failed WAN active
+  _readyWANs() {
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    return ((routingPlugin && routingPlugin.getAllWANPlugins()) || []).filter(wan => wan.isReady());
   }
 
   _getWpaSupplicantConfigPath() {
@@ -355,11 +433,11 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     }
 
     // refresh interface state in case something is not relinquished in driver
-    await exec(`sudo ip link set ${this.name} down`).catch((err) => {});
+    await execFile("sudo", ["ip", "link", "set", this.name, "down"]).catch((err) => {});
     const shouldUp = platform.shouldBringWLANInterfaceUp(this);
     if (shouldUp) {
       await this._downExclusiveWLANSibling();
-      await exec(`sudo ip link set ${this.name} up`).catch((err) => {});
+      await execFile("sudo", ["ip", "link", "set", this.name, "up"]).catch((err) => {});
     }
 
     if (platform instanceof GoldPlatform && await platform.getWlanVendor() == '8821cu') {
@@ -367,9 +445,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     }
 
     if (this.networkConfig.wds && platform.isWDSSupported()) {
-      await exec(`sudo iw dev ${this.name} set 4addr on`).catch((err) => {});
+      await execFile("sudo", ["iw", "dev", this.name, "set", "4addr", "on"]).catch((err) => {});
     } else {
-      await exec(`sudo iw dev ${this.name} set 4addr off`).catch((err) => {});
+      await execFile("sudo", ["iw", "dev", this.name, "set", "4addr", "off"]).catch((err) => {});
     }
 
     if (this.networkConfig.wpaSupplicant) {
@@ -377,11 +455,16 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       await this.writeConfigFile()
 
       if (shouldUp) {
-        await exec(`sudo systemctl start firerouter_wpa_supplicant@${this.name}`).catch((err) => {
+        const changedNetworks = this._changedNetworks || [];
+        this._changedNetworks = [];
+        await platform.prepareWpaSupplicantStart(this.name, changedNetworks).catch((err) => {
+          this.log.error(`Failed to prepare wpa_supplicant start on ${this.name}`, err.message);
+        });
+        await execFile("sudo", ["systemctl", "start", `firerouter_wpa_supplicant@${this.name}`]).catch((err) => {
           this.log.error(`Failed to start firerouter_wpa_supplicant on $${this.name}`, err.message);
         });
       } else {
-        await exec(`sudo systemctl stop firerouter_wpa_supplicant@${this.name}`).catch((err) => {});
+        await execFile("sudo", ["systemctl", "stop", `firerouter_wpa_supplicant@${this.name}`]).catch((err) => {});
       }
     }
 
@@ -395,7 +478,8 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
 
   async getWpaStatus() {
     // wpa_cli is interoperable on both station and ap interface
-    const lines = await exec(`sudo ${await platform.getWpaCliBinPath()} -p ${this.isWAN() ? `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}` : `${r.getRuntimeFolder()}/hostapd`} -i ${this.name} status`)
+    const ctrlDir = this.isWAN() ? `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}` : `${r.getRuntimeFolder()}/hostapd`;
+    const lines = await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, ["status"])
       .then(result => result.stdout.trim().split('\n')).catch(() => []);
     const status = {};
     /*
@@ -511,10 +595,38 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     return state;
   }
 
+  // wpa_supplicant gives up scanning after a while when its network is gone, so a lost uplink never comes back
+  // on its own. scan for it again while the box has no internet
+  async onWanCheckFailed() {
+    // no wpaSupplicant config means no wpa_supplicant service is running for this interface, there is nothing to scan
+    if (!this.networkConfig || !this.networkConfig.wpaSupplicant)
+      return;
+    if (this.isReady() || !_.isEmpty(this._readyWANs()))
+      return;
+    // a timestamp rather than the failure count, ifdown events trigger extra checks
+    const now = Date.now();
+    if (now - (this._lastWpaScanTs || 0) < WPA_SCAN_MIN_INTERVAL_MS)
+      return;
+    this._lastWpaScanTs = now;
+
+    const { wpa_state: wpaState } = await this.getWpaStatus();
+    if (WPA_STATES_NO_SCAN.has(wpaState)) {
+      this.log.info(`No scan on ${this.name}, wpa_state is ${wpaState}`);
+      return;
+    }
+    // own control socket, not simpleWpaCommand(): it picks the instance by phy, which may be another interface
+    const result = await WLANInterfacePlugin.execWpaCli(this.name, `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}`, ["scan"]);
+    this.log.info(`Scanning for the network on ${this.name} while no WAN is ready, wpa_state is ${wpaState}:`, result.stdout.trim());
+  }
+
   onEvent(e) {
     super.onEvent(e);
     const eventType = event.getEventType(e);
+    // the address is flushed below, a lease is on its way
+    if (eventType === event.EVENT_WPA_CONNECTED && this.isWAN() && this.networkConfig.dhcp)
+      this._awaitingLeaseSince = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
+      this.wpaConnectedTs = Date.now();
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);
       if (this.isDHCP()) {
