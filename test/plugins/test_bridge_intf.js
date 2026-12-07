@@ -236,6 +236,7 @@ describe('Test bridge interface plugin', function(){
     const origAddStateEvent = era.addStateEvent;
     // addStateEvent arguments: [state_type, state_key, state_value, labels, ts]
     let events, logs;
+    const syncs = [];
 
     // `bridge monitor link` lines of a member port, in the common format and in the one with the
     // extra "state <ADMIN-STATE>" token after the ifname (iproute2 on gold)
@@ -244,21 +245,40 @@ describe('Test bridge interface plugin', function(){
     const goldLine = (port, state) =>
       `4: ${port} state UP : <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 state ${state} priority 32 cost 4`;
 
+    const origConfirmMs = BridgePortStateSync.BLOCK_CONFIRM_MS;
+    // what `mstpctl showportdetail br0 <port>` prints for the port's role and state
+    const portDetail = (port, role, state) =>
+      `br0:${port} CIST info\n  enabled            yes                     role                 ${role}\n` +
+      `  port id            8.003                   state                ${state}\n`;
+    const settle = (ms = 40) => new Promise(resolve => setTimeout(resolve, ms));
+
     beforeEach(() => {
       events = [];
       logs = {info: [], warn: []};
       era.addStateEvent = async (...args) => { events.push(args); };
+      // a discarding waits this long before mstpd's role is read
+      BridgePortStateSync.BLOCK_CONFIRM_MS = 10;
     });
     afterEach(() => {
       era.addStateEvent = origAddStateEvent;
+      BridgePortStateSync.BLOCK_CONFIRM_MS = origConfirmMs;
+      for (const sync of syncs.splice(0))
+        for (const pending of sync._pendingBlocks.values()) clearTimeout(pending.timer);
     });
 
     function newSync() {
       const log = {info: m => logs.info.push(m), warn: m => logs.warn.push(m), debug: () => {}};
       const sync = new BridgePortStateSync("br0", log);
+      syncs.push(sync);
       sync.applied = [];
       sync._scheduleApply = (port, stateNum) => sync.applied.push([port, stateNum]);
       return sync;
+    }
+
+    // a port already seen at this state, whose last message was that state
+    function seed(sync, port, state) {
+      sync._lastStates.set(port, state);
+      sync._reportedStates.set(port, state);
     }
 
     function feed(sync, ...lines) {
@@ -278,16 +298,23 @@ describe('Test bridge interface plugin', function(){
         disabled: ["disabled", 3],
       };
       for (const kernel of Object.keys(table)) {
-        it(`should publish kernel ${kernel} as ${table[kernel][0]} (${table[kernel][1]})`, ()=> {
+        it(`should publish kernel ${kernel} as ${table[kernel][0]} (${table[kernel][1]})`, async()=> {
           const [name, value] = table[kernel];
+          stub.outputFor("showportdetail", portDetail("eth2", "Alternate", "discarding"));
           const sync = newSync();
           // an old state that differs from the new one in both name and value
           const old = name === "forwarding" ? "disabled" : "forwarding";
-          sync._lastStates.set("eth2", old);
+          seed(sync, "eth2", old);
           feed(sync, line("eth2", kernel));
+          // a discarding is held back until mstpd's role is read
+          if (name === "discarding") {
+            expect(events).to.be.deep.equal([]);
+            await settle();
+          }
           expect(events.length).to.be.equal(1);
           expect(events[0].slice(0, 3)).to.be.deep.equal(["bridge_port_stp_state", "eth2", value]);
-          expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: name, last_state: old}, common));
+          const role = name === "discarding" ? {role: "alternate"} : {};
+          expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: name, last_state: old}, common, role));
         });
       }
     });
@@ -344,53 +371,204 @@ describe('Test bridge interface plugin', function(){
     });
 
     describe('first sighting and change', function(){
-      it('should publish a port seen for the first time as its initial state', ()=> {
+      const kernelLines = () => logs.info.filter(m => m.includes("(kernel"));
+
+      it('should publish a port seen for the first time as its initial state', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
         const sync = newSync();
         feed(sync, line("eth2", "forwarding"));
         expect(events.length).to.be.equal(1);
         expect(events[0].slice(0, 3)).to.be.deep.equal(["bridge_port_stp_state", "eth2", 0]);
         expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: "forwarding", last_state: null}, common));
-        expect(logs.info).to.be.deep.equal(["bridge port br0:eth2 forwarding (kernel forwarding)"]);
+        expect(kernelLines()).to.be.deep.equal(["bridge port br0:eth2 forwarding (kernel forwarding)"]);
         // the change behind it is one message that names the state it came from
         feed(sync, line("eth2", "blocking"));
+        await settle();
         expect(events.length).to.be.equal(2);
-        expect(events[1][3]).to.be.deep.equal(Object.assign({current_state: "discarding", last_state: "forwarding"}, common));
+        expect(events[1][3]).to.be.deep.equal(Object.assign({current_state: "discarding", last_state: "forwarding", role: "backup"}, common));
       });
 
-      it('should publish a change as one message', ()=> {
+      it('should publish a change as one message', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "blocking"));
+        await settle();
         expect(events.length).to.be.equal(1);
-        expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: "discarding", last_state: "forwarding"}, common));
+        expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: "discarding", last_state: "forwarding", role: "backup"}, common));
       });
 
       it('should log the kernel word once per change', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "listening"), line("eth2", "blocking"));
-        expect(logs.info).to.be.deep.equal(["bridge port br0:eth2 forwarding -> discarding (kernel listening)"]);
+        expect(kernelLines()).to.be.deep.equal(["bridge port br0:eth2 forwarding -> discarding (kernel listening)"]);
+      });
+    });
+
+    describe('loop block confirmation', function(){
+      const mstpctlCalls = () => stub.matching("showportdetail");
+
+      for (const role of ["Alternate", "Backup"]) {
+        it(`should publish a discarding that mstpd still has as ${role.toLowerCase()}, with the role`, async()=> {
+          stub.outputFor("showportdetail", portDetail("eth2", role, "discarding"));
+          const sync = newSync();
+          seed(sync, "eth2", "forwarding");
+          feed(sync, line("eth2", "blocking"));
+          await settle();
+          expect(events.length).to.be.equal(1);
+          expect(events[0][3].role).to.be.equal(role.toLowerCase());
+          expect(mstpctlCalls().length).to.be.equal(1);
+          expect(mstpctlCalls()[0]).to.match(/^sudo \S+\/mstpctl showportdetail br0 eth2$/);
+        });
+      }
+
+      for (const role of ["Designated", "Root", "Disabled"]) {
+        it(`should not publish a discarding that mstpd has as ${role.toLowerCase()}`, async()=> {
+          stub.outputFor("showportdetail", portDetail("eth2", role, "discarding"));
+          const sync = newSync();
+          seed(sync, "eth2", "forwarding");
+          feed(sync, line("eth2", "blocking"));
+          await settle(150);
+          expect(events).to.be.deep.equal([]);
+          expect(logs.info.some(m => m.includes("discarding not published"))).to.be.equal(true);
+        });
+      }
+
+      it('should publish a block that mstpd only turns up on a later look at a still designated port', async()=> {
+        BridgePortStateSync.BLOCK_CONFIRM_MS = 20;
+        stub.outputFor("showportdetail", portDetail("eth2", "Designated", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle(30);
+        expect(events).to.be.deep.equal([]);
+        stub.outputFor("showportdetail", portDetail("eth2", "Alternate", "discarding"));
+        await settle(30);
+        expect(events.length).to.be.equal(1);
+        expect(events[0][3].role).to.be.equal("alternate");
+        expect(sync._pendingBlocks.size).to.be.equal(0);
+      });
+
+      it('should stop looking at a designated port after the rechecks are used', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Designated", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle(200);
+        expect(mstpctlCalls().length).to.be.equal(1 + BridgePortStateSync.BLOCK_RECHECKS);
+        expect(sync._pendingBlocks.size).to.be.equal(0);
+      });
+
+      it('should not publish a discarding when mstpd no longer has the port discarding', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "forwarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle();
+        expect(events).to.be.deep.equal([]);
+      });
+
+      it('should publish the discarding without a role when mstpctl fails', async()=> {
+        stub.failOn("showportdetail");
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle();
+        expect(events.length).to.be.equal(1);
+        expect(events[0][3]).to.be.deep.equal(Object.assign({current_state: "discarding", last_state: "forwarding", role: null}, common));
+      });
+
+      it('should drop a discarding that another state ends before the wait is over', async()=> {
+        BridgePortStateSync.BLOCK_CONFIRM_MS = 30;
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "disabled");
+        feed(sync, line("eth2", "blocking"));
+        await settle(5);
+        feed(sync, line("eth2", "learning"), line("eth2", "forwarding"));
+        await settle(60);
+        // no discarding and no role read; the later states go out at once, from the last published one
+        expect(mstpctlCalls()).to.be.deep.equal([]);
+        expect(events.map(e => [e[3].current_state, e[3].last_state])).to.be.deep.equal([
+          ["learning", "disabled"], ["forwarding", "learning"],
+        ]);
+        expect(sync._pendingBlocks.size).to.be.equal(0);
+      });
+
+      it('should not publish a forwarding that equals the last published state after a dropped discarding', async()=> {
+        BridgePortStateSync.BLOCK_CONFIRM_MS = 30;
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"), line("eth2", "forwarding"));
+        await settle(60);
+        expect(events).to.be.deep.equal([]);
+      });
+
+      it('should restart the wait when the port goes discarding again', async()=> {
+        BridgePortStateSync.BLOCK_CONFIRM_MS = 30;
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle(20);
+        feed(sync, line("eth2", "learning"), line("eth2", "blocking"));
+        await settle(20);
+        expect(events.map(e => e[3].current_state)).to.be.deep.equal(["learning"]);
+        await settle(40);
+        expect(events.map(e => [e[3].current_state, e[3].last_state])).to.be.deep.equal([
+          ["learning", "forwarding"], ["discarding", "learning"],
+        ]);
+      });
+
+      it('should publish a discarding with the ts of its line, not of the confirmation', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        const T = 1700000000000;
+        const origNow = Date.now;
+        Date.now = () => T;
+        try {
+          feed(sync, line("eth2", "blocking"));
+        } finally {
+          Date.now = origNow;
+        }
+        await settle();
+        expect(events.map(e => e[4])).to.be.deep.equal([T]);
+      });
+
+      it('should drop a pending discarding when the monitor stops', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
+        const sync = newSync();
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await sync.stopMonitor();
+        await settle();
+        expect(events).to.be.deep.equal([]);
+        expect(mstpctlCalls()).to.be.deep.equal([]);
       });
     });
 
     describe('lines that publish nothing', function(){
       it('should ignore a line with the state the port already has', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "forwarding"), line("eth2", "forwarding"));
         expect(events).to.be.deep.equal([]);
       });
 
-      it('should ignore listening after blocking, both being discarding', ()=> {
+      it('should ignore listening after blocking, both being discarding', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "blocking"), line("eth2", "listening"));
+        await settle();
         expect(events.length).to.be.equal(1);
       });
 
       it('should ignore a port of another bridge', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "blocking", "br1"), line("eth2.10", "blocking", "br1"));
         expect(events).to.be.deep.equal([]);
         expect(sync._lastStates.get("eth2")).to.be.equal("forwarding");
@@ -398,14 +576,14 @@ describe('Test bridge interface plugin', function(){
 
       it('should ignore a line without a state', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, "4: eth2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 priority 32 cost 4");
         expect(events).to.be.deep.equal([]);
       });
 
       it('should ignore an unknown state, keep the stored one and warn once', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, line("eth2", "wobbling"), line("eth2", "wobbling"));
         expect(events).to.be.deep.equal([]);
         expect(sync._lastStates.get("eth2")).to.be.equal("forwarding");
@@ -417,7 +595,7 @@ describe('Test bridge interface plugin', function(){
     describe('line formats', function(){
       it('should publish a line with the extra state token after the ifname', ()=> {
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
+        seed(sync, "eth2", "forwarding");
         feed(sync, goldLine("eth2", "learning"));
         expect(events.length).to.be.equal(1);
         expect(events[0].slice(0, 3)).to.be.deep.equal(["bridge_port_stp_state", "eth2", 1]);
@@ -425,22 +603,29 @@ describe('Test bridge interface plugin', function(){
     });
 
     describe('order', function(){
-      it('should publish two quick transitions as two messages in order', ()=> {
+      it('should publish a block and the change after it as two messages in order', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
-        feed(sync, line("eth2", "blocking"), line("eth2", "forwarding"));
+        seed(sync, "eth2", "forwarding");
+        feed(sync, line("eth2", "blocking"));
+        await settle();
+        feed(sync, line("eth2", "learning"), line("eth2", "forwarding"));
         expect(events.map(e => [e[2], e[3].current_state, e[3].last_state])).to.be.deep.equal([
-          [2, "discarding", "forwarding"], [0, "forwarding", "discarding"],
+          [2, "discarding", "forwarding"], [1, "learning", "discarding"], [0, "forwarding", "learning"],
         ]);
+        expect(events.map(e => e[4]).every((ts, i, all) => i === 0 || ts > all[i - 1])).to.be.equal(true);
       });
 
-      it('should keep each port\'s messages apart when two ports change at once', ()=> {
+      it('should keep each port\'s messages apart when two ports change at once', async()=> {
+        stub.outputFor("showportdetail br0 eth2", portDetail("eth2", "Backup", "discarding"));
+        stub.outputFor("showportdetail br0 eth3", portDetail("eth3", "Alternate", "discarding"));
         const sync = newSync();
-        sync._lastStates.set("eth2", "forwarding");
-        sync._lastStates.set("eth3", "forwarding");
+        seed(sync, "eth2", "forwarding");
+        seed(sync, "eth3", "forwarding");
         feed(sync, line("eth2", "blocking"), line("eth3", "blocking"));
-        expect(events.map(e => [e[1], e[3].current_state, e[3].last_state])).to.be.deep.equal([
-          ["eth2", "discarding", "forwarding"], ["eth3", "discarding", "forwarding"],
+        await settle();
+        expect(events.map(e => [e[1], e[3].current_state, e[3].last_state, e[3].role])).to.be.deep.equal([
+          ["eth2", "discarding", "forwarding", "backup"], ["eth3", "discarding", "forwarding", "alternate"],
         ]);
       });
 
@@ -459,7 +644,7 @@ describe('Test bridge interface plugin', function(){
 
         it('should not let two messages of one port tie in time', ()=> {
           const sync = newSync();
-          sync._lastStates.set("eth2", "forwarding");
+          seed(sync, "eth2", "forwarding");
           feedAt(sync, line("eth2", "learning"), line("eth2", "forwarding"));
           expect(events.map(e => e[3].current_state)).to.be.deep.equal(["learning", "forwarding"]);
           expect(events.map(e => e[4])).to.be.deep.equal([T, T + 1]);
@@ -467,9 +652,9 @@ describe('Test bridge interface plugin', function(){
 
         it('should keep the ts of another port independent', ()=> {
           const sync = newSync();
-          sync._lastStates.set("eth2", "forwarding");
-          sync._lastStates.set("eth3", "forwarding");
-          feedAt(sync, line("eth2", "learning"), line("eth2", "forwarding"), line("eth3", "blocking"));
+          seed(sync, "eth2", "forwarding");
+          seed(sync, "eth3", "forwarding");
+          feedAt(sync, line("eth2", "learning"), line("eth2", "forwarding"), line("eth3", "disabled"));
           expect(events.slice(2).map(e => [e[1], e[4]])).to.be.deep.equal([["eth3", T]]);
         });
       });
@@ -517,11 +702,18 @@ describe('Test bridge interface plugin', function(){
       });
 
       it('should publish each member\'s state read from sysfs as its initial state', async()=> {
+        stub.outputFor("showportdetail", portDetail("eth3", "Alternate", "discarding"));
         fsp.readFile = async (file) => file.includes("/eth2/") ? "3\n" : "4\n";
         await sync.startMonitor(["eth2", "eth3"]);
+        // a discarding is confirmed with mstpd like any other
+        expect(events.map(e => [e[1], e[2], e[3].current_state, e[3].last_state])).to.be.deep.equal([
+          ["eth2", 0, "forwarding", null],
+        ]);
+        await settle();
         expect(events.map(e => [e[1], e[2], e[3].current_state, e[3].last_state])).to.be.deep.equal([
           ["eth2", 0, "forwarding", null], ["eth3", 2, "discarding", null],
         ]);
+        expect(events[1][3].role).to.be.equal("alternate");
         expect(sync._lastStates.get("eth2")).to.be.equal("forwarding");
         expect(sync._lastStates.get("eth3")).to.be.equal("discarding");
         expect(sync.applied).to.be.deep.equal([["eth2", 3], ["eth3", 4]]);
@@ -549,8 +741,9 @@ describe('Test bridge interface plugin', function(){
         await started;
         expect(sync._lastStates.get("eth2")).to.be.equal("discarding");
         feed(sync, line("eth2", "forwarding"));
+        // the newer discarding ended before it was confirmed, so only the forwarding is published
         expect(events.map(e => [e[3].current_state, e[3].last_state])).to.be.deep.equal([
-          ["discarding", null], ["forwarding", "discarding"],
+          ["forwarding", null],
         ]);
       });
 
@@ -559,9 +752,12 @@ describe('Test bridge interface plugin', function(){
         await sync.startMonitor(["eth2"]);
         await sync.stopMonitor();
         expect(sync._lastStates.size).to.be.equal(0);
+        expect(sync._reportedStates.size).to.be.equal(0);
         // the next line is a first sighting again, not a change from the state before the stop
         events.length = 0;
+        stub.outputFor("showportdetail", portDetail("eth2", "Backup", "discarding"));
         feed(sync, line("eth2", "blocking"));
+        await settle();
         expect(events.length).to.be.equal(1);
         expect(events[0][3].current_state).to.be.equal("discarding");
         expect(events[0][3].last_state).to.be.equal(null);
