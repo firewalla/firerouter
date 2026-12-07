@@ -284,6 +284,9 @@ class BridgePortStateSync {
     this._lastStates = new Map();
     // ts of the last change published per port
     this._lastTs = new Map();
+    // last state actually published per port, and discarding lines still waiting to be confirmed
+    this._reportedStates = new Map();
+    this._pendingBlocks = new Map();
     this._warnedStates = new Set();
     // AP ports set as edge ports since they last came up
     this._edgePorts = new Set();
@@ -299,6 +302,9 @@ class BridgePortStateSync {
     this._pendingStates.clear();
     this._lastStates.clear();
     this._lastTs.clear();
+    this._reportedStates.clear();
+    for (const pending of this._pendingBlocks.values()) clearTimeout(pending.timer);
+    this._pendingBlocks.clear();
     this._warnedStates.clear();
     // a bridge recreated after this has lost the edge settings of its ports
     this._edgePorts.clear();
@@ -442,13 +448,65 @@ class BridgePortStateSync {
     this._log.info(last === undefined
       ? `${where} ${current} (kernel ${kernelWord})`
       : `${where} ${last} -> ${current} (kernel ${kernelWord})`);
+    // any new state ends the wait of a discarding that was not confirmed yet: it was transient
+    const waiting = this._pendingBlocks.get(port);
+    if (waiting) {
+      clearTimeout(waiting.timer);
+      this._pendingBlocks.delete(port);
+      this._log.info(`${where} discarding was transient, not published`);
+    }
+    if (current !== 'discarding')
+      return this._emitPortState(port, current, ts);
+    // a discarding is held back: a port coming up, or a neighbour's topology change, passes
+    // through it as designated and is not a loop block
+    const pending = { ts, rechecks: 0 };
+    this._pendingBlocks.set(port, pending);
+    this._waitBlocked(port, pending);
+  }
+
+  _waitBlocked(port, pending) {
+    pending.timer = setTimeout(() => this._confirmBlocked(port, pending),
+      BridgePortStateSync.BLOCK_CONFIRM_MS);
+  }
+
+  // Publishes a discarding only if mstpd still has the port discarding as alternate or backup.
+  async _confirmBlocked(port, pending) {
+    const where = `bridge port ${this._bridgeName}:${port}`;
+    const result = await mstpctl("showportdetail", this._bridgeName, port).catch(() => null);
+    // a line that arrived during the read has dropped or replaced this wait
+    if (this._pendingBlocks.get(port) !== pending) return;
+    this._pendingBlocks.delete(port);
+    const info = result && BridgeInterfacePlugin.parseStpPortDetail(result.stdout)[port];
+    // mstpctl failing publishes anyway: a block is worse to miss than to overstate
+    const role = info ? info.role : null;
+    if (info && !(info.state === 'discarding' && (role === 'alternate' || role === 'backup'))) {
+      // still designated and discarding: mstpd may turn it into a block without a new kernel line,
+      // so look again, for as long as a legacy STP convergence can take
+      if (info.state === 'discarding' && role === 'designated' && pending.rechecks < BridgePortStateSync.BLOCK_RECHECKS) {
+        pending.rechecks++;
+        this._pendingBlocks.set(port, pending);
+        return this._waitBlocked(port, pending);
+      }
+      this._log.info(`${where} discarding not published (mstpd role ${role}, state ${info.state})`);
+      return;
+    }
+    this._emitPortState(port, 'discarding', pending.ts, role);
+  }
+
+  _emitPortState(port, current, ts, role) {
+    const reported = this._reportedStates.get(port);
+    // a transient discarding that was not published leaves the port where it was
+    if (reported === current) return;
+    this._reportedStates.set(port, current);
     const labels = {
       current_state: current,
-      last_state: last === undefined ? null : last,
+      last_state: reported === undefined ? null : reported,
       bridge: this._bridgeName, port, ok_value: 0, no_error: 1
     };
+    if (role !== undefined) labels.role = role;
     era.addStateEvent(EventConstants.EVENT_BRIDGE_PORT_STP_STATE, port,
       BridgePortStateSync.EVENT_STATE_VALUES[current], labels, ts);
+    this._log.info(`bridge port ${this._bridgeName}:${port} event ${current}${role ? ` role=${role}` : ''}`);
   }
 
   _scheduleApply(physicalIntf, stateNum) {
@@ -531,6 +589,9 @@ BridgePortStateSync.STATE_NUMBERS = { disabled: 0, listening: 1, learning: 2, fo
     [n.listening]: 'discarding', [n.disabled]: 'disabled'
   };
 }
+// how long a discarding waits before mstpd's role decides whether it is a loop block
+BridgePortStateSync.BLOCK_CONFIRM_MS = 3000;
+BridgePortStateSync.BLOCK_RECHECKS = 5;
 // state_value of the event; shared with the AP and the switch, append only
 BridgePortStateSync.EVENT_STATE_VALUES = { forwarding: 0, learning: 1, discarding: 2, disabled: 3 };
 
