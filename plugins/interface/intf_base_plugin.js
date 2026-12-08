@@ -1205,15 +1205,22 @@ class InterfaceBasePlugin extends Plugin {
     return lines;
   }
 
+  // dhclient statements of this interface besides the options it sends
+  _getDHClientExtraStatements() {
+    return [];
+  }
+
   async applyIpSettings() {
     if (this.networkConfig.dhcp) {
-      const dhcpOptions = this._getDHClientSendOptions();
+      const dhcpOptions = this._getDHClientSendOptions().concat(this._getDHClientExtraStatements());
       let dhclientConf = await fs.readFileAsync(`${r.getFireRouterHome()}/etc/dhclient.conf.template`, {encoding: "utf8"});
       dhclientConf=this._overrideNTPoverDHCP(dhclientConf);
       // a function, so $& or $$ in an option value is written as typed
       dhclientConf = dhclientConf.replace(/%ADDITIONAL_OPTIONS%/g, () => dhcpOptions.join("\n"));
       await fs.writeFileAsync(this._getDHClientConfigPath(), dhclientConf);
       await fs.writeFileAsync(this._getDHClientEnvPath(), this._getDHClientEnvContent());
+      // a lease announced from now on is the restarted client's
+      this._dhclientRestartTs = Date.now();
       await execFile("sudo", ["systemctl", "restart", `firerouter_dhclient@${this.name}`]).catch((err) => {
         this.fatal(`Failed to enable dhclient on interface ${this.name}: ${err.message}`);
       });

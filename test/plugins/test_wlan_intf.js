@@ -380,6 +380,34 @@ describe('Test wlan interface plugin', function() {
     });
   });
 
+  describe('lease of the uplink just joined', function() {
+    it('should count a lease only from the client restarted after the join', () => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      plugin._awaitingLeaseSince = Date.now();
+      plugin._dhclientRestartTs = plugin._awaitingLeaseSince - 1000;
+      // the old client, before the restart
+      expect(plugin.onLeaseChanged()).to.equal(false);
+      expect(plugin._leaseTs).to.equal(undefined);
+      plugin._dhclientRestartTs = plugin._awaitingLeaseSince + 10;
+      // announced before that restart, though looked at after it
+      expect(plugin.onLeaseChanged(plugin._dhclientRestartTs - 1)).to.equal(false);
+      expect(plugin.onLeaseChanged(plugin._dhclientRestartTs + 1)).to.equal(true);
+      expect(plugin._leaseTs).to.be.a('number');
+      // no lease awaited, any lease counts
+      delete plugin._awaitingLeaseSince;
+      expect(plugin.onLeaseChanged()).to.equal(true);
+    });
+  });
+
+  describe('dhclient of a Wi-Fi WAN', function() {
+    it('should ask for a lease right away instead of first requesting the last address, on a WAN only', () => {
+      const wan = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      expect(wan._getDHClientExtraStatements()).to.eql(["reboot 0;"]);
+      const lan = stub.build(WLANInterfacePlugin, 'wlan1', {meta: {type: 'lan'}, enabled: true, ipv4: '192.0.2.1/24'});
+      expect(lan._getDHClientExtraStatements()).to.eql([]);
+    });
+  });
+
   describe('lease awaited after the STA connected', function() {
     const wan = () => {
       const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
@@ -430,6 +458,8 @@ describe('Test wlan interface plugin', function() {
       plugin._awaitingLeaseSince = Date.now();
       plugin.onIpChangeApplied();
       expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
+      // the client restarted for the new uplink
+      plugin._dhclientRestartTs = Date.now();
       plugin.onLeaseChanged();
       expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
       plugin.onIpChangeApplied();
