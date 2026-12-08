@@ -1,0 +1,90 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict'
+
+const chai = require('chai');
+const expect = chai.expect;
+
+const { argumentsToString } = require('../../util/logger.js');
+
+// what a log call with these arguments writes, without the colour codes
+function logged(...args) {
+  return argumentsToString(args).replace(/\x1b\[[0-9;]*m/g, "");
+}
+
+describe('Test logger redaction', function() {
+
+  it('should redact hostapd passphrases and keys in a plugin config', () => {
+    const config = {
+      params: {
+        ssid: "home", wpa_passphrase: "S3cret-pass", wpa_psk: "a1b2c3d4e5f6", sae_password: "S3cret-sae",
+        wep_key0: "S3cret-wep0", wep_key1: "S3cret-wep1", wep_key2: "S3cret-wep2", wep_key3: "S3cret-wep3",
+        auth_server_shared_secret: "S3cret-radius-auth", acct_server_shared_secret: "S3cret-radius-acct",
+        channel: 36
+      }
+    };
+    const out = logged("Network config of hostapd-->wlan0 changed", config);
+    expect(out).to.not.match(/S3cret|a1b2c3d4e5f6/);
+    expect(out).to.include("home");
+    expect(out).to.include("36");
+  });
+
+  it('should redact wpa_supplicant network secrets in a plugin config', () => {
+    const config = {
+      wpaSupplicant: {
+        networks: [
+          { ssid: "office", key_mgmt: "WPA-EAP", identity: "alice", password: "S3cret-eap", private_key_passwd: "S3cret-pk", private_key2_passwd: "S3cret-pk2" },
+          { ssid: "cafe", psk: "S3cret-psk" },
+          { ssid: "wpa3", sae_password: "S3cret-sae" }
+        ]
+      }
+    };
+    const out = logged("Network config of interface-->wlan0 changed", config);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("office");
+    expect(out).to.include("alice");
+  });
+
+  it('should redact wireguard private and preshared keys', () => {
+    const config = {
+      privateKey: "S3cret-private", listenPort: 51820,
+      peers: [{ publicKey: "peer-public-key", presharedKey: "S3cret-preshared", allowedIPs: ["10.0.0.2/32"] }]
+    };
+    const out = logged("Network config of interface-->wg0 changed", config);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("peer-public-key");
+  });
+
+  it('should not print anything past the depth limit of a full network config', () => {
+    const config = {
+      interface: {
+        wlan: { wlan0: { wpaSupplicant: { networks: [{ ssid: "deep", psk: "S3cret-deep" }] } } },
+        wireguard: { wg0: { peers: [{ presharedKey: "S3cret-deep-wg" }] } }
+      },
+      hostapd: { wlan0: { params: { wpa_passphrase: "S3cret-hostapd" } } }
+    };
+    const out = logged("Converted effective config", config);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("[Array]");
+  });
+
+  it('should leave messages, plain values and non-secret keys as they are', () => {
+    const out = logged("Setting hwaddr of iface", "eth0", 42, { mtu: 1500, keyMgmt: "WPA-PSK" });
+    expect(out).to.include("Setting hwaddr of iface eth0 42");
+    expect(out).to.include("1500");
+    expect(out).to.include("WPA-PSK");
+  });
+});
