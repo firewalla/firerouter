@@ -1488,6 +1488,9 @@ class RoutingPlugin extends Plugin {
     }
 
     this.log.info(`Going to change global default routing in ${timeoutInterval} seconds...`);
+    // pending until the apply of the latest schedule has run, not one an earlier schedule started
+    const generation = this._defaultRoutingApplyGeneration = (this._defaultRoutingApplyGeneration || 0) + 1;
+    this._defaultRoutingApplyPending = true;
     this.applyActiveGlobalDefaultRoutingTask = setTimeout(() => {
       this.log.info("Apply active global default routing", Object.keys(this._wanStatus).map(i => {
         return {
@@ -1497,14 +1500,34 @@ class RoutingPlugin extends Plugin {
         };
       }));
       // in async context here
-      this._applyActiveGlobalDefaultRoutingAndNotify(true).then(() => {
+      this._applyActiveGlobalDefaultRoutingAndNotify(true).then(async () => {
+        // the LAN has internet through these now, what firewalla sets up for the change can follow. Not while a later schedule is
+        // still to apply
+        if (this._defaultRoutingApplyGeneration === generation)
+          for (const name of this._getActiveWANNames()) {
+            // a WAN still active on its old association or still without the lease of its new uplink, e.g. while another WAN's
+            // change was applied, is not up on the new one
+            const intfPlugin = pl.getPluginInstance("interface", name);
+            if (!pl.isPublishHoldJoined(name) || intfPlugin && intfPlugin.isAwaitingNewUplinkLease
+              && await intfPlugin.isAwaitingNewUplinkLease().catch(() => false))
+              continue;
+            pl.releasePublishes(name, "routing applied").catch(() => {});
+          }
         for (const desc of this._pendingChangeDescs)
           this._publishWANConnChangeWithStatus(desc);
         this._pendingChangeDescs = [];
       }).catch((err) => {
         this.log.error("Failed to apply active global default routing", err.message);
+      }).finally(() => {
+        if (this._defaultRoutingApplyGeneration === generation)
+          this._defaultRoutingApplyPending = false;
       });
     }, timeoutInterval * 1000);
+  }
+
+  // a change of the active default route scheduled, e.g. on a passed WAN check, and not applied yet
+  isDefaultRoutingApplyPending() {
+    return this._defaultRoutingApplyPending === true;
   }
 
   async enrichWanStatus(wanStatus) {

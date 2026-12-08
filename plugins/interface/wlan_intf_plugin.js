@@ -282,6 +282,10 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async apply() {
+    // a config that adds, changes or removes networks of a Wi-Fi WAN: what firewalla reloads for it waits until the WAN is up on
+    // the uplink it joins, held before wpa_supplicant starts or takes the new networks and before this reapply publishes
+    if (this.isWAN() && this._uplinkChangeTs && Date.now() - this._uplinkChangeTs < UPLINK_CHANGE_MAX_AGE)
+      pl.holdPublishes(this.name, "networks changed");
     if (this._liveNetworks) {
       const prevNetworks = this._liveNetworks;
       delete this._liveNetworks;
@@ -763,6 +767,8 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       this._awaitingLeaseSince = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
       this.wpaConnectedTs = Date.now();
+      if (this.isWAN())
+        pl.holdPublishes(this.name, "uplink joined", true);
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);
       if (this.isDHCP()) {

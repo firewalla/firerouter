@@ -2462,6 +2462,22 @@ class InterfaceBasePlugin extends Plugin {
     if (STATE_CHANGE_EVENTS.has(eventType)
       || eventType === event.EVENT_WAN_CONN_CHECK && !(payload && payload.active && _.isEmpty(payload.failures)))
       this.noteStateChange();
+    // a check of a WAN taking a new uplink ends the hold of change notifications once the uplink is joined: a passed one once
+    // routing has taken the WAN, which releases it, or a few seconds later if routing has nothing to change; a failed one once
+    // the lease is there
+    if (eventType === event.EVENT_WAN_CONN_CHECK && payload && payload.intf === this.name && pl.isPublishHoldJoined(this.name)) {
+      if (payload.active)
+        pl.releasePublishesLater(this.name, 10000, "check passed, routing unchanged", () => {
+          const routing = pl.getPluginInstance("routing", "global");
+          return Boolean(routing && routing.isDefaultRoutingApplyPending && routing.isDefaultRoutingApplyPending());
+        });
+      else
+        // whether or not another WAN is ready, the WAN has no address yet
+        Promise.resolve(this.isAwaitingNewUplinkLease ? this.isAwaitingNewUplinkLease() : false).then((awaiting) => {
+          if (!awaiting)
+            return pl.releasePublishes(this.name, "check failed");
+        }).catch(() => {});
+    }
     super.propagateEvent(e);
   }
 
