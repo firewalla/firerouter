@@ -43,12 +43,14 @@ const { exec } = require('child-process-promise');
 let transactionTask = null;
 let inTransaction = false;
 let currentTransID = null;
+let transactionGen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
 
 const T_OP_APPEND = "append";
 const T_OP_COMMIT = "commit";
 const T_OP_REVERT = "revert";
 const validTransactionOps = [T_OP_APPEND, T_OP_COMMIT, T_OP_REVERT];
 const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config in 2 minutes
+const T_REVERT_TIMEOUT_MAX_SEC = 1200; // non-transaction changes are rejected while a transaction is open
 
 
 router.get('/active', async (req, res, next) => {
@@ -261,10 +263,18 @@ router.post('/set',
       delete newConfig.transID;
       const ignoreNcid = newConfig.ignoreNcid || false;
       delete newConfig.ignoreNcid;
+      const transactionTimeout = newConfig.transactionTimeout;
+      delete newConfig.transactionTimeout;
       if (transactionOp && !validTransactionOps.includes(transactionOp)) {
         const errMsg = `Unrecognized transactionOp in config: ${transactionOp}`;
         log.error(errMsg);
         res.status(400).json({errors:[errMsg]});
+        return;
+      }
+      if (transactionTimeout !== undefined && !(typeof transactionTimeout === "number" && util.toBoundedInt(transactionTimeout, 1, T_REVERT_TIMEOUT_MAX_SEC) !== null)) {
+        const errMsg = `Invalid transactionTimeout: ${JSON.stringify(transactionTimeout)}, must be an integer in [1, ${T_REVERT_TIMEOUT_MAX_SEC}] seconds`;
+        log.error(errMsg);
+        res.status(400).json({errors: [errMsg]});
         return;
       }
       if (inTransaction && !validTransactionOps.includes(transactionOp)) {
@@ -298,6 +308,7 @@ router.post('/set',
             await ncm.saveConfig(newConfig, false); // save transaction config to persisted config
             if (transactionTask)
               clearTimeout(transactionTask)
+            transactionGen++;
             inTransaction = false;
             currentTransID = null;
             log.info("Commit config change transaction: " + JSON.stringify(newConfig));
@@ -309,13 +320,15 @@ router.post('/set',
             log.info("Manually revert back to previous persisted config: " + JSON.stringify(newConfig));
             if (transactionTask)
               clearTimeout(transactionTask);
+            transactionGen++;
             inTransaction = false;
             currentTransID = null;
             break;
           default:
         }
       }
-      let errors = await ncm.validateConfig(newConfig);
+      // a revert applies the persisted config again, which is not new input
+      let errors = await ncm.validateConfig(newConfig, { incoming: transactionOp !== T_OP_REVERT });
       if (errors && errors.length != 0) {
         log.error("Invalid network config", errors);
         res.status(400).json({errors: errors});
@@ -335,12 +348,18 @@ router.post('/set',
           } else {
             log.info("New config is applied with no error");
             if (transactionOp === T_OP_APPEND) {
-              log.info("in transaction context now");
+              const revertTimeout = transactionTimeout !== undefined ? transactionTimeout * 1000 : T_REVERT_TIMEOUT;
+              log.info(`in transaction context now, revert in ${revertTimeout / 1000} seconds unless committed`);
               inTransaction = true;
               currentTransID = transID;
               // create or extend the timeout task
               if (transactionTask) clearTimeout(transactionTask);
-              transactionTask = setTimeout(async () => {
+              const gen = ++transactionGen;
+              transactionTask = setTimeout(() => ncm.acquireConfigRWLock(async () => {
+                if (gen !== transactionGen || !inTransaction) {
+                  log.info("Skip stale automatic revert, the transaction was extended, committed or reverted");
+                  return;
+                }
                 const oldConfig = await ncm.getActiveConfig(false);
                 log.info(
                   "Automatically revert back to previous persisted config: " +
@@ -355,7 +374,9 @@ router.post('/set',
                 transactionTask = null;
                 inTransaction = false;
                 currentTransID = null;
-              }, T_REVERT_TIMEOUT);
+              }).catch((err) => {
+                log.error("Failed to automatically revert config change transaction", err.message);
+              }), revertTimeout);
             }
             newConfig.ncid = util.generateUUID();
             log.info("New ncid generated", newConfig.ncid);
@@ -502,6 +523,16 @@ router.get('/power_mode',
       res.status(500).json({errors: ['PDO sensor not found']});
     }
   });
+
+// the addresses sshd listens on, and the ones left out because sshd cannot listen on more
+router.get('/sshd/listen_state', async (req, res, next) => {
+  const SSHDPlugin = require('../../plugins/sshd/sshd_plugin.js');
+  await SSHDPlugin.getListenState().then((state) => {
+    res.status(200).json(state);
+  }).catch((err) => {
+    res.status(500).json({errors: [err.message]});
+  });
+});
 
 router.get('/dhcp_lease/:intf', async (req, res, next) => {
     const intf = req.params.intf;
