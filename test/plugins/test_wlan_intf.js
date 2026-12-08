@@ -420,6 +420,9 @@ describe('Test wlan interface plugin', function() {
         ? {getAllWANPlugins: () => [plugin, {name: "eth0", isReady: () => true}]} : origGetPluginInstance(category, name);
       try {
         expect(await plugin.isAwaitingLease()).to.equal(false);
+        // a check of this WAN itself still waits for it
+        plugin.carrierState = async () => "1";
+        expect(await plugin.isAwaitingNewUplinkLease()).to.equal(true);
       } finally {
         pl.getPluginInstance = origGetPluginInstance;
       }
