@@ -33,7 +33,8 @@ const cpp = require('child-process-promise');
 const calls = [];
 // commands containing one of these reject instead of resolving, for the failure paths
 const failing = [];
-// stdout to return for commands containing the needle, for code that reads a command's output
+// stdout to return for commands containing the needle, for code that reads a command's output;
+// a function is called with the command line and returns the stdout
 const outputs = {};
 
 function record(cmd) {
@@ -41,7 +42,8 @@ function record(cmd) {
   if (failing.some(needle => cmd.includes(needle)))
     return Promise.reject(new Error(`stubbed failure: ${cmd}`));
   const needle = Object.keys(outputs).find(n => cmd.includes(n));
-  return Promise.resolve({stdout: needle ? outputs[needle] : "", stderr: ""});
+  const out = needle ? outputs[needle] : "";
+  return Promise.resolve({stdout: typeof out === "function" ? out(cmd) : out, stderr: ""});
 }
 
 const SHARED = [

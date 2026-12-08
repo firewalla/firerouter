@@ -455,6 +455,13 @@ class BridgePortStateSync {
       this._pendingBlocks.delete(port);
       this._log.info(`${where} discarding was transient, not published`);
     }
+    // learning and disabled are not published: a block ends at its forwarding, and a blocked port
+    // that goes down stays blocked. A port never reported gets a forwarding baseline instead, as
+    // the box does not log a key's first message and a block right after it would be lost.
+    if (current === 'learning' || current === 'disabled') {
+      if (!this._reportedStates.has(port)) this._emitPortState(port, 'forwarding', ts);
+      return;
+    }
     if (current !== 'discarding')
       return this._emitPortState(port, current, ts);
     // a discarding is held back: a port coming up, or a neighbour's topology change, passes
@@ -580,7 +587,7 @@ BridgePortStateSync.INITIAL_SYNC_TIMEOUT_MS = 3000;
 // kernel bridge port state numbers, by the names `bridge monitor link` prints
 BridgePortStateSync.STATE_NUMBERS = { disabled: 0, listening: 1, learning: 2, forwarding: 3, blocking: 4 };
 
-// The event's port state for each kernel state; the AP and the switch publish the same four.
+// The port state for each kernel state; learning and disabled are tracked but not published.
 // mstpd reports both listening and blocking as discarding.
 {
   const n = BridgePortStateSync.STATE_NUMBERS;
@@ -592,8 +599,9 @@ BridgePortStateSync.STATE_NUMBERS = { disabled: 0, listening: 1, learning: 2, fo
 // how long a discarding waits before mstpd's role decides whether it is a loop block
 BridgePortStateSync.BLOCK_CONFIRM_MS = 3000;
 BridgePortStateSync.BLOCK_RECHECKS = 5;
-// state_value of the event; shared with the AP and the switch, append only
-BridgePortStateSync.EVENT_STATE_VALUES = { forwarding: 0, learning: 1, discarding: 2, disabled: 3 };
+// state_value of the event; shared with the AP and the switch, append only. Only these two are
+// published; 1 (learning) and 3 (disabled) are retired and must not be reused.
+BridgePortStateSync.EVENT_STATE_VALUES = { forwarding: 0, discarding: 2 };
 
 // exposed for the stub tests
 BridgeInterfacePlugin.BridgePortStateSync = BridgePortStateSync;

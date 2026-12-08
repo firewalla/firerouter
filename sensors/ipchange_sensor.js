@@ -51,6 +51,9 @@ class IPChangeSensor extends Sensor {
       const iface = message;
       const intfPlugin = pl.getPluginInstance("interface", iface);
       if (intfPlugin) {
+        // a check that passed before no longer holds from now on, not only once the delayed event arrives
+        if (typeof intfPlugin.noteStateChange === "function")
+          intfPlugin.noteStateChange();
         if (channel === "dhclient.ip_change" && intfPlugin.isWAN()) {
           // the lease's nameservers are known now, the event below waits for the delay and the apply lock before writing them,
           // while LAN dnsmasq reads the WAN's resolv.conf as soon as it changes
