@@ -941,12 +941,8 @@ class OrangePlatform extends Platform {
   // the sections of a merged hostapd config without what sets the channel and width
   _withoutChannelKeys(lines) {
     const sections = this._hostapdSections(lines);
-    for (const section of Object.values(sections)) {
-      for (const key of HOSTAPD_CHANNEL_KEYS)
-        delete section[key];
-      if (section.hasOwnProperty("ht_capab"))
-        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "");
-    }
+    for (const section of Object.values(sections))
+      this._setSectionChannelKeys(section, {}, "");
     return sections;
   }
 
@@ -1025,22 +1021,34 @@ class OrangePlatform extends Platform {
     const runningChannel = Number(running[primary].channel) || 0;
     for (const header of Object.keys(sections)) {
       const section = sections[header];
-      let keys, ht40;
       const old = running[header] || running[primary];
-      if (runningChannel === live.channel) {
-        keys = _.pick(old, HOSTAPD_CHANNEL_KEYS);
-        ht40 = ((old.ht_capab || "").match(HT_WIDTH_FLAGS_RE) || []).join("");
-      } else {
-        const shortGI40 = /\[SHORT-GI-40\]/.test(`${section.ht_capab || ""}${old.ht_capab || ""}`);
-        ({keys, ht40} = this._chandefChannelKeys(band, live, section, shortGI40));
-      }
-      for (const key of HOSTAPD_CHANNEL_KEYS)
-        delete section[key];
-      Object.assign(section, keys);
-      if (section.hasOwnProperty("ht_capab"))
-        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "") + ht40;
+      if (runningChannel === live.channel)
+        this._setSectionChannelKeys(section, _.pick(old, HOSTAPD_CHANNEL_KEYS), ((old.ht_capab || "").match(HT_WIDTH_FLAGS_RE) || []).join(""));
+      else
+        this._setSectionChandef(band, section, live, old.ht_capab);
     }
     log.info(`${LOG_TAG_STA_AP} hostapd config on band ${band} is on channel ${configured || "auto"} while the AP runs on channel ${live.channel}, keeping it`);
+    return this._hostapdLines(sections);
+  }
+
+  // replaces what sets the channel and width of a section
+  _setSectionChannelKeys(section, keys, ht40) {
+    for (const key of HOSTAPD_CHANNEL_KEYS)
+      delete section[key];
+    Object.assign(section, keys);
+    if (section.hasOwnProperty("ht_capab"))
+      section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "") + ht40;
+  }
+
+  // puts a section on the chandef. oldHtCapab: the ht_capab of the config this replaces, for its short guard interval at 40 MHz
+  _setSectionChandef(band, section, chandef, oldHtCapab) {
+    const shortGI40 = /\[SHORT-GI-40\]/.test(`${section.ht_capab || ""}${oldHtCapab || ""}`);
+    const {keys, ht40} = this._chandefChannelKeys(band, chandef, section, shortGI40);
+    this._setSectionChannelKeys(section, keys, ht40);
+  }
+
+  // a merged hostapd config from its sections
+  _hostapdLines(sections) {
     const lines = [];
     for (const header of Object.keys(sections)) {
       lines.push(header);
