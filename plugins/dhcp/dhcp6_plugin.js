@@ -33,6 +33,9 @@ class DHCP6Plugin extends DHCPPlugin {
     return `${dhcpConfDir}/${this.name}_v6.conf`;
   }
 
+  // the relay reply rules belong to the ipv4 plugin of the same name, a dhcp6 flush must not delete them
+  async _removeRelayReplyRules() {}
+
   async writeDHCPConfFile(iface, tags, type = "stateless", from, to, nameservers, prefixLen, leaseTime = 86400, raInterval = 200, raLifetime, deprecatedPrefixes = []) {
     tags = tags || [];
     nameservers = nameservers || [];

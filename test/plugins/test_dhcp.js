@@ -24,6 +24,7 @@ const path = require('path');
 
 const stub = require('./stub_exec.js');
 const DHCPPlugin = stub.load(require.resolve('../../plugins/dhcp/dhcp_plugin.js'));
+const DHCP6Plugin = stub.load(require.resolve('../../plugins/dhcp/dhcp6_plugin.js'));
 const pl = require('../../plugins/plugin_loader.js');
 let log = require('../../util/logger.js')(__filename, 'info');
 
@@ -84,8 +85,8 @@ describe('Test dhcp plugin apply', function(){
   let ifaces;
   let restarts;
 
-  const build = (name, config = {range, subnetMask: "255.255.255.0", lease: 86400}) => {
-    const plugin = stub.build(DHCPPlugin, name, config);
+  const build = (name, config = {range, subnetMask: "255.255.255.0", lease: 86400}, Plugin = DHCPPlugin) => {
+    const plugin = stub.build(Plugin, name, config);
     plugin._getConfFilePath = () => confPath;
     plugin._restartService = () => { restarts++; };
     return plugin;
@@ -232,6 +233,185 @@ describe('Test dhcp plugin apply', function(){
       const content = await read();
       expect(content).to.contain("dhcp-range=tag:br1,");
       expect(content).to.not.contain("dhcp-relay");
+    });
+  });
+
+  // the relay server answers server:67 -> giaddr:67, which the wan input drop would catch
+  describe('relay reply rules', function(){
+    const relayConfig = (servers) => ({relay: {servers}});
+    const withAddress = (addresses) => stub.fakeInterface({getIPv4Addresses: async () => addresses});
+    const LIST = "iptables -w -S FR_DHCP_RELAY";
+    // a rule as `iptables -S` prints it, the comment is quoted when it holds more than letters, digits and '-'
+    const listed = (server, giaddr, name) => {
+      const comment = /^[A-Za-z0-9_-]+$/.test(name) ? name : `"${name}"`;
+      return `-A FR_DHCP_RELAY -s ${server}/32 -d ${giaddr}/32 -p udp -m udp --sport 67 --dport 67 -m comment --comment ${comment} -j ACCEPT`;
+    };
+    const deletion = (server, giaddr, name) =>
+      `sudo iptables -w -D FR_DHCP_RELAY -s ${server}/32 -d ${giaddr}/32 -p udp -m udp --sport 67 --dport 67 -m comment --comment ${name} -j ACCEPT`;
+    // what the chain holds at the first listing, then at every later one
+    const chain = (before, after = []) => {
+      let n = 0;
+      stub.outputFor(LIST, () => (n++ === 0 ? before : after).join("\n") + "\n");
+    };
+    const added = () => stub.matching("-A FR_DHCP_RELAY");
+    const removed = () => stub.matching("-D FR_DHCP_RELAY");
+    const warnings = (plugin) => {
+      const warns = [];
+      plugin.log = Object.assign({}, plugin.log, {warn: (...args) => warns.push(args.join(" "))});
+      return warns;
+    };
+
+    beforeEach(() => {
+      stub.reset();
+    });
+
+    it('should allow the replies of the server to the address of the network, tagged with the network', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1", relayConfig(["10.20.0.5"])).apply();
+      expect(added().length).to.equal(1);
+      expect(added()[0]).to.contain("-A FR_DHCP_RELAY -s 10.20.0.5 -d 192.168.10.1 -p udp --sport 67 --dport 67 -m comment --comment dhcp-relay-br1 -j ACCEPT");
+      expect(removed().length).to.equal(0);
+      // not tied to the interface the reply arrives on
+      expect(added()[0]).to.not.contain(" -i ");
+    });
+
+    it('should allow each of several servers', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1", relayConfig(["10.20.0.5", "10.20.0.6"])).apply();
+      expect(added().length).to.equal(2);
+      expect(added()[0]).to.contain("-s 10.20.0.5 -d 192.168.10.1 ");
+      expect(added()[1]).to.contain("-s 10.20.0.6 -d 192.168.10.1 ");
+    });
+
+    it('should add no rule for a local network', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1").apply();
+      expect(added().length).to.equal(0);
+    });
+
+    it('should touch nothing while the interface is not present or has no ipv4', async() => {
+      ifaces.br1 = stub.fakeInterface({isInterfacePresent: async () => false, getIPv4Addresses: async () => ["192.168.10.1/24"]});
+      await build("br1", relayConfig(["10.20.0.5"])).apply();
+      ifaces.br2 = withAddress([]);
+      await build("br2", relayConfig(["10.20.0.5"])).apply();
+      expect(stub.matching("FR_DHCP_RELAY").length).to.equal(0);
+    });
+
+    it('should delete the rules it finds in the chain on flush, also in a new instance with no memory', async() => {
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1"), listed("10.20.0.6", "192.168.10.1", "dhcp-relay-br1")]);
+      const plugin = build("br1", relayConfig(["10.20.0.5", "10.20.0.6"]));
+      const warns = warnings(plugin);
+      await plugin.flush();
+      expect(removed().length).to.equal(2);
+      expect(removed()[0]).to.equal(deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1"));
+      expect(removed()[1]).to.equal(deletion("10.20.0.6", "192.168.10.1", "dhcp-relay-br1"));
+      expect(warns).to.deep.equal([]);
+    });
+
+    it('should delete a rule whose comment iptables prints quoted', async() => {
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1:0")]);
+      await build("br1:0", relayConfig(["10.20.0.5"])).flush();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1:0")]);
+    });
+
+    it('should leave the rules of other networks alone', async() => {
+      chain([
+        listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1"),
+        listed("10.20.0.5", "192.168.20.1", "dhcp-relay-br2"),
+        // same prefix, a different network
+        listed("10.20.0.5", "192.168.30.1", "dhcp-relay-br10"),
+        listed("10.20.0.5", "192.168.40.1", "dhcp-relay-br1:0"),
+        // not a rule of the plugin at all
+        "-A FR_DHCP_RELAY -s 10.20.0.9/32 -p udp -j ACCEPT",
+        "-N FR_DHCP_RELAY",
+      ]);
+      await build("br1", relayConfig(["10.20.0.5"])).flush();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+    });
+
+    it('should delete the old rule and then add the new one when the servers change, after a restart too', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      await build("br1", relayConfig(["10.20.0.6"])).apply();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      expect(added().length).to.equal(1);
+      expect(added()[0]).to.contain("-s 10.20.0.6 -d 192.168.10.1 ");
+      expect(stub.calls.indexOf(removed()[0])).to.be.below(stub.calls.indexOf(added()[0]));
+    });
+
+    it('should delete the old rule before adding when the address of the network changes', async() => {
+      let addresses = ["192.168.10.1/24"];
+      ifaces.br1 = stub.fakeInterface({getIPv4Addresses: async () => addresses});
+      const plugin = build("br1", relayConfig(["10.20.0.5"]));
+      await plugin.apply();
+      addresses = ["192.168.11.1/24"];
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      await plugin.apply();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      expect(added().length).to.equal(2);
+      expect(added()[1]).to.contain("-s 10.20.0.5 -d 192.168.11.1 ");
+    });
+
+    it('should delete the rules when a network switches from relay to a local server', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      await build("br1").apply();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      expect(added().length).to.equal(0);
+    });
+
+    it('should treat a missing chain as no rules', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      stub.failOn(LIST);
+      const plugin = build("br1", relayConfig(["10.20.0.5"]));
+      const warns = warnings(plugin);
+      await plugin.apply();
+      await plugin.flush();
+      expect(removed().length).to.equal(0);
+      expect(added().length).to.equal(1);
+      expect(warns).to.deep.equal([]);
+    });
+
+    it('should list the chain once when it holds no rule of the network', async() => {
+      chain([listed("10.20.0.5", "192.168.20.1", "dhcp-relay-br2")]);
+      await build("br1").flush();
+      expect(stub.matching(LIST).length).to.equal(1);
+      expect(removed().length).to.equal(0);
+    });
+
+    it('should list the chain again after deleting, to check nothing is left', async() => {
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      await build("br1").flush();
+      expect(stub.matching(LIST).length).to.equal(2);
+    });
+
+    it('should warn when a rule is still in the chain after it was deleted', async() => {
+      const rule = listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1");
+      chain([rule], [rule]);
+      const plugin = build("br1", relayConfig(["10.20.0.5"]));
+      const warns = warnings(plugin);
+      await plugin.flush();
+      expect(removed().length).to.equal(1);
+      expect(warns.length).to.equal(1);
+      expect(warns[0]).to.contain("br1");
+    });
+
+    it('should still write the relay conf and restart when adding a rule fails', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      stub.failOn("-A FR_DHCP_RELAY");
+      const plugin = build("br1", relayConfig(["10.20.0.5"]));
+      await plugin.apply();
+      expect(await read()).to.equal("dhcp-relay=192.168.10.1,10.20.0.5");
+      expect(restarts).to.equal(1);
+    });
+
+    it('should keep the relay rules of the ipv4 plugin when the dhcp6 plugin of the same name is flushed', async() => {
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      // same fixture overrides as the ipv4 plugin, so the flush neither unlinks a real conf file nor restarts the real service
+      const plugin = build("br1", {}, DHCP6Plugin);
+      await plugin.flush();
+      expect(stub.matching("FR_DHCP_RELAY").length).to.equal(0);
+      expect(restarts).to.equal(1);
     });
   });
 });
