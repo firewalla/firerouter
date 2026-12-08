@@ -843,6 +843,11 @@ class OrangePlatform extends Platform {
           if (kept) {
             bssConfigs = kept;
             keptSTAChannel = true;
+          } else {
+            bssConfigs = await this._narrowToSTAChannel(band, bssConfigs).catch((err) => {
+              log.error(`Failed to narrow the AP to the STA on band ${band}`, err.message);
+              return null;
+            }) || bssConfigs;
           }
         }
         if (_.isEmpty(bssConfigs)) {
@@ -1057,6 +1062,34 @@ class OrangePlatform extends Platform {
       lines.push("");
     }
     return lines;
+  }
+
+  // the STA shares the radio and its traffic stops during a CAC, which a range wider than the STA's needs after the AP was
+  // stopped: an AP configured wider than the STA on its channel takes the STA's width, as fwapc sets it. null if unchanged
+  async _narrowToSTAChannel(band, bssConfigs) {
+    if (band !== BAND_5G)
+      return null;
+    const sta = await this._getChandef(this.getWifiClientInterface());
+    if (!sta || sta.freq < 5000)
+      return null;
+    const sections = this._hostapdSections(bssConfigs);
+    const primary = Object.keys(sections).find(h => h.startsWith("interface="));
+    const configured = primary && this._sectionChandef(sections[primary]);
+    if (!configured || configured.channel !== sta.channel || configured.width <= sta.width)
+      return null;
+    for (const section of Object.values(sections))
+      this._setSectionChandef(band, section, sta);
+    log.info(`${LOG_TAG_STA_AP} ${configured.width} MHz AP on band ${band} is wider than the ${sta.width} MHz STA, narrowing it to the STA`);
+    return this._hostapdLines(sections);
+  }
+
+  // the channel and the 80 or 160 MHz width a 5G section sets, null for ACS or a narrower width
+  _sectionChandef(section) {
+    const channel = Number(section.channel) || 0;
+    const width = {"1": 80, "2": 160}[section.vht_oper_chwidth || section.he_oper_chwidth];
+    if (!channel || !width)
+      return null;
+    return {channel, width};
   }
 
   async _isAPRunningAt(bssConfigs, chandef) {
