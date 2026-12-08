@@ -282,10 +282,10 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async apply() {
-    if (this._appending) {
-      const appended = this._appending;
-      delete this._appending;
-      if (await this._addNetworksLive(appended)) {
+    if (this._liveNetworks) {
+      const prevNetworks = this._liveNetworks;
+      delete this._liveNetworks;
+      if (await this._updateNetworksLive(prevNetworks)) {
         // no routing apply follows to take it, a later one would take the network added here for an uplink switched to
         delete this._uplinkChangeTs;
         return;
@@ -301,9 +301,10 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     await super.apply();
   }
 
-  // the networks appended to the list, if that is all newConfig changes on this Wi-Fi WAN. wpa_supplicant takes them as it runs,
-  // so the uplink it is connected to and everything set up on top of it stay, e.g. while the app adds an SSID to switch to
-  _appendedNetworks(newConfig) {
+  // the current list of networks, if the list is all newConfig changes on this Wi-Fi WAN: networks added, removed, edited or
+  // reordered. wpa_supplicant takes the new list as it runs, so the address of the WAN and everything set up on top of it stay,
+  // e.g. while the app adds an SSID to switch to
+  _networksOnlyChange(newConfig) {
     if (!this.networkConfig || !newConfig || !this.isWAN() || this.networkConfig.enabled !== true)
       return null;
     if (!_.isEqual(_.omit(this.networkConfig, ["wpaSupplicant"]), _.omit(newConfig, ["wpaSupplicant"])))
@@ -313,16 +314,14 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     if (!_.isObject(prev) || !_.isObject(next) || !_.isEqual(_.omit(prev, ["networks"]), _.omit(next, ["networks"])))
       return null;
     const prevNetworks = prev.networks || [];
-    const networks = next.networks;
-    // the ids wpa_supplicant gives follow the order of the list, which only an append keeps
-    if (!Array.isArray(prevNetworks) || !Array.isArray(networks) || networks.length <= prevNetworks.length
-      || !_.isEqual(networks.slice(0, prevNetworks.length), prevNetworks))
+    const networks = next.networks || [];
+    if (!Array.isArray(prevNetworks) || !Array.isArray(networks) || _.isEqual(prevNetworks, networks))
       return null;
-    return networks.slice(prevNetworks.length);
+    return prevNetworks;
   }
 
   getConfigChangeType(newConfig) {
-    if (this._appendedNetworks(newConfig))
+    if (this._networksOnlyChange(newConfig))
       return Plugin.CHANGE_SELF;
     return super.getConfigChangeType(newConfig);
   }
@@ -335,18 +334,19 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   isFlushNeeded(newConfig) {
-    this._appending = (this._selfOnlyChange && this._appendedNetworks(newConfig)) || null;
-    return !this._appending && super.isFlushNeeded(newConfig);
+    this._liveNetworks = (this._selfOnlyChange && this._networksOnlyChange(newConfig)) || null;
+    return !this._liveNetworks && super.isFlushNeeded(newConfig);
   }
 
-  // adds the appended networks to the running wpa_supplicant with the ids of their place in the list, the config file is
-  // rewritten for its next start. False on any failure, the interface is then rebuilt
-  async _addNetworksLive(appended) {
+  // puts the current list of networks into the running wpa_supplicant, the config file is rewritten first. Networks appended
+  // while its ids follow the list are added to it, so the uplink it is connected to stays. Any other change has it read the
+  // file again (reconfigure): it then leaves the uplink and joins by the new list, its ids follow the list again, which the
+  // Orange hold of a first join relies on. False on any failure, the interface is then rebuilt
+  async _updateNetworksLive(prevNetworks) {
     const ctrlDir = `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}`;
     const cli = async (...args) => (await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args)).stdout.trim();
     const cliOK = async (...args) => util.expectWpaCliOK(await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args), args);
-    const networks = this.networkConfig.wpaSupplicant.networks;
-    const prevCount = networks.length - appended.length;
+    const networks = this.networkConfig.wpaSupplicant.networks || [];
     const changedNetworks = this._changedNetworks || [];
     this._changedNetworks = [];
     try {
@@ -354,27 +354,32 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       if (!status.wpa_state)
         throw new Error("wpa_supplicant is not running");
       const ids = (await cli("list_networks")).split("\n").slice(1).filter(line => line.trim()).map(line => line.split("\t")[0]);
-      if (ids.length !== prevCount || ids.some((id, i) => id !== String(i)))
-        throw new Error(`its network ids ${ids} do not follow the list`);
+      const appendOnly = networks.length > prevNetworks.length && _.isEqual(networks.slice(0, prevNetworks.length), prevNetworks)
+        && ids.length === prevNetworks.length && ids.every((id, i) => id === String(i));
       await this.writeConfigFile();
-      // not connected, it joins a new network as soon as it has it, which the platform prepares as for a start
-      if (status.wpa_state !== "COMPLETED")
-        await platform.prepareWpaSupplicantStart(this.name, changedNetworks).catch((err) => {
-          this.log.error(`Failed to prepare wpa_supplicant for the networks added on ${this.name}`, err.message);
-        });
-      const blocks = await this._readNetworkBlocks();
-      for (let i = prevCount; i < networks.length; i++) {
-        const id = await cli("add_network");
-        if (id !== String(i))
-          throw new Error(`add_network gave id ${id} to network ${i}`);
-        for (const [key, value] of blocks[i] || [])
-          await cliOK("set_network", id, key, value);
-        await cliOK("enable_network", id);
+      if (appendOnly) {
+        // not connected, it joins a new network as soon as it has it, which the platform prepares as for a start
+        if (status.wpa_state !== "COMPLETED")
+          await this._prepareLiveStart(changedNetworks);
+        const blocks = await this._readNetworkBlocks();
+        for (let i = prevNetworks.length; i < networks.length; i++) {
+          const id = await cli("add_network");
+          if (id !== String(i))
+            throw new Error(`add_network gave id ${id} to network ${i}`);
+          for (const [key, value] of blocks[i] || [])
+            await cliOK("set_network", id, key, value);
+          await cliOK("enable_network", id);
+        }
+        this.log.info(`Added ${networks.length - prevNetworks.length} network(s) to the running wpa_supplicant on ${this.name}, wpa_state ${status.wpa_state}`);
+      } else {
+        // it joins by the new list right away, as at a start
+        await this._prepareLiveStart(changedNetworks);
+        await cliOK("reconfigure");
+        this.log.info(`Had the running wpa_supplicant on ${this.name} read its ${networks.length} network(s) again, wpa_state was ${status.wpa_state}, network ids were ${ids}`);
       }
-      this.log.info(`Added ${appended.length} network(s) to the running wpa_supplicant on ${this.name}, wpa_state ${status.wpa_state}`);
       return true;
     } catch (err) {
-      this.log.error(`Failed to add networks to the running wpa_supplicant on ${this.name}, falling back to a full reapply`, err.message);
+      this.log.error(`Failed to update the networks of the running wpa_supplicant on ${this.name}, falling back to a full reapply`, err.message);
       this._changedNetworks = changedNetworks;
       // what is set up on top of it is rebuilt by the next reapply: marked during this one, the loader would apply it later in
       // this one without its flush
@@ -385,6 +390,12 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       });
       return false;
     }
+  }
+
+  async _prepareLiveStart(changedNetworks) {
+    await platform.prepareWpaSupplicantStart(this.name, changedNetworks).catch((err) => {
+      this.log.error(`Failed to prepare wpa_supplicant for the new networks on ${this.name}`, err.message);
+    });
   }
 
   // [key, value] pairs of each network block in the config file, in its order
