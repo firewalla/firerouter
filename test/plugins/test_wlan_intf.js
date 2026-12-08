@@ -437,7 +437,7 @@ describe('Test wlan interface plugin', function() {
     });
   });
 
-  describe('networks appended while wpa_supplicant runs', function() {
+  describe('networks changed while wpa_supplicant runs', function() {
     const Plugin = require('../../plugins/plugin.js');
     const platform = require('../../platform/PlatformLoader.js').getPlatform();
     const fs = require('fs');
@@ -504,15 +504,22 @@ describe('Test wlan interface plugin', function() {
       stub.outputFor('add_network', String(ids.length));
       stub.outputFor('set_network', "OK");
       stub.outputFor('enable_network', "OK");
+      stub.outputFor('reconfigure', "OK");
     }
 
-    it('takes an appended network as a change of its own, anything else as a full one', () => {
+    it('takes a change of its networks as a change of its own, anything else as a full one', () => {
       const plugin = applied([TG]);
+      // appended, reordered, removed, edited
       expect(plugin.getConfigChangeType(config([TG, SG]))).to.equal(Plugin.CHANGE_SELF);
-      expect(plugin.getConfigChangeType(config([SG, TG]))).to.equal(Plugin.CHANGE_FULL);
-      expect(plugin.getConfigChangeType(config([]))).to.equal(Plugin.CHANGE_FULL);
-      expect(plugin.getConfigChangeType(config([Object.assign({}, TG, {psk: "other"}), SG]))).to.equal(Plugin.CHANGE_FULL);
+      expect(plugin.getConfigChangeType(config([SG]))).to.equal(Plugin.CHANGE_SELF);
+      expect(plugin.getConfigChangeType(config([]))).to.equal(Plugin.CHANGE_SELF);
+      expect(plugin.getConfigChangeType(config([Object.assign({}, TG, {psk: "other"})]))).to.equal(Plugin.CHANGE_SELF);
+      const two = applied([TG, SG]);
+      expect(two.getConfigChangeType(config([SG, TG]))).to.equal(Plugin.CHANGE_SELF);
+      // anything besides the networks
       expect(plugin.getConfigChangeType(config([TG, SG], {mtu: 1400}))).to.equal(Plugin.CHANGE_FULL);
+      expect(plugin.getConfigChangeType(Object.assign(config([TG]), {wpaSupplicant: {networks: [TG], bgscan: "simple"}}))).to.equal(Plugin.CHANGE_FULL);
+      expect(plugin.getConfigChangeType(config([TG], {enabled: false}))).to.equal(Plugin.CHANGE_FULL);
       const lanConfig = (networks) => Object.assign(config(networks), {meta: {type: 'lan'}, dhcp: false});
       const lan = stub.build(WLANInterfacePlugin, 'wlan0', lanConfig([TG]));
       expect(lan.getConfigChangeType(lanConfig([TG, SG]))).to.not.equal(Plugin.CHANGE_SELF);
@@ -551,8 +558,36 @@ describe('Test wlan interface plugin', function() {
       expect(stub.matching('enable_network 1').length).to.equal(1);
     });
 
-    it('rebuilds itself in the same apply when wpa_supplicant is not running or its ids do not follow the list', async() => {
-      for (const [state, ids] of [[null, [0]], ["COMPLETED", [0, 1]], ["COMPLETED", [1]]]) {
+    it('has wpa_supplicant read the list again for any change but an append its ids follow, without a flush', async() => {
+      // removed, reordered, edited, and appended while the ids do not follow the list, e.g. after a switch added a network
+      for (const [from, to, ids, changed] of [[[TG, SG], [SG], [0, 1], []], [[TG, SG], [SG, TG], [0, 1], []],
+        [[TG], [Object.assign({}, TG, {psk: "other"})], [0], ["HomeNet"]], [[TG], [TG, SG], [2], ["OfficeNet"]],
+        [[TG], [TG, SG], [0, 1], ["OfficeNet"]]]) {
+        stub.reset();
+        locked.length = 0;
+        rebuilt.length = 0;
+        prepared.length = 0;
+        const plugin = applied(from);
+        const marked = [];
+        plugin.changeSubscribers.push({propagateConfigChanged: (changeType) => marked.push(changeType)});
+        wpa("COMPLETED", ids);
+        const flushed = await loaderApply(plugin, config(to));
+        const label = JSON.stringify([to.map(n => n.ssid), ids]);
+        expect(flushed, label).to.equal(false);
+        expect(stub.matching('reconfigure').length, label).to.equal(1);
+        expect(stub.matching('add_network').length, label).to.equal(0);
+        expect(rebuilt, label).to.deep.equal([]);
+        expect(marked, label).to.deep.equal([]);
+        expect(locked, label).to.have.lengthOf(0);
+        // it joins by the new list right away, as at a start
+        expect(prepared, label).to.deep.equal([changed]);
+        const file = fs.readFileSync(path.join(dir, "wlan0.conf"), "utf8");
+        expect(file.indexOf('ssid="OfficeNet"') !== -1, label).to.equal(to.some(n => n.ssid === "OfficeNet"));
+      }
+    });
+
+    it('rebuilds itself in the same apply when wpa_supplicant is not running or refuses to read the list again', async() => {
+      for (const [state, reconfigure] of [[null, "OK"], ["COMPLETED", "FAIL"]]) {
         stub.reset();
         locked.length = 0;
         rebuilt.length = 0;
@@ -560,8 +595,9 @@ describe('Test wlan interface plugin', function() {
         const marked = [];
         plugin.changeSubscribers.push({propagateConfigChanged: (changeType) => marked.push(changeType)});
         if (state)
-          wpa(state, ids);
-        await loaderApply(plugin, config([TG, SG]));
+          wpa(state, [0]);
+        stub.outputFor('reconfigure', reconfigure);
+        await loaderApply(plugin, config([SG]));
         expect(stub.matching('add_network').length).to.equal(0);
         // done before the save returns, so the switch that follows finds wpa_supplicant on the new list
         expect(rebuilt).to.deep.equal([["flush"], ["apply", ["OfficeNet"]]]);
