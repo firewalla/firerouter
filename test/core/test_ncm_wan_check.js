@@ -179,6 +179,43 @@ describe('Test manual WAN connectivity check', function() {
       expect(checks).to.equal(2);
     });
 
+    it('should join, after the lease of a new uplink, a check that started waiting for it too', async () => {
+      let awaiting = 1;
+      intfPlugin.isAwaitingLease = async () => awaiting-- > 0;
+      let release;
+      const gate = new Promise(resolve => release = resolve);
+      intfPlugin.checkWanConnectivity = async () => { checks++; await gate; return _.cloneDeep(result); };
+      // the app's check asks while the lease is awaited, the lease then changes the state of the WAN
+      const app = ncm._liveCheckWan("wlan0");
+      await new Promise(resolve => setTimeout(resolve, 500));
+      intfPlugin.stateChangeCount++;
+      // the check after the switch, once the lease is there
+      await new Promise(resolve => setTimeout(resolve, 700));
+      const switched = ncm._liveCheckWan("wlan0");
+      await new Promise(resolve => setImmediate(resolve));
+      release();
+      await Promise.all([app, switched]);
+      expect(checks).to.equal(1);
+    });
+
+    it('should wait for the lease of a new uplink also while another WAN is ready', async () => {
+      let asked = 0;
+      // another WAN is ready: the general wait is over, the one of the new uplink not
+      intfPlugin.isAwaitingLease = async () => false;
+      intfPlugin.isAwaitingNewUplinkLease = async () => asked++ < 1;
+      await ncm._liveCheckWan("wlan0");
+      expect(asked).to.equal(2);
+    });
+
+    it('should not wait for the lease again in the check once the deadline it shares has passed', async () => {
+      let asked = 0;
+      intfPlugin.isAwaitingLease = async () => { asked++; return true; };
+      const started = Date.now();
+      await ncm.checkWanConnectivity("wlan0", {}, Date.now() - 1);
+      expect(Date.now() - started).to.be.below(500);
+      expect(asked).to.equal(0);
+    });
+
     it('should not take a check that failed', async () => {
       result = {active: true, carrier: true, failures: [{type: "http"}]};
       await ncm._liveCheckWan("wlan0");

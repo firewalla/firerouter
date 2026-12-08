@@ -49,6 +49,8 @@ const WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED = 300000;
 
 // the app checks a WAN live again right after it passed, before it finishes the setup of a WAN
 const LIVE_PASS_REUSE_MAX_AGE = 10000;
+// how long a check waits for the lease of the uplink a Wi-Fi WAN just joined
+const LEASE_WAIT_FOR_CHECK = 20000;
 
 // no failure, and the http check got the expected page: no captive portal, whose login the app may be waiting for
 function isCleanPass(result) {
@@ -395,7 +397,18 @@ class NetworkConfigManager {
     });
   }
 
-  async checkWanConnectivity(iface, options = {pingTestCount: 1}) {
+  // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before fails
+  // and the app checks again a round later. Until the deadline, the check then goes on as before
+  // ofNewUplink: wait whether or not another WAN is ready
+  async _awaitLease(intfPlugin, deadline, ofNewUplink = false) {
+    const awaiting = () => ofNewUplink && intfPlugin.isAwaitingNewUplinkLease ? intfPlugin.isAwaitingNewUplinkLease()
+      : intfPlugin.isAwaitingLease ? intfPlugin.isAwaitingLease() : false;
+    while (intfPlugin && Date.now() < deadline && await Promise.resolve(awaiting()).catch(() => false))
+      await util.delay(1000);
+  }
+
+  // leaseDeadline: until when to wait for the lease, e.g. of a caller that waited for it already
+  async checkWanConnectivity(iface, options = {pingTestCount: 1}, leaseDeadline = Date.now() + LEASE_WAIT_FOR_CHECK) {
     const pluginLoader = require('../plugins/plugin_loader.js');
     const intfPlugin = pluginLoader.getPluginInstance("interface", iface);
     if (!intfPlugin)
@@ -403,10 +416,7 @@ class NetworkConfigManager {
     if (!intfPlugin.isWAN())
       throw new Error(`Interface ${iface} is not a WAN interface`);
 
-    // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before
-    // fails and the app checks again a round later. Up to 20s, the check then goes on as before
-    for (let i = 0; i < 20 && intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false); i++)
-      await util.delay(1000);
+    await this._awaitLease(intfPlugin, leaseDeadline);
 
     let result = {};
 
@@ -494,6 +504,11 @@ class NetworkConfigManager {
       const ip4s = await intfPlugin.getIPv4Addresses().catch(() => null);
       return _.cloneDeep([intfPlugin.networkConfig, intfPlugin.stateChangeCount, this._otherChecks[name], ip4s]);
     };
+    // the lease of a new uplink first: a check that started before it would not be joined by one after it, e.g. the app's check
+    // and the one after an uplink switch, whose http checks of the same page would collide. Also while another WAN is ready, as
+    // the one after the switch waits for it then too. The check takes the same deadline
+    const leaseDeadline = Date.now() + LEASE_WAIT_FOR_CHECK;
+    await this._awaitLease(intfPlugin, leaseDeadline, true);
     const last = this._livePass[name];
     const age = last && this._now() - last.ts;
     // the same instance, not one the WAN was created again as
@@ -509,7 +524,7 @@ class NetworkConfigManager {
       log.info(`Joining the running live check of ${name}`);
       return _.cloneDeep(await running.promise);
     }
-    const check = {plugin: intfPlugin, state: before, promise: this.checkWanConnectivity(name)};
+    const check = {plugin: intfPlugin, state: before, promise: this.checkWanConnectivity(name, {pingTestCount: 1}, leaseDeadline)};
     this._runningChecks[name] = check;
     let result;
     try {
