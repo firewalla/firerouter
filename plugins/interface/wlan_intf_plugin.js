@@ -281,6 +281,10 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async apply() {
+    // a config that adds, changes or removes networks of a Wi-Fi WAN: what firewalla reloads for it waits until the WAN is up on
+    // the uplink it joins, held before wpa_supplicant starts and before this reapply publishes
+    if (this.isWAN() && this._uplinkChangeTs && Date.now() - this._uplinkChangeTs < UPLINK_CHANGE_MAX_AGE)
+      pl.holdPublishes(this.name, "networks changed");
     if (platform.wifiSD && await this.isInterfacePresent() && !await r.verifyPermanentMAC(this.name)) {
       this.log.error(`Permanent MAC address of ${this.name} is not valid, ignore it`);
       return;
@@ -343,9 +347,15 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   // take a new uplink for a failed one. Up to LEASE_WAIT_MAX, then a missing address counts as before. Only while no other WAN
   // is ready, with one the check goes on so that traffic fails over to it
   async isAwaitingLease() {
-    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
-      return false;
     if (this._readyWANs().some(wan => wan.name !== this.name))
+      return false;
+    return this.isAwaitingNewUplinkLease();
+  }
+
+  // the STA connected and the lease of its uplink has not arrived yet, whether or not another WAN is ready: a check of this WAN
+  // itself, e.g. the one the app asks for after a switch, waits for it in any case
+  async isAwaitingNewUplinkLease() {
+    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
       return false;
     // the address of the old uplink may still be there until the flush below the connection, the wait ends on a new lease
     return await this.carrierState().catch(() => null) === "1";
@@ -627,6 +637,8 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       this._awaitingLeaseSince = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
       this.wpaConnectedTs = Date.now();
+      if (this.isWAN())
+        pl.holdPublishes(this.name, "uplink joined", true);
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);
       if (this.isDHCP()) {

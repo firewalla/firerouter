@@ -2447,6 +2447,28 @@ class InterfaceBasePlugin extends Plugin {
     return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs, activeIntfs};
   }
 
+  propagateEvent(e) {
+    const payload = event.getEventPayload(e);
+    // a failed check of a WAN taking a new uplink ends the hold of change notifications, not one before it has joined the uplink
+    // and its lease arrived, e.g. the periodic check while it still searches. Neither does a passed check from before the join. A passed one ends it once routing has taken the WAN, which releases it, or a few seconds later if
+    // routing has nothing to change
+    if (event.getEventType(e) === event.EVENT_WAN_CONN_CHECK && payload && payload.intf === this.name) {
+      // a passed check counts once the new uplink is joined, not one that began on the old association
+      if (payload.active && pl.isPublishHoldJoined(this.name))
+        pl.releasePublishesLater(this.name, 10000, "check passed, routing unchanged", () => {
+          const routing = pl.getPluginInstance("routing", "global");
+          return Boolean(routing && routing.isDefaultRoutingApplyPending && routing.isDefaultRoutingApplyPending());
+        });
+      else if (pl.isPublishHoldJoined(this.name))
+        // whether or not another WAN is ready, the WAN has no address yet
+        Promise.resolve(this.isAwaitingNewUplinkLease ? this.isAwaitingNewUplinkLease() : false).then((awaiting) => {
+          if (!awaiting)
+            return pl.releasePublishes(this.name, "check failed");
+        }).catch(() => {});
+    }
+    super.propagateEvent(e);
+  }
+
   onEvent(e) {
     if (!event.isLoggingSuppressed(e))
       this.log.info(`Received event on ${this.name}`, e);
