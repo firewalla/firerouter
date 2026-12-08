@@ -55,6 +55,9 @@ describe('Test switchWifi early failure', function() {
         hooks.onCommand(cmd);
       if (hooks.failSet && cmd.includes(' set_network '))
         throw new Error('FAIL');
+      // as a failed run reports itself: the command line in the message, the exit status in code
+      if (hooks.exitSet && cmd.includes(` set_network 1 ${hooks.exitSet} `))
+        throw Object.assign(new Error(`Command failed: ${cmd}`), { code: 255 });
       if (hooks.failSelect && cmd.includes(' select_network '))
         throw new Error('FAIL');
       // as wpa_cli does: exit 0 with the controller's FAIL reply
@@ -282,6 +285,15 @@ describe('Test switchWifi early failure', function() {
     expect(result).to.eql(['FAIL']);
     expect(wpaOf()).to.eql(['disable_network 1', 'set_network 1 key_mgmt NONE', 'enable_network 1']);
     expect(ncm.isSwitchingWifi()).to.equal(false);
+  });
+
+  it('should keep the set_network value out of the error when wpa_cli exits non-zero', async () => {
+    hooks.list = '0\tOld\tany\t[CURRENT]\n1\tlab\tany\t\n';
+    hooks.exitSet = 'password';
+    const result = await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'WPA-EAP', identity: 'alice', password: 'S3cret-eap' });
+    expect(result).to.eql(['Failed to set password on wlan0, wpa_cli exited with 255']);
+    expect(calls.some(c => c.includes(' set_network 1 password '))).to.equal(true);
+    expect(wpaOf()).to.include('enable_network 1');
   });
 
   it('should re-enable a TEMP-DISABLED target when set_network fails', async () => {
