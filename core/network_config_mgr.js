@@ -166,6 +166,7 @@ class NetworkConfigManager {
   }
 
   async switchWifi(intf, ssid, params = {}, testOnly = false) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
     return new Promise((resolve, reject) => {
       lock.acquire(LOCK_SWITCH_WIFI, async (done) => {
         let checkTask = null;
@@ -181,9 +182,13 @@ class NetworkConfigManager {
             monitor.quit();
           if (cleanup)
             await cleanup();
+          // back on the previous uplink, nothing to wait for
+          if (heldBySwitch && !_.isEmpty(errors))
+            await pluginLoader.releasePublishes(intf, "switch failed").catch(() => {});
           done(null, errors);
         };
         let undoDisable = null;
+        let heldBySwitch = false;
         try {
           // only the config is needed, the state of the interface takes many commands while a config apply keeps the box busy
           const iface = await ns.getInterface(intf, false);
@@ -250,6 +255,10 @@ class NetworkConfigManager {
               });
             return;
           }
+          // a real switch: what firewalla reloads for it waits until the WAN is up on the new uplink
+          // a hold the config apply started stays with it if the switch fails
+          if (!testOnly)
+            heldBySwitch = pluginLoader.holdPublishes(intf, `switch to ${ssid}`);
           await platform.prepareSwitchWifi();
           await resetLinkIfNeeded();
           let selectedNetwork = networks.find(n => n.ssid === ssid || n.ssidHex === ssidHex); // in case of non-ascii characters, need to compare with hex string
@@ -460,6 +469,10 @@ class NetworkConfigManager {
       // propagate it like WanConnCheckSensor does, so the routing plugin can select this wan now instead of after the next periodic check
       const event = require('./event.js');
       intfPlugin.propagateEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: iface, active: true, forceState: true, failures: []}));
+    } else if (pluginLoader.isPublishHoldJoined(iface)
+      && !(intfPlugin.isAwaitingNewUplinkLease && await intfPlugin.isAwaitingNewUplinkLease().catch(() => false))) {
+      // no event for a failed manual check, it ends a hold of the WAN on its new uplink itself, once the lease is there
+      await pluginLoader.releasePublishes(iface, "check failed").catch(() => {});
     }
 
     return result;
