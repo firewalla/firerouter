@@ -476,6 +476,12 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   // the STA connected and the lease of its uplink has not arrived yet: a WAN check now would fail on the missing address and
   // take a new uplink for a failed one. Up to LEASE_WAIT_MAX, then a missing address counts as before. Only while no other WAN
   // is ready, with one the check goes on so that traffic fails over to it
+  // the last lease is often from another uplink, whose address the new one does not answer for: dhclient would request it
+  // for several seconds (INIT-REBOOT) before it asks for a lease. An uplink that knows the WAN offers the same address anyway
+  _getDHClientExtraStatements() {
+    return this.isWAN() ? ["reboot 0;"] : [];
+  }
+
   async isAwaitingLease() {
     if (this._readyWANs().some(wan => wan.name !== this.name))
       return false;
@@ -492,9 +498,13 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   // a new IPv4 lease, noted as dhclient reports it: its ip change event is delivered after a delay, one of the old uplink could
-  // arrive after the switch
-  onLeaseChanged() {
+  // arrive after the switch. While a lease is awaited after a join, only one of the client restarted for it counts: the old
+  // client may announce one before it is stopped. receivedTs: when it was announced. False for a lease that does not count
+  onLeaseChanged(receivedTs = Date.now()) {
+    if (this._awaitingLeaseSince && !((this._dhclientRestartTs || 0) >= this._awaitingLeaseSince && receivedTs >= this._dhclientRestartTs))
+      return false;
     this._leaseTs = Date.now();
+    return true;
   }
 
   // the DNS settings and routes of the lease are in place once its delayed ip change event is applied, a check before would fail
