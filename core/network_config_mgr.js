@@ -55,6 +55,8 @@ const WPA_ALLOWED_KEYS = new Set([
   'phase1', 'phase2', 'ca_cert', 'client_cert', 'private_key',
   'bssid', 'priority', 'scan_ssid', 'proto', 'pairwise', 'group',
   'anonymous_identity', 'domain_suffix_match', 'altsubject_match',
+  // WPA3 and WPA2/WPA3 uplinks, as the app sends them
+  'ieee80211w', 'sae_password',
 ]);
 
 // linux caps interface names at IFNAMSIZ-1 and forbids '/' and whitespace, this is that set
