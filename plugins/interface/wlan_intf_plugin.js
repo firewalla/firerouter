@@ -747,13 +747,32 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
     return state;
   }
 
+  // a lease problem shows as zero ping replies, not as a failing DNS or HTTP test, and a restart is no help while
+  // another WAN is ready. without a ping result the address tells: a lost lease clears it. a gateway that still answers
+  // ARP means the uplink is up and only its internet is down, a new lease would not change that
+  async needDhcpRestart(wanCheck) {
+    if (!this._noWanReady())
+      return false;
+    if (_.isBoolean(wanCheck.pingReplied)) {
+      if (wanCheck.pingReplied)
+        return false;
+    } else if (!_.isEmpty(await this.getIPv4Addresses())) {
+      return false;
+    }
+    return !await this.gatewayReachable();
+  }
+
+  _noWanReady() {
+    return !this.isReady() && _.isEmpty(this._readyWANs());
+  }
+
   // wpa_supplicant gives up scanning after a while when its network is gone, so a lost uplink never comes back
   // on its own. scan for it again while the box has no internet
   async onWanCheckFailed() {
     // no wpaSupplicant config means no wpa_supplicant service is running for this interface, there is nothing to scan
     if (!this.networkConfig || !this.networkConfig.wpaSupplicant)
       return;
-    if (this.isReady() || !_.isEmpty(this._readyWANs()))
+    if (!this._noWanReady())
       return;
     // a timestamp rather than the failure count, ifdown events trigger extra checks
     const now = Date.now();

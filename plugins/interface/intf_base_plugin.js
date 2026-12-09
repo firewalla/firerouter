@@ -1971,6 +1971,8 @@ class InterfaceBasePlugin extends Plugin {
     let active = true;
     let carrierResult = null;
     let pingResult = null;
+    // whether any ping target answered any probe, null when no ping measured it (not run, or the interface is not ready)
+    let pingReplied = null;
     let needFallbackCheck = false;
     let dnsResult = false; // avoid sending null to app/web
     const extraConf = Object.assign({}, this.networkConfig && this.networkConfig.extra, forceExtraConf);
@@ -2049,6 +2051,7 @@ class InterfaceBasePlugin extends Plugin {
           return PING_RESULT_ALL_FAILED;
         });
       })).then(results => {
+        pingReplied = !results.every(r => r === PING_RESULT_ALL_FAILED);
         if (results.some(r => r === PING_RESULT_SUCCESS)) {
           pingResult = true;
         } else if (results.every(r => r === PING_RESULT_ALL_FAILED)) {
@@ -2102,6 +2105,7 @@ class InterfaceBasePlugin extends Plugin {
       // Note! here the carrier result sent back to app is FALSE when interface is not ready to connect (carrier down or operstatus not ready or no ip address)
       carrier: carrierResult,
       ping: pingResult,
+      pingReplied: pingReplied,
       dns: dnsResult,
       failures: failures,
       ts: Math.floor(new Date() / 1000),
@@ -2624,20 +2628,14 @@ class InterfaceBasePlugin extends Plugin {
           if (currentStatus.failureCount % DHCP_RESTART_INTERVAL == 0 && // exponential-backoff
             (failureMultipliers == 1 || failureMultipliers == 2 || failureMultipliers == 4 || failureMultipliers == 8 || failureMultipliers % 16 == 0)) {
             if (this.networkConfig.dhcp) {
-              this.carrierState().then((result) => {
-                if (result === "1") {
-                  this.gatewayReachable().then((reachable) => {
-                    const routingPlugin = pl.getPluginInstance("routing", "global");
-                    // renew dhcp lease if gateway is unreachable or internet is down globally
-                    if (!reachable || (routingPlugin && _.isEmpty(routingPlugin.getActiveWANPlugins()))) {
-                      this.log.info(`Restarting DHCP client on interface ${this.name}, failure count is ${currentStatus.failureCount} ...`);
-                      this.renewDHCPLease().catch((err) => {
-                        this.log.error(`Failed to renew DHCP lease on interface ${this.name}`, err.message);
-                      });
-                    }
-                  }).catch((err) => {});
+              this.carrierState().then(async (result) => {
+                if (result === "1" && await this.needDhcpRestart(payload)) {
+                  this.log.info(`Restarting DHCP client on interface ${this.name}, failure count is ${currentStatus.failureCount} ...`);
+                  this.renewDHCPLease().catch((err) => {
+                    this.log.error(`Failed to renew DHCP lease on interface ${this.name}`, err.message);
+                  });
                 }
-              });
+              }).catch((err) => {});
             }
           }
         }
@@ -2677,6 +2675,14 @@ class InterfaceBasePlugin extends Plugin {
 
   // called once the DNS settings and routes of a new address of this WAN are in place
   onIpChangeApplied() {
+  }
+
+  // called at a backoff step of failed wan checks with the dhcp and carrier conditions met. renew dhcp lease if
+  // gateway is unreachable or internet is down globally
+  async needDhcpRestart(wanCheck) {
+    const reachable = await this.gatewayReachable();
+    const routingPlugin = pl.getPluginInstance("routing", "global");
+    return !reachable || !!(routingPlugin && _.isEmpty(routingPlugin.getActiveWANPlugins()));
   }
 
   // called on every failed wan connectivity check of this interface, after its ready state is updated

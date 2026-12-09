@@ -308,6 +308,112 @@ describe('Test wlan interface plugin', function() {
     });
   });
 
+  // the dhcp client restart of a failed wan check follows the ping result, the other WANs and whether the gateway has an ARP entry,
+// which the cases stub as one flag
+  describe('dhcp restart on failed wan checks', () => {
+    const origAcquireApplyLock = pl.acquireApplyLock;
+    before(() => { pl.acquireApplyLock = async () => {}; });
+    after(() => { pl.acquireApplyLock = origAcquireApplyLock; });
+
+    // a ready dhcp Wi-Fi WAN. otherWans: readiness of the other WANs the routing plugin lists. ip4s: the addresses on
+    // the interface. reachable: the gateway has an ARP entry
+    function dhcpWan({otherWans = [], ip4s = ['10.0.0.2/24'], reachable = false} = {}) {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      plugin._wanConnState = {ready: true, successCount: 4, failureCount: 0};
+      plugin.publishWANStateChange = async () => {};
+      plugin.carrierState = async () => '1';
+      plugin.getIPv4Addresses = async () => ip4s;
+      plugin.gatewayReachable = async () => reachable;
+      plugin.restarts = [];
+      plugin.renewDHCPLease = async () => {
+        plugin.restarts.push(plugin._wanConnState.failureCount);
+        return {};
+      };
+      installRouting({getAllWANPlugins: () => [plugin, ...otherWans.map(ready => ({isReady: () => ready}))]});
+      return plugin;
+    }
+
+    const flush = () => new Promise(resolve => setTimeout(resolve, 2));
+
+    // n failed checks in a row; returns the numbers of the checks that restarted the client
+    async function failChecks(plugin, n, payload = {}) {
+      const restartedAt = [];
+      for (let i = 1; i <= n; i++) {
+        const before = plugin.restarts.length;
+        plugin.onEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, Object.assign({intf: plugin.name, active: false, failures: [], carrier: true}, payload)));
+        await flush();
+        if (plugin.restarts.length > before)
+          restartedAt.push(i);
+      }
+      return restartedAt;
+    }
+
+    const unready = (plugin) => { plugin._wanConnState.ready = false; return plugin; };
+
+    describe('rule', () => {
+      it('should restart on zero ping replies while no WAN is ready and the gateway is unreachable', async() => {
+        const plugin = unready(dhcpWan());
+        expect(await plugin.needDhcpRestart({pingReplied: false})).to.equal(true);
+      });
+
+      it('should not restart on zero ping replies while the gateway is reachable', async() => {
+        const plugin = unready(dhcpWan({reachable: true}));
+        expect(await plugin.needDhcpRestart({pingReplied: false})).to.equal(false);
+        expect(await plugin.needDhcpRestart({pingReplied: null})).to.equal(false);
+      });
+
+      it('should restart on zero ping replies in single mode where the routing active list still holds the failed WAN', async() => {
+        const plugin = unready(dhcpWan());
+        installRouting({getAllWANPlugins: () => [plugin], getActiveWANPlugins: () => [plugin]});
+        expect(await plugin.needDhcpRestart({pingReplied: false})).to.equal(true);
+      });
+
+      it('should not restart when some ping answered, whatever the DNS or HTTP result', async() => {
+        const plugin = unready(dhcpWan());
+        expect(await plugin.needDhcpRestart({pingReplied: true})).to.equal(false);
+      });
+
+      it('should not restart on zero ping replies while another WAN is ready', async() => {
+        const plugin = unready(dhcpWan({otherWans: [false, true]}));
+        expect(await plugin.needDhcpRestart({pingReplied: false})).to.equal(false);
+      });
+
+      it('should restart when no ping ran and the IPv4 address is gone', async() => {
+        const plugin = unready(dhcpWan({ip4s: null}));
+        expect(await plugin.needDhcpRestart({pingReplied: null})).to.equal(true);
+        expect(await unready(dhcpWan({ip4s: []})).needDhcpRestart({pingReplied: null})).to.equal(true);
+      });
+
+      it('should not restart when no ping ran and the address is there', async() => {
+        const plugin = unready(dhcpWan());
+        expect(await plugin.needDhcpRestart({pingReplied: null})).to.equal(false);
+      });
+
+    });
+
+    describe('failed checks', () => {
+      it('should never restart while pings answer, however long DNS or HTTP fails', async() => {
+        const plugin = dhcpWan();
+        expect(await failChecks(plugin, 70, {pingReplied: true})).to.deep.equal([]);
+        expect(plugin.isReady()).to.equal(false);
+      });
+
+      it('should restart at 4, 8, 16, 32, 64 and 128 on zero ping replies', async() => {
+        const plugin = dhcpWan();
+        expect(await failChecks(plugin, 130, {pingReplied: false})).to.deep.equal([4, 8, 16, 32, 64, 128]);
+        expect(plugin.restarts).to.deep.equal([4, 8, 16, 32, 64, 128]);
+      });
+
+      it('should not restart a WAN forced up', async() => {
+        const plugin = dhcpWan();
+        expect(await failChecks(plugin, 8, {pingReplied: false, forceState: true})).to.deep.equal([]);
+        expect(plugin.isReady()).to.equal(true);
+      });
+
+    });
+
+  });
+
   describe('networks a new config adds or changes', function() {
     const config = (networks) => ({meta: {type: 'wan'}, enabled: true, wpaSupplicant: {networks}});
     const ssids = (plugin) => plugin._changedNetworks.map(n => n.ssid);

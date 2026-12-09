@@ -123,7 +123,7 @@ class WanConnCheckSensor extends Sensor {
       const forceState = result.forceState;
       const failures = result.failures;
       const carrier = result.carrier;
-      const e = event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: wanIntfPlugin.name, active: active, forceState: forceState, failures: failures, carrier: carrier});
+      const e = event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: wanIntfPlugin.name, active: active, forceState: forceState, failures: failures, carrier: carrier, pingReplied: result.pingReplied});
       event.suppressLogging(e);
       if (!active)
         this.log.warn(`Wan connectivity test failed on ${wanIntfPlugin.name}, failures: ${JSON.stringify(failures)}`);
