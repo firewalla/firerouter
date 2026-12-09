@@ -1157,6 +1157,16 @@ class OrangePlatform extends Platform {
     return null;
   }
 
+  // chan_switch arguments for exactly the chandef, e.g. one the AP or the STA runs on
+  _chandefCSAArgs(band, chandef) {
+    const modes = band === BAND_24G ? ["ht", "he"] : ["ht", "vht", "he"];
+    if (chandef.width <= 20)
+      return [String(chandef.freq), ...modes];
+    const base = chandef.freq >= 5745 ? 5745 : 5180;
+    const secOffset = band === BAND_24G ? (chandef.center1 > chandef.freq ? 1 : -1) : (((chandef.freq - base) % 40) === 0 ? 1 : -1);
+    return [String(chandef.freq), `sec_channel_offset=${secOffset}`, `center_freq1=${chandef.center1}`, `bandwidth=${chandef.width}`, ...modes];
+  }
+
   // after the STA connected: the AP takes the STA's width, and without a silence period, whose end would have converted the
   // config again, the hostapd config follows the STA, as a reapply that converted it before the STA moved may have restarted
   // hostapd on the old channel, and a channel switch left the hostapd config behind the running AP
@@ -1214,13 +1224,9 @@ class OrangePlatform extends Platform {
       const ap = apIntf && await this._getChandef(apIntf);
       if (!ap || ap.freq !== sta.freq || ap.width >= sta.width)
         return;
-      const base = sta.freq >= 5745 ? 5745 : 5180;
-      const secOffset = band === BAND_24G ? (sta.center1 > sta.freq ? 1 : -1) : (((sta.freq - base) % 40) === 0 ? 1 : -1);
-      const modes = band === BAND_24G ? ["ht", "he"] : ["ht", "vht", "he"];
       const hostapdCli = ["hostapd_cli", "-p", `${r.getRuntimeFolder()}/hostapd`, "-i", apIntf];
       log.info(`${LOG_TAG_STA_AP} AP band ${band} is ${ap.width} MHz under a ${sta.width} MHz STA, widening it`);
-      const args = [String(sta.freq), `sec_channel_offset=${secOffset}`, `center_freq1=${sta.center1}`, `bandwidth=${sta.width}`, ...modes];
-      if (!await this._chanSwitch(apIntf, args)) {
+      if (!await this._chanSwitch(apIntf, this._chandefCSAArgs(band, sta))) {
         log.warn(`${LOG_TAG_STA_AP} Failed to widen AP band ${band} to ${sta.width} MHz, it restarts once its config follows the STA`);
         return band;
       }
@@ -1312,17 +1318,24 @@ class OrangePlatform extends Platform {
         log.warn(`${LOG_TAG_STA_AP} Channel switch to ${freq} not done on ${apIntf}`);
       return accepted;
     }
+    if (!await this._waitForAPFreq(apIntf, freq)) {
+      log.warn(`${LOG_TAG_STA_AP} Channel switch to ${freq} did not complete on ${apIntf}`);
+      return false;
+    }
+    // the failed attempt put the uplink on the ignore list, so the retry could pick the SSID on another band
+    await execFile("sudo", [wpaCli, "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${this.getWifiClientInterface()}`,
+      "-i", this.getWifiClientInterface(), "bssid_ignore", "clear"]).catch(() => {});
+    return true;
+  }
+
+  // whether the AP gets to freq within 3 seconds of an accepted channel switch
+  async _waitForAPFreq(apIntf, freq) {
     for (let i = 0; i < 15; i++) {
       await util.delay(200);
       const chandef = await this._getChandef(apIntf);
-      if (chandef && chandef.freq === freq) {
-        // the failed attempt put the uplink on the ignore list, so the retry could pick the SSID on another band
-        await execFile("sudo", [wpaCli, "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${this.getWifiClientInterface()}`,
-          "-i", this.getWifiClientInterface(), "bssid_ignore", "clear"]).catch(() => {});
+      if (chandef && chandef.freq === freq)
         return true;
-      }
     }
-    log.warn(`${LOG_TAG_STA_AP} Channel switch to ${freq} did not complete on ${apIntf}`);
     return false;
   }
 
