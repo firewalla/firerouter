@@ -58,6 +58,11 @@ function wrapIptables(rule) {
   }
 }
 
+// a failed wpa_cli run's message carries its command line, which can hold a psk or password
+function wpaCliFailureMessage(err, what) {
+  return err.code !== undefined ? `Failed to ${what}, wpa_cli exited with ${err.code}` : err.message;
+}
+
 async function generatePSK(ssid, passphrase) {
   const platform = require('../platform/PlatformLoader.js').getPlatform()
   const ssidHex = _getCLangHexString(ssid);
@@ -397,6 +402,7 @@ async function writeFileAtomic(path, content) {
 }
 
 module.exports = {
+  wpaCliFailureMessage: wpaCliFailureMessage,
   writeFileAtomic: writeFileAtomic,
   extend: extend,
   delay: delay,
