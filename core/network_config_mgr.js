@@ -174,6 +174,8 @@ class NetworkConfigManager {
         let checkTask = null;
         let monitor = null;
         let finished = false;
+        // from preparing the selection on, the platform may have moved things for the new uplink
+        let selecting = false;
         // every exit goes through here so the lock is released once, cleanup runs after claiming the exit
         const finish = async (errors, cleanup) => {
           if (finished)
@@ -187,6 +189,10 @@ class NetworkConfigManager {
           // back on the previous uplink, nothing to wait for
           if (heldBySwitch && !_.isEmpty(errors))
             await pluginLoader.releasePublishes(intf, "switch failed").catch(() => {});
+          if (selecting)
+            await platform.onSwitchWifiFinished(intf, _.isEmpty(errors) && !testOnly).catch((err) => {
+              log.error(`Failed to finish the switch on ${intf}`, err.message);
+            });
           done(null, errors);
         };
         let undoDisable = null;
@@ -351,6 +357,7 @@ class NetworkConfigManager {
           }
           // only now that the network is set up, as preparing may disconnect the current uplink
           const bssid = params.bssid || (selectedNetwork.bssid && selectedNetwork.bssid !== "any" ? selectedNetwork.bssid : null);
+          selecting = true;
           const disconnected = await platform.prepareSelectWifi(intf, ssid, bssid, selectedNetwork.id).catch((err) => {
             log.error(`Failed to prepare selecting ${ssid} on ${intf}`, err.message);
             return false;

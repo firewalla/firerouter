@@ -57,6 +57,15 @@ const LOG_TAG_STA_AP = "[STA_AP]";
 const ATTEMPT_BACKOFF_BASE = 120000;
 const ATTEMPT_BACKOFF_MAX_OFFLINE = 120000;
 const ATTEMPT_BACKOFF_MAX = 1800000;
+// moving the AP back after a reverted switch is tried again this often while it is rejected
+const RESTORE_RETRY_INTERVAL = 10000;
+const RESTORE_RETRY_COUNT = 3;
+// when an AP moved for an uplink attempt is moved back: after the STA connected, once a switch kept its new uplink, or once
+// a switch that did not keep it restored the previous setup
+const RESTORE_CONNECTED = "connected";
+const RESTORE_KEPT = "kept";
+const RESTORE_REVERTED = "reverted";
+const WPA_JOINING_STATES = ["AUTHENTICATING", "ASSOCIATING", "ASSOCIATED", "4WAY_HANDSHAKE", "GROUP_HANDSHAKE"];
 
 let errCounter = 0;
 const maxErrCounter = 100; // do not try to set mac address again if too many errors.
@@ -99,6 +108,10 @@ class OrangePlatform extends Platform {
     this.apPause = {};
     // per band, where the AP ran before a silence period stopped it
     this._pausedChandef = {};
+    // per band, where the AP ran before channel switches moved it to the channel of an uplink the STA tried
+    this._movedFromChandef = {};
+    // bumped to drop the move-back retries scheduled before it
+    this._restoreRetryGen = 0;
     // bands whose AP interfaces were deleted or recreated since hostapd last started
     this.apIntfReset = {};
     // per band, while a config sync runs: the channel the running AP is already on, as its config only catches up with it
@@ -874,6 +887,8 @@ class OrangePlatform extends Platform {
           log.info(`Kept the running channel on band ${band} but restarting hostapd:`, await this._keptRestartReason(band, bssConfigs, runningConfigs));
         delete this.apIntfReset[band];
         delete this._pausedChandef[band];
+        if (!keptSTAChannel)
+          delete this._movedFromChandef[band];
         log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
         await execFile("sudo", ["systemctl", "restart", `firerouter_hostapd@band_${band}`]).catch((err) => {});
         const primary = bssConfigs.find(line => line.startsWith("interface="));
@@ -1060,8 +1075,11 @@ class OrangePlatform extends Platform {
   // called with LOCK_AP_STATE_AUTOMATA held
   // chandef: where the AP ran, to come back there if the STA does not join this band
   _enterSilence(band, chandef) {
-    if (chandef)
-      this._pausedChandef[band] = chandef;
+    // an AP moved for an earlier uplink attempt comes back where it ran before that move
+    const origin = this._movedFromChandef[band] || chandef;
+    delete this._movedFromChandef[band];
+    if (origin)
+      this._pausedChandef[band] = origin;
     const stateAutomata = this.apStateAutomata.bands[band];
     stateAutomata.state = STATE_AP_SILENCE;
     stateAutomata.silenceStartTs = Date.now();
@@ -1080,10 +1098,10 @@ class OrangePlatform extends Platform {
   }
 
   // the interface= line of the merged hostapd config is the one hostapd_cli controls the band through
-  // an SSID whose attempt holds the AP off, counted once per silence period, the attempt that started it included
+  // an SSID whose attempt holds the AP off or moves it, counted once per silence period, the attempt that started it included
   _recordAttempt(stateAutomata, ssid) {
     const attempted = stateAutomata.attemptedSSIDs.get(`${ssid}`);
-    if (attempted && attempted.ts >= (stateAutomata.silenceStartTs || 0))
+    if (attempted && stateAutomata.state === STATE_AP_SILENCE && attempted.ts >= (stateAutomata.silenceStartTs || 0))
       return attempted;
     const record = {ts: Date.now(), count: attempted ? attempted.count + 1 : 1};
     stateAutomata.attemptedSSIDs.set(`${ssid}`, record);
@@ -1107,6 +1125,12 @@ class OrangePlatform extends Platform {
   }
 
   // null if the interface is not on a channel, e.g. its hostapd is stopped
+  // wpa_state of the STA, e.g. COMPLETED or AUTHENTICATING, null if wpa_supplicant does not answer
+  async _getWpaState(intf) {
+    return execFile("sudo", [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf, "status"])
+      .then(res => (res.stdout.match(/^wpa_state=(\S+)/m) || [])[1] || null).catch(() => null);
+  }
+
   async _getChandef(intf) {
     const output = await execFile("iw", ["dev", intf, "info"]).then(result => result.stdout).catch(() => "");
     const match = output.match(/channel (\d+) \((\d+) MHz\), width: (\d+) MHz[^,]*, center1: (\d+) MHz/);
@@ -1173,6 +1197,10 @@ class OrangePlatform extends Platform {
   async _followSTAChannel() {
     // first, as it needs no config lock and the AP's clients have no downlink until the AP is as wide as the STA
     const restartBand = await this._widenAPToSTA();
+    // before the sync, which keeps an AP on the channel it runs on
+    await this._restoreMovedAP().catch((err) => {
+      log.error(`${LOG_TAG_STA_AP} Failed to move the AP back to its channel`, err.message);
+    });
     const silent = [BAND_24G, BAND_5G].some(band => this.apStateAutomata.bands[band].state === STATE_AP_SILENCE);
     if (!silent) {
       const ncm = require('../../core/network_config_mgr.js');
@@ -1206,6 +1234,102 @@ class OrangePlatform extends Platform {
     // the sync restarts it if the config changed, otherwise the AP still has to come up at the STA's width
     if (restartBand)
       this.scheduleHostapdRestart(restartBand);
+  }
+
+  // kept: the switch keeps its new uplink, otherwise it failed or was a test only one and restored the previous setup
+  async onSwitchWifiFinished(intf, kept) {
+    if (intf !== this.getWifiClientInterface())
+      return;
+    const mode = kept ? RESTORE_KEPT : RESTORE_REVERTED;
+    // no connection may follow to try again, e.g. without a previous uplink
+    const gen = this._restoreRetryGen;
+    const retry = (left) => setTimeout(() => {
+      // a config apply has since started a new uplink, whose connection decides
+      if (gen !== this._restoreRetryGen)
+        return;
+      const ncm = require('../../core/network_config_mgr.js');
+      const pl = require('../../plugins/plugin_loader.js');
+      // a switch or a config apply may move the AP for its uplink meanwhile, the attempt is not counted
+      if (ncm.isSwitchingWifi() || pl.isApplyInProgress()) {
+        retry(left);
+        return;
+      }
+      this._restoreMovedAP(mode).then((pending) => {
+        if (pending && left > 1)
+          retry(left - 1);
+      }).catch((err) => {
+        log.error(`${LOG_TAG_STA_AP} Failed to move the AP back to its channel`, err.message);
+      });
+    }, RESTORE_RETRY_INTERVAL);
+    // a reverted switch has the STA rejoin its previous uplink right away, which a channel switch on the radio breaks: that
+    // connection moves the AP back, otherwise the retries. They run even with nothing recorded yet, an authentication may still
+    // be moving the AP, and queue behind it on the AP state lock
+    if (mode === RESTORE_REVERTED || await this._restoreMovedAP(mode))
+      retry(RESTORE_RETRY_COUNT);
+  }
+
+  // an AP moved for an uplink the STA did not join on its band goes back to where it ran, with its width. On the STA's band
+  // the AP follows the STA, and where it ran is dropped, unless a running switch may still revert, e.g. a test only one.
+  // Once a switch reverted, the STA leaving the uplink is not waited for. true if a band is still to be moved back
+  async _restoreMovedAP(mode = RESTORE_CONNECTED) {
+    return lock.acquire(LOCK_AP_STATE_AUTOMATA, async () => {
+      if (_.isEmpty(this._movedFromChandef))
+        return false;
+      // a channel switch on the radio breaks a join of the STA, after a reverted switch its connection moves the AP back
+      const joining = async () => mode === RESTORE_REVERTED && WPA_JOINING_STATES.includes(await this._getWpaState(this.getWifiClientInterface()));
+      if (await joining())
+        return true;
+      const sta = await this._getChandef(this.getWifiClientInterface());
+      if (!sta && mode !== RESTORE_REVERTED)
+        return false;
+      const staBand = sta && (sta.freq >= 5000 ? BAND_5G : BAND_24G);
+      const ncm = require('../../core/network_config_mgr.js');
+      for (const band of Object.keys(this._movedFromChandef)) {
+        const from = this._movedFromChandef[band];
+        if (band === staBand) {
+          // still on the uplink the switch reverted, moving the AP off its channel would stop the AP
+          if (mode === RESTORE_REVERTED && sta.freq !== from.freq)
+            continue;
+          if (mode === RESTORE_CONNECTED && ncm.isSwitchingWifi())
+            continue;
+          if (mode !== RESTORE_REVERTED) {
+            delete this._movedFromChandef[band];
+            continue;
+          }
+        }
+        // a stopped AP comes back from its silence period on its own
+        if (this.apStateAutomata.bands[band].state !== STATE_NORMAL) {
+          delete this._movedFromChandef[band];
+          continue;
+        }
+        const apIntf = await this._getPrimaryAPInterface(band);
+        const ap = apIntf && await this._getChandef(apIntf);
+        if (!ap || (ap.freq === from.freq && ap.width === from.width)) {
+          delete this._movedFromChandef[band];
+          continue;
+        }
+        if (!await this._isChandefUsableNow(band, from)) {
+          log.info(`${LOG_TAG_STA_AP} Channel ${from.channel} needs a CAC, AP band ${band} stays on channel ${ap.channel}`);
+          delete this._movedFromChandef[band];
+          continue;
+        }
+        // the STA may join another channel of the band meanwhile, a switch away from it would stop the AP
+        const staGuard = async () => {
+          if (await joining())
+            return false;
+          const now = await this._getChandef(this.getWifiClientInterface());
+          return now && (now.freq >= 5000) === (band === BAND_5G) && now.freq !== from.freq ? false : undefined;
+        };
+        if (await this._chanSwitch(apIntf, this._chandefCSAArgs(band, from), staGuard) && await this._waitForAPFreq(apIntf, from.freq, from.width)) {
+          log.info(`${LOG_TAG_STA_AP} AP band ${band} moved back from channel ${ap.channel} to channel ${from.channel} at ${from.width} MHz`);
+          delete this._movedFromChandef[band];
+        } else {
+          // kept for the next connection or failed switch to try again
+          log.warn(`${LOG_TAG_STA_AP} Failed to move AP band ${band} back to channel ${from.channel}, it stays on channel ${ap.channel}`);
+        }
+      }
+      return !_.isEmpty(this._movedFromChandef);
+    });
   }
 
   // the radio's channel context takes the wider of the STA and the AP, and the AP's associated clients lose their downlink
@@ -1291,8 +1415,8 @@ class OrangePlatform extends Platform {
 
   // move the AP of the band to the STA's frequency with a channel switch announcement, so its clients follow it.
   // true if moved, null if the STA meanwhile joined the AP's channel and nothing is needed, false if the AP has to be stopped instead
-  async _switchAPChannel(band, apIntf, freq, maxWidth) {
-    const args = await this._getCSAArgs(band, freq, maxWidth);
+  async _switchAPChannel(band, apIntf, freq, apChandef) {
+    const args = await this._getCSAArgs(band, freq, apChandef.width);
     if (!args) {
       log.info(`${LOG_TAG_STA_AP} Frequency ${freq} needs a CAC, cannot switch AP channel on band ${band}`);
       return false;
@@ -1322,18 +1446,21 @@ class OrangePlatform extends Platform {
       log.warn(`${LOG_TAG_STA_AP} Channel switch to ${freq} did not complete on ${apIntf}`);
       return false;
     }
+    // the first channel it was moved from, an attempt may move it several times
+    if (!this._movedFromChandef[band])
+      this._movedFromChandef[band] = apChandef;
     // the failed attempt put the uplink on the ignore list, so the retry could pick the SSID on another band
     await execFile("sudo", [wpaCli, "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${this.getWifiClientInterface()}`,
       "-i", this.getWifiClientInterface(), "bssid_ignore", "clear"]).catch(() => {});
     return true;
   }
 
-  // whether the AP gets to freq within 3 seconds of an accepted channel switch
-  async _waitForAPFreq(apIntf, freq) {
+  // whether the AP gets to freq, and to width if given, within 3 seconds of an accepted channel switch
+  async _waitForAPFreq(apIntf, freq, width = null) {
     for (let i = 0; i < 15; i++) {
       await util.delay(200);
       const chandef = await this._getChandef(apIntf);
-      if (chandef && chandef.freq === freq)
+      if (chandef && chandef.freq === freq && (width === null || chandef.width === width))
         return true;
     }
     return false;
@@ -1425,12 +1552,14 @@ class OrangePlatform extends Platform {
                   return;
                 }
                 // moving the AP keeps its clients connected, unlike stopping it for a silence period
-                const switched = await this._withSTAPaused(() => this._switchAPChannel(band, apIntf, freq, apChandef.width)).catch((err) => {
+                const switched = await this._withSTAPaused(() => this._switchAPChannel(band, apIntf, freq, apChandef)).catch((err) => {
                   log.error(`${LOG_TAG_STA_AP} Failed to switch AP channel on band ${band}`, err.message);
                   return false;
                 });
                 if (switched) {
                   log.info(`${LOG_TAG_STA_AP} AP band ${band} switched to channel ${channel} for SSID ${ssid}`);
+                  // a failing uplink would otherwise move the AP on every retry
+                  this._recordAttempt(stateAutomata, ssid);
                   return;
                 }
                 if (switched === null)
@@ -1705,9 +1834,16 @@ class OrangePlatform extends Platform {
 
   // a network the config adds or changes is the uplink the app switches to, wpa_supplicant may join it before the switch request arrives
   async prepareWpaSupplicantStart(intf, changedNetworks) {
-    const network = _.last(changedNetworks || []);
-    if (intf !== this.getWifiClientInterface() || !network || !network.ssid)
+    if (intf !== this.getWifiClientInterface())
       return;
+    // a retry after a failed switch would move the AP while the restarted STA joins an uplink, its connection moves the AP back instead
+    this._restoreRetryGen++;
+    const network = _.last(changedNetworks || []);
+    if (!network || !network.ssid)
+      return;
+    // a new uplink is a new attempt, as a switch is: one a failed switch tried is not held off from moving the AP again
+    for (const band of [BAND_24G, BAND_5G])
+      this.apStateAutomata.bands[band].attemptedSSIDs.clear();
     // a silence period ending may hold the AP state lock while it waits for this config apply
     await this._switchAPChannelForUplink(network.ssid, network.bssid, {timeout: 3000}, network.scan_freq).catch((err) => {
       log.warn(`${LOG_TAG_STA_AP} Skip preparing the AP for uplink ${network.ssid}`, err.message);
@@ -1842,8 +1978,7 @@ class OrangePlatform extends Platform {
       const wlanIntf = pl.getPluginInstance("interface", pin.intf);
       if (wlanIntf && wlanIntf.networkConfig && wlanIntf.networkConfig.wpaSupplicant)
         await wlanIntf.writeConfigFile();
-      const state = reconnect && await execFile(wpaCli[0], [...wpaCli.slice(1), "status"])
-        .then(res => (res.stdout.match(/^wpa_state=(\S+)/m) || [])[1]).catch(() => null);
+      const state = reconnect && await this._getWpaState(pin.intf);
       if (reconnect && state !== "COMPLETED") {
         log.info(`${LOG_TAG_STA_AP} Uplink ${pin.ssid} is not joined on its 5G BSS, trying any of its BSSes`);
         await execFile(wpaCli[0], [...wpaCli.slice(1), "reassociate"]).catch(() => {});
@@ -1963,8 +2098,11 @@ class OrangePlatform extends Platform {
         for (let i = 0; i < 10 && onBand(await this._getChandef(wlanIntf)); i++)
           await util.delay(100);
       }
-      const switched = await this._switchAPChannel(band, apIntf, bss.freq, apChandef.width);
+      const switched = await this._switchAPChannel(band, apIntf, bss.freq, apChandef);
       log.info(`${LOG_TAG_STA_AP} AP band ${band} ${switched ? "switched" : "not switched"} to ${bss.freq} ahead of uplink ${ssid}`);
+      // the uplink's other BSSes on the band would otherwise move the AP again on their attempts
+      if (switched)
+        this._recordAttempt(stateAutomata, ssid);
       // the uplink's 5G is preferred over keeping the 5G AP up: tried as is, the STA's first attempt is rejected and it joins
       // the uplink's 2.4G, while the AP stops anyway. The AP is stopped now, the STA is held to the 5G BSS, and the AP comes
       // back on the STA's channel, its CAC skipped there

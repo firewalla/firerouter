@@ -532,6 +532,11 @@ class Platform {
     return false;
   }
 
+  // called once a switch that started selecting the uplink is done, kept: it keeps the new uplink, otherwise it failed or
+  // was a test only one and restored the previous setup
+  async onSwitchWifiFinished(intf, kept) {
+  }
+
   // called right before wpa_supplicant starts on a WLAN interface, with the networks its new config adds or changes
   async prepareWpaSupplicantStart(intf, changedNetworks) {
   }
