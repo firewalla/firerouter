@@ -918,7 +918,7 @@ class OrangePlatform extends Platform {
       const b = prev[header] || {};
       for (const key of _.union(Object.keys(a), Object.keys(b)))
         if (a[key] !== b[key])
-          diffs.push(`${header} ${key}: ${/pass|psk|key/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
+          diffs.push(`${header} ${key}: ${/pass|psk|key|secret/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
     }
     return diffs.join("; ") || "unknown";
   }
