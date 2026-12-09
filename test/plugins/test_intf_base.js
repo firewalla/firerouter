@@ -417,6 +417,29 @@ describe('Test interface base dhcp6', function(){
     });
   });
 
+  describe('Test interface base route for ipv6PassthroughFrom', function(){
+    before(() => {
+      this.origAddRouteToTable = routing.addRouteToTable;
+      this.origRemoveRouteFromTable = routing.removeRouteFromTable;
+      routing.addRouteToTable = async (...args) => { this.added.push(args); };
+      routing.removeRouteFromTable = async () => {};
+    });
+
+    after(() => {
+      routing.addRouteToTable = this.origAddRouteToTable;
+      routing.removeRouteFromTable = this.origRemoveRouteFromTable;
+    });
+
+    it('should route the passthrough /64 to the bridge ahead of the WAN on-link route', async () => {
+      this.added = [];
+      const plugin = stub.build(StubbedInterfaceBasePlugin, "br9", {ipv6PassthroughFrom: "eth9"});
+      plugin._getIpv6PassthroughPrefix64Upper = async () => "2001:0db8:0000:0001";
+      await plugin.changeRoutingTables();
+      const toWanLocal = this.added.filter(args => args[3] === "eth9_local");
+      expect(toWanLocal).to.be.eql([["2001:0db8:0000:0001::/64", null, "br9", "eth9_local", 1, 6]]);
+    });
+  });
+
   describe('Test interface base dhcp6 prefix delegation', function(){
     this.timeout(30000);
 

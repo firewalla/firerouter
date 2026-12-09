@@ -1337,7 +1337,8 @@ class InterfaceBasePlugin extends Plugin {
         await routing.removeRouteFromTable(`${prefix}`, null, this.name, null, 6).catch((err) => {
           this.log.warn(`Failed to del IPv6 route ${prefix} on ${this.name}`, err.message);
         });
-        await routing.addRouteToTable(`${prefix}`, null, this.name, rt, null, 6).catch((err) => {
+        // metric 1 so this wins over the WAN's own on-link route for the same /64 in rt
+        await routing.addRouteToTable(`${prefix}`, null, this.name, rt, 1, 6).catch((err) => {
           this.log.warn(`Failed to add IPv6 route ${prefix} to ${rt}`, err.message);
         });
       }
