@@ -964,11 +964,13 @@ class RoutingPlugin extends Plugin {
     if (backup)
       wanStatus[viaIntf].backup = true;
     // a WAN new to this plugin holds a default or another WAN's ready until its first check here, and firewalla has not
-    // heard of it
+    // heard of it. Not on the first apply of the process, where every WAN is new to the plugin but none is new to
+    // firewalla, which reloads the whole config: leaving one out of a publish makes it read the rest as every WAN there is
+    const firstApply = !this._appliedOnce;
     const lastOfIntf = lastWanStatus[viaIntf];
-    if (!lastOfIntf || lastOfIntf.untested)
+    if (!firstApply && (!lastOfIntf || lastOfIntf.untested))
       wanStatus[viaIntf].untested = true;
-    if (!lastOfIntf || lastOfIntf.unannounced)
+    if (!firstApply && (!lastOfIntf || lastOfIntf.unannounced))
       wanStatus[viaIntf].unannounced = true;
     if (await viaIntfPlugin.isInterfacePresent() === false) {
       delete wanStatus[viaIntf].untested;
@@ -1175,6 +1177,8 @@ class RoutingPlugin extends Plugin {
           }
         }
       }
+      // from here on a WAN with no last status is one the config has just added, see _addWanStatus
+      this._appliedOnce = true;
     });
   }
 
