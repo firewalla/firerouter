@@ -371,7 +371,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
           if (id !== String(i))
             throw new Error(`add_network gave id ${id} to network ${i}`);
           for (const [key, value] of blocks[i] || [])
-            await cliOK("set_network", id, key, value);
+            await cliOK("set_network", id, key, value).catch((err) => {
+              throw new Error(util.wpaCliFailureMessage(err, `set ${key} of network ${id} on ${this.name}`));
+            });
           await cliOK("enable_network", id);
         }
         this.log.info(`Added ${networks.length - prevNetworks.length} network(s) to the running wpa_supplicant on ${this.name}, wpa_state ${status.wpa_state}`);
