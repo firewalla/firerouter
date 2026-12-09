@@ -55,6 +55,8 @@ const WPA_ALLOWED_KEYS = new Set([
   'phase1', 'phase2', 'ca_cert', 'client_cert', 'private_key',
   'bssid', 'priority', 'scan_ssid', 'proto', 'pairwise', 'group',
   'anonymous_identity', 'domain_suffix_match', 'altsubject_match',
+  // WPA3 and WPA2/WPA3 uplinks, as the app sends them
+  'ieee80211w', 'sae_password',
 ]);
 
 // linux caps interface names at IFNAMSIZ-1 and forbids '/' and whitespace, this is that set
@@ -321,9 +323,8 @@ class NetworkConfigManager {
           for (const key of Object.keys(params)) {
             const value = await util.generateWpaSupplicantConfig(key, params);
             // the key is allowlisted above but the value is caller supplied, keep it out of a shell
-            // a failed run's message carries the command line, which holds the psk or password
             const error = await wpaCliOK("set_network", String(selectedNetwork.id), key, String(value)).then(() => null)
-              .catch((err) => err.code !== undefined ? `Failed to set ${key} on ${intf}, wpa_cli exited with ${err.code}` : err.message);
+              .catch((err) => util.wpaCliFailureMessage(err, `set ${key} on ${intf}`));
             if (error) {
               await finish([error], undoDisable);
               return;
