@@ -73,7 +73,7 @@ describe('Test logger redaction', function() {
     expect(out).to.include("peer-public-key");
   });
 
-  it('should not print anything past the depth limit of a full network config', () => {
+  it('should redact secrets at any depth of a full network config and still print the rest', () => {
     const config = {
       interface: {
         wlan: { wlan0: { wpaSupplicant: { networks: [{ ssid: "deep", psk: "S3cret-deep" }] } } },
@@ -83,7 +83,67 @@ describe('Test logger redaction', function() {
     };
     const out = logged("Converted effective config", config);
     expect(out).to.not.include("S3cret");
-    expect(out).to.include("[Array]");
+    expect(out).to.include("deep");
+    expect(out).to.not.include("[Array]");
+  });
+
+  it('should mask every passphrase in a psks list and keep its shape', () => {
+    const out = logged("Network config of hostapd-->wlan0 changed", { params: { psks: ["S3cret-a", "S3cret-b"], ssid: "home" } });
+    expect(out).to.not.include("S3cret");
+    expect(out.match(/\*\*\* redacted \*\*\*/g)).to.have.lengthOf(2);
+  });
+
+  it('should not change the object it logs', () => {
+    const config = { ssid: "home", psk: "S3cret", nested: { password: "S3cret2" } };
+    logged("config", config);
+    expect(config).to.eql({ ssid: "home", psk: "S3cret", nested: { password: "S3cret2" } });
+  });
+
+  it('should redact secret fields of errors and class instances', () => {
+    class Network { constructor() { this.ssid = "home"; this.psk = "S3cret-instance"; } }
+    const err = new Error("apply failed");
+    err.password = "S3cret-error";
+    const out = logged("failed", new Network(), err);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("home");
+    expect(out).to.include("apply failed");
+  });
+
+  it('should handle circular references without printing a secret', () => {
+    const config = { ssid: "home", psk: "S3cret" };
+    config.self = config;
+    const out = logged("config", config);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("[Circular]");
+  });
+
+  it('should drop an object too large to redact instead of printing it', () => {
+    const big = { networks: Array.from({ length: 20000 }, (_, i) => ({ id: i })), psk: "S3cret" };
+    const out = logged("config", big);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("too large to redact");
+  });
+
+  it('should count plain values against the size limit', () => {
+    const out = logged("config", { allowedIPs: Array.from({ length: 20000 }, (_, i) => `10.0.${i >> 8}.${i & 255}/32`) });
+    expect(out).to.include("too large to redact");
+  });
+
+  it('should not log an argument it fails to redact, and keep the others', () => {
+    const bad = { psk: "S3cret", get boom() { throw new Error("getter"); }, toString() { return this.psk; } };
+    const out = logged("config", bad, { mtu: 1500 });
+    expect(out).to.not.include("S3cret");
+    expect(out).to.include("failed to redact");
+    expect(out).to.include("1500");
+  });
+
+  it('should leave out functions and the fields they carry', () => {
+    class Plugin {}
+    Plugin.secretState = { psk: "S3cret-static" };
+    const out = logged("Plugin initialized", [{ config_path: "interface.wlan", c: Plugin }]);
+    expect(out).to.not.include("S3cret");
+    expect(out).to.not.include("class Plugin");
+    expect(out).to.include("interface.wlan");
   });
 
   it('should leave messages, plain values and non-secret keys as they are', () => {

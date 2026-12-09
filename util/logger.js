@@ -55,48 +55,105 @@ const keysToRedact = new Set([
   "private_key_passwd", "private_key2_passwd", "auth_server_shared_secret", "acct_server_shared_secret"
 ]);
 
-function redactLog(obj, redactRequired = false, depth) {
-  if (!obj)
+const REDACTED = "*** redacted ***";
+// bounds the walk on huge objects (every value visited counts); past it the argument is dropped rather than printed unredacted
+const REDACT_NODE_BUDGET = 10000;
+const TOO_LARGE = new Error("redact budget exceeded");
+
+function redactCopy(obj) {
+  if (Array.isArray(obj))
+    return obj.slice();
+  if (obj instanceof Error) {
+    // keep it a real Error so inspect still prints the stack
+    const err = new Error(obj.message);
+    Object.defineProperty(err, "stack", { value: obj.stack, writable: true, configurable: true });
+    return Object.assign(err, obj);
+  }
+  return Object.assign({}, obj);
+}
+
+function redactCount(state) {
+  if (++state.nodes > REDACT_NODE_BUDGET)
+    throw TOO_LARGE;
+}
+
+// everything under a redacted key, keeping its shape
+function redactAll(v, state) {
+  redactCount(state);
+  if (v === null || typeof v !== "object" || ArrayBuffer.isView(v) || state.inProgress.has(v))
+    return REDACTED;
+  state.inProgress.add(v);
+  const out = Array.isArray(v) ? v.map(e => redactAll(e, state)) : {};
+  if (!Array.isArray(v))
+    for (const key of Object.keys(v))
+      out[key] = redactAll(v[key], state);
+  state.inProgress.delete(v);
+  return out;
+}
+
+// copy-on-write: only the path to a redacted key is copied, an object without secrets is returned as is
+function redactWalk(obj, state) {
+  if (obj === null || typeof obj !== "object" || ArrayBuffer.isView(obj))
     return obj;
-  // past the limit nothing below is checked, so it must not be printed either
-  if (depth > 5)
-    return _.isArray(obj) ? "[Array]" : "[Object]";
-  // obj should be either object or array
-  const objCopy = _.isArray(obj) ? [] : Object.create(obj);
-  try {
-    for (const key of Object.keys(obj)) {
-      if (_.isFunction(obj[key]))
-        continue;
-      if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
-        objCopy[key] = redactLog(obj[key], redactRequired || keysToRedact.has(key), depth + 1);
-      else {
-        if (redactRequired || keysToRedact.has(key))
-          objCopy[key] = "*** redacted ***";
-        else
-          objCopy[key] = obj[key];
-      }
+  if (state.done.has(obj))
+    return state.done.get(obj);
+  // a cycle back into an object being walked: its original may hold secrets not yet masked
+  if (state.inProgress.has(obj))
+    return "[Circular]";
+  redactCount(state);
+  state.inProgress.add(obj);
+  let copy = null;
+  for (const key of Object.keys(obj)) {
+    redactCount(state);
+    const v = obj[key];
+    // functions are left out, as before: inspect would print their own fields unchecked
+    if (typeof v === "function") {
+      if (!copy)
+        copy = redactCopy(obj);
+      delete copy[key];
+      continue;
     }
-  } catch (err) {}
-  return objCopy;
+    const nv = keysToRedact.has(key) ? redactAll(v, state) : redactWalk(v, state);
+    if (nv !== v) {
+      if (!copy)
+        copy = redactCopy(obj);
+      copy[key] = nv;
+    }
+  }
+  state.inProgress.delete(obj);
+  const result = copy || obj;
+  state.done.set(obj, result);
+  return result;
+}
+
+// masks every field named in keysToRedact at any depth, in plain objects, arrays, errors and class instances
+function redactLog(obj) {
+  try {
+    return redactWalk(obj, { done: new Map(), inProgress: new Set(), nodes: 0 });
+  } catch (err) {
+    if (err === TOO_LARGE)
+      return "*** too large to redact, not logged ***";
+    throw err;
+  }
 }
 
 // pass in function arguments object and returns string with whitespaces
 function argumentsToString(v) {
   // convert arguments object to real array
   var args = Array.prototype.slice.call(v);
-  let depth = 0;
   for (var k in args) {
     if (typeof args[k] === "object") {
-      // args[k] = JSON.stringify(args[k]);
-      if (_.isFunction(args[k]))
-        continue;
-      if (_.isArray(args[k]) || _.isPlainObject(args[k]))
-        args[k] = redactLog(args[k], false, depth + 1);
-      args[k] = require('util').inspect(args[k], false, null, true);
+      try {
+        args[k] = redactLog(args[k]);
+        if (typeof args[k] === "object")
+          args[k] = require('util').inspect(args[k], false, null, true);
+      } catch (err) {
+        // a throwing getter or a too deep object: the original must not reach the log
+        args[k] = "*** failed to redact, not logged ***";
+      }
     }
   }
-  var str = args.join(" ");
-  return str;
+  return args.join(" ");
 }
 
 
