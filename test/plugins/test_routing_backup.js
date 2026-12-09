@@ -88,6 +88,7 @@ function setup(def, wans, pluginConfig = {smooth_failover: true}) {
   plugin.scheduleApplyActiveGlobalDefaultRouting = (desc) => { plugin.scheduled.push(desc); };
   // seed ready/active as the last apply left them: apply() inherits them by seq, or by name for a backup
   const backups = (def.backup && def.backup.viaIntfs) || [];
+  plugin._appliedOnce = true;
   plugin._wanStatus = {};
   wans.forEach((w, seq) => {
     plugin._wanStatus[w.name] = {seq, ready: w.ready !== false, active: w.active === true, backup: backups.includes(w.name)};
@@ -340,6 +341,21 @@ describe('Test global routing plugin', function() {
       connCheck(plugin, 'wlan0');
       await settle();
       expect(plugin.published).to.have.lengthOf(1);
+    });
+
+    it('carries every WAN of the first apply of the process, none of them is new to firewalla', async() => {
+      // a restarted firerouter has no status of its own yet, every WAN looks new to the plugin
+      const {plugin, intfs} = setup(PS, [{name: 'eth0'}, {name: 'wlan0'}]);
+      plugin._wanStatus = {};
+      delete plugin._appliedOnce;
+      await plugin.apply();
+      expect(plugin._wanStatus.eth0.untested).to.be.undefined;
+      expect(plugin._wanStatus.wlan0.unannounced).to.be.undefined;
+      intfs.wlan0.o.ready = false;
+      connCheck(plugin, 'wlan0');
+      await settle();
+      expect(plugin.published).to.have.lengthOf(1);
+      expect(Object.keys(plugin.published[0].currentStatus)).to.deep.equal(['eth0', 'wlan0']);
     });
 
     it('keeps the announcement across an apply before the first check', async() => {
