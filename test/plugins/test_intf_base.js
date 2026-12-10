@@ -649,6 +649,19 @@ describe('Test interface base dhcp6', function(){
       });
     });
 
+    it('should count a portal it found as a change of the interface, no portal not', async() => {
+      for (const [output, counted] of [["302,http://portal.example.com/", 1], ["204,", 0]]) {
+        stub.reset();
+        stub.outputFor("curl ", output);
+        const plugin = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true});
+        plugin.isWAN = () => true;
+        plugin._isFireMainStarted = async () => true;
+        plugin.getDNSResult = async () => "192.0.2.10";
+        await plugin.checkHttpStatus("http://captive.example.com");
+        expect(plugin.stateChangeCount || 0, output).to.equal(counted);
+      }
+    });
+
     it('should still return the result and try every entry when ipset fails', async() => {
       stub.reset();
       stub.outputFor("curl ", "302,http://portal.example.com/");
