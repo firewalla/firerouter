@@ -654,6 +654,28 @@ describe('Test wlan interface plugin', function() {
       expect(locked).to.have.lengthOf(1);
     });
 
+    it('keeps the network values out of the log when wpa_cli fails on a setting', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [0]);
+      const errors = [];
+      plugin.log = Object.assign(Object.create(plugin.log), {error: (...args) => errors.push(args.join(" "))});
+      const origExec = WLANInterfacePlugin.execWpaCli;
+      // as a failed run reports itself: the command line in the message, the exit status in code
+      WLANInterfacePlugin.execWpaCli = async (ifname, ctrlDir, args) => {
+        if (args[0] === "set_network")
+          throw Object.assign(new Error(`Command failed: wpa_cli ${args.join(" ")}`), {code: 255});
+        return origExec(ifname, ctrlDir, args);
+      };
+      try {
+        await loaderApply(plugin, config([TG, SG]));
+      } finally {
+        WLANInterfacePlugin.execWpaCli = origExec;
+      }
+      expect(errors.join("\n")).to.include("Failed to set ssid of network 1 on wlan0, wpa_cli exited with 255");
+      expect(errors.join("\n")).to.not.include("OfficeNet");
+      expect(rebuilt).to.deep.equal([["flush"], ["apply", ["OfficeNet"]]]);
+    });
+
     it('takes the full change when one is pending besides the append', async() => {
       const plugin = applied([TG]);
       wpa("COMPLETED", [0]);
