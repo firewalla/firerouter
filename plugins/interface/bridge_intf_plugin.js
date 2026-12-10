@@ -101,6 +101,7 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     }
 
     const isVlanBridge = this.isVlanBridge();
+    const runsStp = this.networkConfig.intf.length > 1 && !isVlanBridge && this.networkConfig.stp !== false;
     if (this.networkConfig.intf.length > 1 && !isVlanBridge) {
       // start mstpd if not already running; no-op if already active
       await execFile("sudo", ["systemctl", "start", "firerouter_mstpd"]).catch((err) => {
@@ -154,9 +155,14 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
       for (const iface of presentInterfaces) {
         if (existingIntf.includes(iface))
           continue;
-        await execFile("sudo", ["brctl", "addif", this.name, iface]).catch((err) => {
+        const addIface = () => execFile("sudo", ["brctl", "addif", this.name, iface]).then(() => true, (err) => {
           this.log.error(`Failed to add interface ${iface} to bridge ${this.name}`, err.message);
-        })
+          return false;
+        });
+        if (runsStp && isVlanPort(iface))
+          await this._stateSync.addVlanPort(iface, addIface);
+        else
+          await addIface();
       }
 
     // prevent port state from being reset by a later ifup.
@@ -295,8 +301,8 @@ class BridgePortStateSync {
     this._reportedStates = new Map();
     this._pendingBlocks = new Map();
     this._warnedStates = new Set();
-    // ports configured as edge or BPDU-filtered since they joined the bridge
-    this._edgePorts = new Set();
+    // ports configured as edge or BPDU-filtered since they joined the bridge, each with its write
+    this._edgePorts = new Map();
   }
 
   // Kill the bridge monitor link subprocess and wait for any in-flight apply to finish, so that
@@ -432,32 +438,59 @@ class BridgePortStateSync {
       this._setEdgeOnce(physicalIntf);
   }
 
-  // once per port-up; mstpd keeps the setting until the port leaves the bridge
+  // once per port-up, mstpd keeps it until the port leaves the bridge; a write already started is returned as it is
   // vlanOnly: skip the AP check, for ports the caller did not see come up
   _setEdgeOnce(port, vlanOnly = false) {
-    if (this._edgePorts.has(port))
-      return;
-    this._edgePorts.add(port);
-    this._setEdge(port, vlanOnly).catch((err) => {
-      this._edgePorts.delete(port);
+    const started = this._edgePorts.get(port);
+    if (started)
+      return started;
+    let write;
+    // false once the port left the bridge, or joined again and a newer write owns it
+    const isCurrent = () => this._edgePorts.get(port) === write;
+    write = this._setEdge(port, vlanOnly, isCurrent).catch((err) => {
+      if (isCurrent())
+        this._edgePorts.delete(port);
       this._log.warn(`Failed to set ${port} as an edge port of ${this._bridgeName}`, err.message);
     });
+    this._edgePorts.set(port, write);
+    return write;
   }
 
-  async _setEdge(port, vlanOnly) {
-    if (await this._setVlanFilter(port, vlanOnly) || vlanOnly)
+  // mstpd sends a BPDU as soon as it enables a new port, so the port is held down until its filter is set;
+  // it comes up again whatever happens, unless it was down before. add() adds it to the bridge and resolves false if that failed
+  async addVlanPort(port, add) {
+    // a port the config keeps disabled must stay down; unreadable counts as up
+    const flags = await fsp.readFile(`/sys/class/net/${port}/flags`, 'utf8').catch(() => null);
+    const wasUp = flags === null || (parseInt(flags, 16) & 1) === 1;
+    if (wasUp)
+      await execFile("sudo", ["ip", "link", "set", "dev", port, "down"]).catch(() => {});
+    try {
+      // a port that is not in the bridge has no settings in mstpd, even if this monitor still remembers some
+      this._edgePorts.delete(port);
+      if (await add())
+        await this._setEdgeOnce(port, true);
+    } finally {
+      if (wasUp)
+        await execFile("sudo", ["ip", "link", "set", "dev", port, "up"]).catch((err) => {
+          this._log.warn(`Failed to bring ${port} up after it joined ${this._bridgeName}`, err.message);
+        });
+    }
+  }
+
+  async _setEdge(port, vlanOnly, isCurrent) {
+    if (await this._setVlanFilter(port, isCurrent) || vlanOnly)
       return;
     await this._setEdgeIfAP(port);
   }
 
   // VLAN members use their lower physical port's STP state; filter their BPDUs here.
-  async _setVlanFilter(port) {
+  async _setVlanFilter(port, isCurrent) {
     const lower = await BridgePortStateSync.getPhysicalIntf(port);
     if (!lower)
       return false;
     // mstpd learns of a new port a moment after the kernel, so a failed call is retried with doubling pauses, then thrown;
     // false if the monitor stopped or the port left meanwhile
-    const done = await this._retryWhileWanted(port, async () => {
+    const done = await this._retryWhileWanted(port, isCurrent, async () => {
       await mstpctl("setportbpdufilter", this._bridgeName, port, "yes");
       await mstpctl("setportadminedge", this._bridgeName, port, "yes");
     });
@@ -467,7 +500,7 @@ class BridgePortStateSync {
     return true;
   }
 
-  async _retryWhileWanted(port, fn) {
+  async _retryWhileWanted(port, isCurrent, fn) {
     const proc = this._monitorProcess;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -478,7 +511,11 @@ class BridgePortStateSync {
           throw err;
       }
       await util.delay(BridgePortStateSync.RETRY_BASE_MS * 2 ** attempt);
-      if (this._monitorProcess !== proc || !this._edgePorts.has(port))
+      if (this._monitorProcess !== proc) {
+        this._log.warn(`Gave up setting the BPDU filter of ${port} on ${this._bridgeName}, the monitor stopped`);
+        return false;
+      }
+      if (!isCurrent())
         return false;
     }
   }
