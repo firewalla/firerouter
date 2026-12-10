@@ -149,14 +149,9 @@ class InterfaceBasePlugin extends Plugin {
     }
     if (!af || af == 6) {
       // Snapshot before the flush below wipes it, see _deprecateObsoleteIPv6Prefixes: a prefix that
-      // does not come back is a renumbering, and already deprecated ones have to be carried over.
-      if (this.isLAN()) {
-        this._previousIP6s = await this._getGlobalIPv6Addresses(false);
-        const snapshotTs = Date.now() / 1000;
-        this._previousDeprecatedIP6s = (await this._getGlobalIPv6Addresses(true)).map(({addr, validLft}) => ({
-          addr, expiresAt: _.isNumber(validLft) ? snapshotTs + validLft : null
-        }));
-      }
+      // does not come back is a renumbering.
+      if (this.isLAN())
+        this._previousIP6s = await this._getGlobalIPv6Addresses();
       // make sure to stop dhcpv6 client no matter if dhcp6 is enabled
       if (this.networkConfig.dhcp6) {
         await execFile("sudo", ["systemctl", "stop", `firerouter_dhcpcd6@${this.name}`]).catch((err) => {});
@@ -541,6 +536,7 @@ class InterfaceBasePlugin extends Plugin {
 
     if(disabled) {
       this._previousIP6s = null;
+      await this._saveOldIPv6Prefixes([]);
       return;
     }
 
@@ -729,9 +725,8 @@ class InterfaceBasePlugin extends Plugin {
       // TODO: do not support static dns nameservers for IPv6 currently
     }
     // the new addresses are in place now, so this can tell which prefixes are really gone
-    await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s, this._previousDeprecatedIP6s);
+    await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s);
     this._previousIP6s = null;
-    this._previousDeprecatedIP6s = null;
   }
 
   async reapplyIpv6Settings() {
@@ -755,8 +750,8 @@ class InterfaceBasePlugin extends Plugin {
     return `${addr.startAddress().correctForm()}/${addr.subnetMask}`;
   }
 
-  async _getGlobalIPv6Addresses(deprecated) {
-    return exec(`ip -6 -o addr show dev ${this.name} scope global ${deprecated ? "deprecated" : "-deprecated"}`, {encoding: "utf8"})
+  async _getGlobalIPv6Addresses() {
+    return exec(`ip -6 -o addr show dev ${this.name} scope global -deprecated`, {encoding: "utf8"})
       .then((result) => this._parseIPv6AddrShow(result.stdout))
       .catch((err) => {
         this.log.debug(`Failed to list ipv6 addresses of ${this.name}`, err.message);
@@ -766,36 +761,34 @@ class InterfaceBasePlugin extends Plugin {
 
   _parseIPv6AddrShow(stdout) {
     return (stdout || "").trim().split("\n").filter(line => line.length > 0).map((line) => {
-      const validLft = line.match(/valid_lft (\d+)sec/);
-      return {addr: line.trim().split(/\s+/)[3], validLft: validLft && Number(validLft[1])};
+      return {addr: line.trim().split(/\s+/)[3]};
     }).filter(a => a.addr && a.addr.includes("/"));
   }
 
-  async getDeprecatedIPv6Prefixes() {
-    const deprecated = await this._getGlobalIPv6Addresses(true);
-    if (_.isEmpty(deprecated))
-      return [];
-    const livePrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
-    const prefixes = [];
-    for (const {addr, validLft} of deprecated) {
-      const prefix = this._getIPv6PrefixCidr(addr);
-      // a prefix that is live again is not being renumbered away from after all
-      if (!prefix || !validLft || validLft <= 0 || livePrefixes.has(prefix) || prefixes.some(p => p.prefix === prefix))
-        continue;
-      prefixes.push({prefix, validLft});
-    }
-    return prefixes;
+  // Withdrawn prefixes dnsmasq still advertises as deprecated on this LAN, [{prefix, expiresAt}].
+  // Kept in /dev/shm by interface name, so they survive a re-apply but not a reboot.
+  _getOldPrefixFilePath() {
+    return `/dev/shm/firerouter_old_prefix.${this.name}`;
   }
 
-  async _flushDeprecatedIPv6Addresses() {
-    for (const {addr} of await this._getGlobalIPv6Addresses(true)) {
-      await exec(`sudo ip -6 addr del ${addr} dev ${this.name}`).catch((err) => {
-        this.log.debug(`Failed to remove deprecated ipv6 addr ${addr} from ${this.name}`, err.message);
-      });
-    }
+  async getOldIPv6Prefixes() {
+    const records = await fs.readFileAsync(this._getOldPrefixFilePath(), {encoding: "utf8"}).then(JSON.parse).catch((err) => []);
+    const now = Date.now() / 1000;
+    // a bad line makes dnsmasq refuse to start for every LAN, so only well-formed entries get out of here
+    return (Array.isArray(records) ? records : []).filter(r => r && typeof r.prefix === "string" && new Address6(r.prefix).isValid()
+      && Number.isInteger(r.expiresAt) && r.expiresAt > now);
   }
 
-  _selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes) {
+  async _saveOldIPv6Prefixes(records) {
+    if (records.length === 0)
+      return fs.unlinkAsync(this._getOldPrefixFilePath()).catch((err) => {});
+    // advertising a withdrawn prefix is best effort, a full /dev/shm must not fail the apply
+    await fs.writeFileAsync(this._getOldPrefixFilePath(), JSON.stringify(records)).catch((err) => {
+      this.log.warn(`Failed to record withdrawn ipv6 prefixes of ${this.name}`, err.message);
+    });
+  }
+
+  _selectPrefixesToDeprecate(previousIP6s, oldPrefixes, currentPrefixes) {
     const seen = new Set();
     const result = [];
     for (const {addr} of previousIP6s || []) {
@@ -803,42 +796,31 @@ class InterfaceBasePlugin extends Plugin {
       if (!prefix || currentPrefixes.has(prefix) || seen.has(prefix))
         continue;
       seen.add(prefix);
-      result.push({addr, prefix});
+      result.push({prefix});
     }
-    for (const {addr, expiresAt} of previousDeprecatedIP6s || []) {
-      const prefix = this._getIPv6PrefixCidr(addr);
-      if (!prefix || currentPrefixes.has(prefix) || seen.has(prefix))
+    for (const {prefix, expiresAt} of oldPrefixes || []) {
+      if (currentPrefixes.has(prefix) || seen.has(prefix))
         continue;
       seen.add(prefix);
-      result.push({addr, prefix, expiresAt});
+      result.push({prefix, expiresAt});
     }
     return result;
   }
 
-  async _deprecateObsoleteIPv6Prefixes(previousIP6s, previousDeprecatedIP6s) {
-    if (!this.isLAN() || !this.isIPv6Enabled() || (_.isEmpty(previousIP6s) && _.isEmpty(previousDeprecatedIP6s)))
+  async _deprecateObsoleteIPv6Prefixes(previousIP6s) {
+    if (!this.isLAN() || !this.isIPv6Enabled())
       return;
-    await this._flushDeprecatedIPv6Addresses();
-    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
-    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes);
+    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses()).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
+    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, await this.getOldIPv6Prefixes(), currentPrefixes);
 
-    for (const {addr, prefix, expiresAt} of toDeprecate) {
-      let lifetime;
-      if (_.isNumber(expiresAt)) {
-        const remaining = Math.round(expiresAt - Date.now() / 1000);
-        if (remaining <= 0) {
-          this.log.info(`Previous deprecation window for ${prefix} on ${this.name} has run out, not renewing it`);
-          continue;
-        }
-        lifetime = remaining;
-      } else {
-        lifetime = this._clampDeprecationLifetime(await this._getDeprecationLifetime(prefix));
-      }
-      this.log.info(`Deprecating previous ipv6 prefix ${prefix} on ${this.name} for ${lifetime} seconds`);
-      await exec(`sudo ip -6 addr add ${addr} dev ${this.name} preferred_lft 0 valid_lft ${lifetime}`).catch((err) => {
-        this.log.warn(`Failed to deprecate ipv6 addr ${addr} on ${this.name}`, err.message);
-      });
+    const records = [];
+    for (const {prefix, expiresAt} of toDeprecate) {
+      // a prefix that was already withdrawn keeps its window, it is never renewed by a re-apply
+      const expiry = _.isNumber(expiresAt) ? expiresAt : Date.now() / 1000 + this._clampDeprecationLifetime(await this._getDeprecationLifetime(prefix));
+      this.log.info(`Deprecating previous ipv6 prefix ${prefix} on ${this.name} until ${Math.floor(expiry)}`);
+      records.push({prefix, expiresAt: Math.floor(expiry)});
     }
+    await this._saveOldIPv6Prefixes(records);
   }
 
   _clampDeprecationLifetime(lifetime) {
