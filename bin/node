@@ -10,23 +10,53 @@ else
   NODE=$(which node)
 fi
 
-NODE_OPTS=""
+# Upgraded Node, installed by firewalla (scripts/install_node.sh from its assets) under one name that
+# an update overwrites; firewalla platform/platform.sh uses the same path.
+# Falls back to the choice above when not installed, or when config/.node_legacy is empty or holds
+# its version (written by hand for now, the crash guard below is disabled)
+NODE_VERSIONS_DIR=${NODE_VERSIONS_DIR:-/home/pi/.node_versions}
+NODE_UPGRADE_BIN=$NODE_VERSIONS_DIR/current/bin/node
+NODE_LATCH=${FIREROUTER_HIDDEN:-/home/pi/.router}/config/.node_legacy
+latch=$(head -n1 "$NODE_LATCH" 2>/dev/null)
+if [[ -x $NODE_UPGRADE_BIN ]] && ! [[ -e $NODE_LATCH && ( -z $latch || $latch == $("$NODE_UPGRADE_BIN" -v 2>/dev/null) ) ]]; then
+  NODE=$NODE_UPGRADE_BIN
+fi
 
-# Trust the system CA store, kept current by firewalla scripts/update_ca_certificates.sh, instead of the roots
-# bundled in the Node binary, so a distrusted CA is dropped for Node as well. Only when the store is at least the
-# ca-certificates version bundled in firewalla, so a box whose store is not upgraded yet keeps the bundled roots
-SYSTEM_CA_MIN_VERSION=20260816ubuntu0.22.04.1   # must match SYSTEM_CA_MIN_VERSION in firewalla bin/node
-function use_system_ca {
-  # --use-openssl-ca needs Node >= 7.5, a Node without a version in its path is left alone
-  [[ $NODE =~ /v([0-9]+)\.[0-9]+\.[0-9]+/ ]] && (( BASH_REMATCH[1] >= 8 )) || return 1
-  # manual switch back to the bundled roots, shared with firewalla
-  [[ ! -e ${FIREWALLA_HIDDEN:-/home/pi/.firewalla}/config/.node_bundled_ca ]] || return 1
-  [[ -s /etc/ssl/certs/ca-certificates.crt ]] || return 1
-  local ca=$(dpkg-query -W -f='${db:Status-Status} ${Version}' ca-certificates 2>/dev/null)
-  [[ $ca == "installed "* ]] && dpkg --compare-versions "${ca#installed }" ge $SYSTEM_CA_MIN_VERSION
-}
-use_system_ca && NODE_OPTS="$NODE_OPTS --use-openssl-ca"
+# Node on boxes with <= 2.5GB RAM: favor memory over speed (never passed to the default Node)
+NODE_OPTS=""
+if [[ $NODE == $NODE_VERSIONS_DIR/* ]] && (( $(awk '/MemTotal/{print $2}' /proc/meminfo) <= 2621440 )); then
+  NODE_OPTS=--optimize-for-size
+fi
+
+# Crash guard for the upgraded Node, disabled for now (2026-09-29, not needed while on dev)
+# # After a crash-guard fallback (below), systemd restarts FireRouter, which does not apply the network config
+# # on its own (fireboot and the upgrade scripts run init_network_config). Apply it once, in the background.
+# NODE_ROLLBACK_FLAG=${NODE_ROLLBACK_FLAG:-/dev/shm/firerouter.node_rollback}   # /dev/shm: a reboot applies it anyway
+# if [[ -e $NODE_ROLLBACK_FLAG ]]; then
+#   rm -f $NODE_ROLLBACK_FLAG
+#   logger "FIREROUTER:NODE_UPGRADE:ROLLBACK re-applying network config on $NODE"
+#   ( FIREROUTER_HOME=${FIREROUTER_HOME:-/home/pi/firerouter}; source $FIREROUTER_HOME/bin/common
+#     source $FIREROUTER_HOME/platform/platform.sh; init_network_config ) &>/dev/null &
+# fi
 
 redis-cli HINCRBY "stats:systemd:restart" FireRouter 1
+# SECONDS=0
 "$NODE" $NODE_OPTS "$@"
-  
+# rc=$?
+
+# # Reached only when node exits on its own (systemctl stop/restart kills this script too).
+# # If the upgraded Node exits within 5 minutes 3 times in 30 minutes, latch its version into
+# # config/.node_legacy so the next start falls back to the default Node
+# if [[ $NODE == $NODE_VERSIONS_DIR/* ]] && (( SECONDS < 300 )); then
+#   exits_file=${FIREROUTER_HIDDEN:-/home/pi/.router}/run/node_short_exits
+#   mkdir -p $(dirname $exits_file)
+#   now=$(date +%s)
+#   { awk -v t=$((now - 1800)) '$1 > t' $exits_file 2>/dev/null; echo $now; } > $exits_file.tmp && mv $exits_file.tmp $exits_file
+#   if (( $(wc -l < $exits_file) >= 3 )); then
+#     echo $($NODE -v) > "$NODE_LATCH"
+#     rm -f $exits_file
+#     touch $NODE_ROLLBACK_FLAG
+#     logger "FIREROUTER:NODE_UPGRADE:ROLLBACK FireRouter exited (rc=$rc) 3 times within 30min on $($NODE -v), falling back to default node"
+#   fi
+# fi
+# exit $rc
