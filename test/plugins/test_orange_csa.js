@@ -64,7 +64,7 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       if (!apChandef)
         return null;
       const switched = platform._switchedTo && stub.matching("chan_switch").length > 0;
-      return switched ? Object.assign({}, apChandef, {freq: platform._switchedTo}) : apChandef;
+      return switched ? Object.assign({}, apChandef, {freq: platform._switchedTo}, platform._switchedWidth ? {width: platform._switchedWidth} : {}) : apChandef;
     };
     stub.outputFor("chan_switch", "OK");
     pl.getPluginInstances = (category) => category === "hostapd" ? {wlan5g_a: {networkConfig: {params: {hw_mode: "a", channel: 0}}}} : {};
@@ -200,6 +200,13 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       expect(stub.matching("chan_switch")).to.have.lengthOf(1);
       expect(stub.matching("chan_switch")[0]).to.include("wlan5g_a chan_switch 5 5200 ");
       expect(paused).to.eql([]);
+    });
+    it('should not move the AP again for an attempt on another BSS of the uplink it was moved for', async() => {
+      platform.apStateAutomata.wpaSupplicantPID = "[1]";
+      await platform.prepareSelectWifi("wlan0", "TerryGold");
+      expect(platform._movedFromChandef["5g"].freq).to.equal(5180);
+      await auth(5240, "TerryGold");
+      expect(stub.matching("chan_switch")).to.have.lengthOf(1);
     });
     it('should disconnect the old uplink on the same band first and report it', async() => {
       staChandef = {channel: 36, freq: 5180, width: 80, center1: 5210};
@@ -452,14 +459,15 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       ncm.getActiveConfig = async () => ({});
       platform._applyHostapdConfig = async () => { steps.push("hostapd"); return true; };
       platform._widenAPToSTA = async () => { steps.push("widen"); };
+      platform._restoreMovedAP = async () => { steps.push("restore"); };
     });
     afterEach(() => {
       Object.assign(ncm, origNcm);
     });
 
-    it('should widen the AP first, then bring the hostapd config to the STA channel', async() => {
+    it('should widen the AP and move a moved AP back first, then bring the hostapd config to the STA channel', async() => {
       await platform._followSTAChannel();
-      expect(steps).to.eql(["widen", "lock", "hostapd"]);
+      expect(steps).to.eql(["widen", "restore", "lock", "hostapd"]);
     });
     it('should reapply the whole config when applying only hostapd fails', async() => {
       platform._applyHostapdConfig = async () => { steps.push("hostapd"); return false; };
@@ -470,13 +478,13 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       } finally {
         ncm.tryApplyConfig = origTry;
       }
-      expect(steps).to.eql(["widen", "lock", "hostapd", "full"]);
+      expect(steps).to.eql(["widen", "restore", "lock", "hostapd", "full"]);
     });
     it('should restart the AP only after the config sync when widening failed', async() => {
       platform._widenAPToSTA = async () => { steps.push("widen"); return "5g"; };
       platform.scheduleHostapdRestart = (b) => steps.push(`restart ${b}`);
       await platform._followSTAChannel();
-      expect(steps).to.eql(["widen", "lock", "hostapd", "restart 5g"]);
+      expect(steps).to.eql(["widen", "restore", "lock", "hostapd", "restart 5g"]);
     });
     it('should let only the config sync keep an AP that already runs at the STA channel and width', async() => {
       staChandef = {channel: 40, freq: 5200, width: 160, center1: 5250};
@@ -508,7 +516,383 @@ describe('Test Orange AP channel switch on STA authentication', function(){
     it('should leave the config to the end of a silence period', async() => {
       platform.apStateAutomata.bands["2.4g"].state = "STATE_AP_SILENCE";
       await platform._followSTAChannel();
-      expect(steps).to.eql(["widen"]);
+      expect(steps).to.eql(["widen", "restore"]);
+    });
+  });
+
+  describe('moving the AP back after an uplink attempt', function() {
+    const moved24 = {channel: 1, freq: 2412, width: 40, center1: 2422};
+    // a finished switch with its retries collected, fire(i) runs the i-th retry and waits for it
+    const finishCollecting = async (kept) => {
+      const timers = [];
+      const runs = [];
+      const restore = platform._restoreMovedAP.bind(platform);
+      platform._restoreMovedAP = (mode) => { const p = restore(mode); runs.push(p); return p; };
+      const origSetTimeout = global.setTimeout;
+      const collect = () => { global.setTimeout = (f, ms) => { timers.push({f, ms}); return 0; }; };
+      collect();
+      try {
+        await platform.onSwitchWifiFinished("wlan0", kept);
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      const fire = async (i) => {
+        collect();
+        try {
+          const n = runs.length;
+          timers[i].f();
+          if (runs.length > n)
+            await runs[runs.length - 1];
+          await new Promise(resolve => setImmediate(resolve));
+        } finally {
+          global.setTimeout = origSetTimeout;
+        }
+      };
+      return {timers, runs, fire};
+    };
+
+    it('should remember where the AP ran before the first switch only', async() => {
+      platform._switchedTo = 5200;
+      await auth(5200);
+      expect(platform._movedFromChandef).to.eql({"5g": {channel: 36, freq: 5180, width: 160, center1: 5250}});
+      platform._switchedTo = 5240;
+      await platform._switchAPChannel("5g", "wlan5g_a", 5240, {channel: 40, freq: 5200, width: 80, center1: 5210});
+      expect(platform._movedFromChandef["5g"].freq).to.equal(5180);
+    });
+    it('should not move the AP again for a retry of the same uplink within the backoff', async() => {
+      platform._switchedTo = 5200;
+      await auth(5200);
+      await auth(5240);
+      expect(stub.matching("chan_switch")).to.have.lengthOf(1);
+      expect(band("5g").attemptedSSIDs.get("uplink").count).to.equal(1);
+    });
+    it('should not remember a switch that was not done', async() => {
+      stub.outputFor("chan_switch", "FAIL");
+      await auth(5200);
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should move the AP of the other band back to its channel and width', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      platform._switchedTo = 2412;
+      platform._switchedWidth = 40;
+      staChandef = {channel: 149, freq: 5745, width: 80, center1: 5775};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      await platform._restoreMovedAP();
+      expect(stub.matching("chan_switch")).to.have.lengthOf(1);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2412 sec_channel_offset=1 center_freq1=2422 bandwidth=40 ht he");
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should leave the AP on the STA band to follow the STA, and drop where it ran outside a switch', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      staChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      expect(await platform._restoreMovedAP()).to.equal(false);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should keep where the AP ran on the STA band while a switch runs, and move it back once the switch reverts', async() => {
+      const ncm = require('../../core/network_config_mgr.js');
+      const origSwitching = ncm.isSwitchingWifi;
+      platform._movedFromChandef = {"2.4g": moved24};
+      staChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      ncm.isSwitchingWifi = () => true;
+      try {
+        await platform._restoreMovedAP();
+      } finally {
+        ncm.isSwitchingWifi = origSwitching;
+      }
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      // a test only switch is reverted: the STA left the band
+      staChandef = null;
+      platform._switchedTo = 2412;
+      platform._switchedWidth = 40;
+      const {fire} = await finishCollecting(false);
+      await fire(0);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2412 sec_channel_offset=1 center_freq1=2422 bandwidth=40 ht he");
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should drop where the AP ran on the STA band once a switch keeps its uplink', async() => {
+      platform._movedFromChandef = {"5g": {channel: 48, freq: 5240, width: 80, center1: 5210}};
+      staChandef = {channel: 149, freq: 5745, width: 80, center1: 5775};
+      apChandef = {channel: 149, freq: 5745, width: 80, center1: 5775};
+      await platform.onSwitchWifiFinished("wlan0", true);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should wait for the STA to leave the uplink a switch reverted before moving the AP of its band back', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      staChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(ms); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      expect(timers).to.eql([10000]);
+    });
+    it('should give up moving the AP back when the STA joins another channel of its band meanwhile', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      platform._switchedTo = 2412;
+      platform._switchedWidth = 40;
+      // the STA is off any channel when the restore starts, and on the target's 2.4G channel by the first attempt
+      let reads = 0;
+      const getChandef = platform._getChandef;
+      platform._getChandef = async (intf) => intf === "wlan0" ? (reads++ ? {channel: 6, freq: 2437, width: 20, center1: 2437} : null) : getChandef(intf);
+      expect(await platform._restoreMovedAP("reverted")).to.equal(true);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should keep where the AP ran when it comes back on the channel but not at its width', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      staChandef = {channel: 149, freq: 5745, width: 80, center1: 5775};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      platform._switchedTo = 2412;
+      expect(await platform._restoreMovedAP()).to.equal(true);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should not spend a retry while another switch runs', async() => {
+      const ncm = require('../../core/network_config_mgr.js');
+      const origSwitching = ncm.isSwitchingWifi;
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      stub.outputFor("chan_switch", "FAIL");
+      let restores = 0;
+      const restore = platform._restoreMovedAP.bind(platform);
+      platform._restoreMovedAP = (mode) => { restores++; return restore(mode); };
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        ncm.isSwitchingWifi = () => true;
+        timers[0]();
+        timers[1]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+        ncm.isSwitchingWifi = origSwitching;
+      }
+      // a reverted switch leaves the move back to its retries, both put off
+      expect(restores).to.equal(0);
+      expect(timers).to.have.lengthOf(3);
+    });
+    it('should not spend a retry while a config apply runs', async() => {
+      const origApplying = pl.isApplyInProgress;
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      let restores = 0;
+      const restore = platform._restoreMovedAP.bind(platform);
+      platform._restoreMovedAP = (mode) => { restores++; return restore(mode); };
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        pl.isApplyInProgress = () => true;
+        timers[0]();
+        timers[1]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+        pl.isApplyInProgress = origApplying;
+      }
+      // the apply may have moved the AP for its uplink, the retries are put off
+      expect(restores).to.equal(0);
+      expect(timers).to.have.lengthOf(3);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      expect(stub.calls.filter(c => c.includes("chan_switch"))).to.be.empty;
+    });
+    it('should drop the retries after a reverted switch once a config apply starts a new uplink', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      let restores = 0;
+      const restore = platform._restoreMovedAP.bind(platform);
+      platform._restoreMovedAP = (mode) => { restores++; return restore(mode); };
+      platform._switchAPChannelForUplink = async () => false;
+      platform._pinUplinkBSS = async () => {};
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        await platform.prepareWpaSupplicantStart("wlan0", [{ssid: "NewUplink", psk: "x"}]);
+        timers[0]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      // the new uplink's connection moves the AP back, a retry would switch the channel while the STA joins it
+      expect(restores).to.equal(0);
+      expect(timers).to.have.lengthOf(1);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      expect(stub.calls.filter(c => c.includes("chan_switch"))).to.be.empty;
+    });
+    it('should drop the retries after a reverted switch once a config apply restarts the STA with no new uplink', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      let restores = 0;
+      platform._restoreMovedAP = async () => { restores++; return false; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        await platform.prepareWpaSupplicantStart("wlan0", []);
+        timers[0]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      expect(restores).to.equal(0);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should keep the retries after a reverted switch through a wpa_supplicant start on another interface', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      let restores = 0;
+      platform._restoreMovedAP = async () => { restores++; return false; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        await platform.prepareWpaSupplicantStart("wlan1", [{ssid: "NewUplink", psk: "x"}]);
+        timers[0]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      expect(restores).to.equal(1);
+    });
+    it('should not hold off a new uplink from a config apply because a failed switch tried it', async() => {
+      platform._switchAPChannelForUplink = async () => false;
+      platform._pinUplinkBSS = async () => {};
+      platform.apStateAutomata.bands["2.4g"].attemptedSSIDs.set("TerryGold", {ts: Date.now(), count: 1});
+      await platform.prepareWpaSupplicantStart("wlan0", []);
+      // a restart of the same networks keeps the backoff
+      expect(platform.apStateAutomata.bands["2.4g"].attemptedSSIDs.size).to.equal(1);
+      await platform.prepareWpaSupplicantStart("wlan0", [{ssid: "TerryGold", psk: "x"}]);
+      expect(platform.apStateAutomata.bands["2.4g"].attemptedSSIDs.size).to.equal(0);
+    });
+    it('should still try after a reverted switch when an authentication records its move only afterwards', async() => {
+      const modes = [];
+      platform._restoreMovedAP = async (mode) => { modes.push([mode, Object.keys(platform._movedFromChandef)]); return false; };
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push(f); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        // the channel switch of an authentication that was still running completes
+        platform._movedFromChandef = {"2.4g": moved24};
+        timers[0]();
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      expect(timers).to.have.lengthOf(1);
+      expect(modes).to.eql([["reverted", ["2.4g"]]]);
+    });
+    it('should try again after a reverted switch while moving back is rejected, up to 3 times', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      stub.outputFor("chan_switch", "FAIL");
+      const runs = [];
+      const restore = platform._restoreMovedAP.bind(platform);
+      platform._restoreMovedAP = (mode) => { const p = restore(mode); runs.push(p); return p; };
+      const timers = [];
+      const origSetTimeout = global.setTimeout;
+      global.setTimeout = (f, ms) => { timers.push({f, ms}); return 0; };
+      try {
+        await platform.onSwitchWifiFinished("wlan0", false);
+        for (let i = 0; i < 10 && timers.length > i; i++) {
+          timers[i].f();
+          await runs[runs.length - 1];
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      } finally {
+        global.setTimeout = origSetTimeout;
+      }
+      expect(timers.map(t => t.ms)).to.eql([10000, 10000, 10000]);
+      expect(runs).to.have.lengthOf(3);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should keep the moves until the STA is on a channel', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      await platform._restoreMovedAP();
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should move the AP back on the first retry after a reverted switch, without waiting for the STA', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      platform._switchedTo = 2412;
+      platform._switchedWidth = 40;
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      await platform.onSwitchWifiFinished("wlan1", false);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      const {timers, fire} = await finishCollecting(false);
+      // the STA rejoining its previous uplink right away is not disturbed
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(timers.map(t => t.ms)).to.eql([10000]);
+      await fire(0);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2412 sec_channel_offset=1 center_freq1=2422 bandwidth=40 ht he");
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should not move the AP back while the STA joins after a reverted switch, and try again later', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      platform._switchedTo = 2412;
+      platform._switchedWidth = 40;
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      staChandef = {channel: 48, freq: 5240, width: 80, center1: 5210};
+      let wpaStates = ["AUTHENTICATING"];
+      stub.outputFor("-i wlan0 status", () => `wpa_state=${wpaStates.length > 1 ? wpaStates.shift() : wpaStates[0]}\n`);
+      const {timers, fire} = await finishCollecting(false);
+      await fire(0);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      // between two attempts of the STA when the move back starts, joining again by the channel switch
+      wpaStates = ["SCANNING", "AUTHENTICATING"];
+      await fire(1);
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      // joined
+      wpaStates = ["COMPLETED"];
+      await fire(2);
+      expect(timers.map(t => t.ms)).to.eql([10000, 10000, 10000]);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2412 sec_channel_offset=1 center_freq1=2422 bandwidth=40 ht he");
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should keep where the AP ran when moving it back is rejected or does not complete, to try again', async() => {
+      platform._movedFromChandef = {"2.4g": moved24};
+      staChandef = {channel: 149, freq: 5745, width: 80, center1: 5775};
+      apChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      stub.outputFor("chan_switch", "FAIL");
+      await platform._restoreMovedAP();
+      expect(stub.matching("chan_switch")).to.have.lengthOf(10);
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+      // accepted, but the AP stays where it is
+      stub.outputFor("chan_switch", "OK");
+      await platform._restoreMovedAP();
+      expect(platform._movedFromChandef).to.eql({"2.4g": moved24});
+    });
+    it('should bring an AP that a later attempt stops back to where it ran before it was moved', async() => {
+      platform._movedFromChandef = {"5g": {channel: 149, freq: 5745, width: 80, center1: 5775}};
+      await auth(5260);
+      expect(band("5g").state).to.equal("STATE_AP_SILENCE");
+      expect(platform._pausedChandef["5g"]).to.eql({channel: 149, freq: 5745, width: 80, center1: 5775});
+      expect(platform._movedFromChandef).to.eql({});
+    });
+    it('should not move the AP back to a channel that needs a CAC, nor while it is stopped or already there', async() => {
+      staChandef = {channel: 5, freq: 2432, width: 20, center1: 2432};
+      apChandef = {channel: 36, freq: 5180, width: 80, center1: 5210};
+      platform._movedFromChandef = {"5g": {channel: 52, freq: 5260, width: 80, center1: 5290}};
+      await platform._restoreMovedAP();
+      platform._movedFromChandef = {"5g": {channel: 36, freq: 5180, width: 80, center1: 5210}};
+      await platform._restoreMovedAP();
+      platform._movedFromChandef = {"5g": {channel: 149, freq: 5745, width: 80, center1: 5775}};
+      band("5g").state = "STATE_AP_SILENCE";
+      await platform._restoreMovedAP();
+      expect(stub.matching("chan_switch")).to.eql([]);
+      expect(platform._movedFromChandef).to.eql({});
     });
   });
 

@@ -72,6 +72,7 @@ describe('Test switchWifi early failure', function() {
         calls.push(`prepareSelectWifi ${ssid} ${bssid}`);
         return hooks.disconnected;
       },
+      onSwitchWifiFinished: async (intf, kept) => { calls.push(`onSwitchWifiFinished ${intf} ${kept}`); },
       needResetLinkBeforeSwitchWifi: () => false,
       setDFSScanState: async () => {},
     };
@@ -126,6 +127,17 @@ describe('Test switchWifi early failure', function() {
     hooks.completed = true;
     await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' });
     expect(getInterfaceArgs).to.eql([false]);
+    expect(calls.filter(c => c.startsWith('onSwitchWifiFinished'))).to.eql([]);
+  });
+
+  it('should tell the platform a successful test only switch did not keep its uplink once it is reverted', async () => {
+    hooks.list = '0\tOld\tany\t[CURRENT]\n1\tlab\tany\t\n';
+    hooks.onCommand = (cmd) => { if (cmd.endsWith('select_network 1')) hooks.completed = true; };
+    const result = await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' }, true);
+    expect(result).to.eql([]);
+    const restored = calls.map(c => c.endsWith(' -i wlan0 select_network 0')).lastIndexOf(true);
+    expect(restored).to.be.above(-1);
+    expect(calls.indexOf('onSwitchWifiFinished wlan0 false')).to.be.above(restored);
   });
 
   it('should fail right after a TEMP-DISABLED event for the selected network and restore', async () => {
@@ -154,6 +166,9 @@ describe('Test switchWifi early failure', function() {
       'reconfigure',
       'select_network 0',
     ]);
+    // the platform hears of the failure once the previous uplink is restored
+    const restored = calls.map(c => c.endsWith(' -i wlan0 select_network 0')).lastIndexOf(true);
+    expect(calls.indexOf('onSwitchWifiFinished wlan0 false')).to.be.above(restored);
   });
 
   it('should attach the monitor only after the old attempt is stopped', async () => {
@@ -350,12 +365,15 @@ describe('Test switchWifi early failure', function() {
     expect(order[0]).to.include('set_network 1 ssid');
     expect(order[1]).to.equal('prepareSelectWifi lab 20:6d:31:ef:b3:70');
     expect(order[2]).to.include('select_network 1');
+    expect(calls.filter(c => c.startsWith('onSwitchWifiFinished'))).to.eql(['onSwitchWifiFinished wlan0 true']);
   });
 
   it('should not prepare selecting for a rejected request', async () => {
     const result = await ncm.switchWifi('wlan0', 'lab', { bogus: '1' });
     expect(result[0]).to.include('bogus');
     expect(calls.filter(c => c.startsWith('prepareSelectWifi'))).to.eql([]);
+    // nothing was moved for it, the AP may serve another attempt
+    expect(calls.filter(c => c.startsWith('onSwitchWifiFinished'))).to.eql([]);
   });
 
   it('should restore the previous uplink when select_network fails after preparing disconnected it', async () => {
