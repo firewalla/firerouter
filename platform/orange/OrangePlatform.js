@@ -856,6 +856,11 @@ class OrangePlatform extends Platform {
           if (kept) {
             bssConfigs = kept;
             keptSTAChannel = true;
+          } else {
+            bssConfigs = await this._narrowToSTAChannel(band, bssConfigs).catch((err) => {
+              log.error(`Failed to narrow the AP to the STA on band ${band}`, err.message);
+              return null;
+            }) || bssConfigs;
           }
         }
         if (_.isEmpty(bssConfigs)) {
@@ -956,12 +961,8 @@ class OrangePlatform extends Platform {
   // the sections of a merged hostapd config without what sets the channel and width
   _withoutChannelKeys(lines) {
     const sections = this._hostapdSections(lines);
-    for (const section of Object.values(sections)) {
-      for (const key of HOSTAPD_CHANNEL_KEYS)
-        delete section[key];
-      if (section.hasOwnProperty("ht_capab"))
-        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "");
-    }
+    for (const section of Object.values(sections))
+      this._setSectionChannelKeys(section, {}, "");
     return sections;
   }
 
@@ -1040,22 +1041,34 @@ class OrangePlatform extends Platform {
     const runningChannel = Number(running[primary].channel) || 0;
     for (const header of Object.keys(sections)) {
       const section = sections[header];
-      let keys, ht40;
       const old = running[header] || running[primary];
-      if (runningChannel === live.channel) {
-        keys = _.pick(old, HOSTAPD_CHANNEL_KEYS);
-        ht40 = ((old.ht_capab || "").match(HT_WIDTH_FLAGS_RE) || []).join("");
-      } else {
-        const shortGI40 = /\[SHORT-GI-40\]/.test(`${section.ht_capab || ""}${old.ht_capab || ""}`);
-        ({keys, ht40} = this._chandefChannelKeys(band, live, section, shortGI40));
-      }
-      for (const key of HOSTAPD_CHANNEL_KEYS)
-        delete section[key];
-      Object.assign(section, keys);
-      if (section.hasOwnProperty("ht_capab"))
-        section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "") + ht40;
+      if (runningChannel === live.channel)
+        this._setSectionChannelKeys(section, _.pick(old, HOSTAPD_CHANNEL_KEYS), ((old.ht_capab || "").match(HT_WIDTH_FLAGS_RE) || []).join(""));
+      else
+        this._setSectionChandef(band, section, live, old.ht_capab);
     }
     log.info(`${LOG_TAG_STA_AP} hostapd config on band ${band} is on channel ${configured || "auto"} while the AP runs on channel ${live.channel}, keeping it`);
+    return this._hostapdLines(sections);
+  }
+
+  // replaces what sets the channel and width of a section
+  _setSectionChannelKeys(section, keys, ht40) {
+    for (const key of HOSTAPD_CHANNEL_KEYS)
+      delete section[key];
+    Object.assign(section, keys);
+    if (section.hasOwnProperty("ht_capab"))
+      section.ht_capab = section.ht_capab.replace(HT_WIDTH_FLAGS_RE, "") + ht40;
+  }
+
+  // puts a section on the chandef. oldHtCapab: the ht_capab of the config this replaces, for its short guard interval at 40 MHz
+  _setSectionChandef(band, section, chandef, oldHtCapab) {
+    const shortGI40 = /\[SHORT-GI-40\]/.test(`${section.ht_capab || ""}${oldHtCapab || ""}`);
+    const {keys, ht40} = this._chandefChannelKeys(band, chandef, section, shortGI40);
+    this._setSectionChannelKeys(section, keys, ht40);
+  }
+
+  // a merged hostapd config from its sections
+  _hostapdLines(sections) {
     const lines = [];
     for (const header of Object.keys(sections)) {
       lines.push(header);
@@ -1064,6 +1077,34 @@ class OrangePlatform extends Platform {
       lines.push("");
     }
     return lines;
+  }
+
+  // the STA shares the radio and its traffic stops during a CAC, which a range wider than the STA's needs after the AP was
+  // stopped: an AP configured wider than the STA on its channel takes the STA's width, as fwapc sets it. null if unchanged
+  async _narrowToSTAChannel(band, bssConfigs) {
+    if (band !== BAND_5G)
+      return null;
+    const sta = await this._getChandef(this.getWifiClientInterface());
+    if (!sta || sta.freq < 5000)
+      return null;
+    const sections = this._hostapdSections(bssConfigs);
+    const primary = Object.keys(sections).find(h => h.startsWith("interface="));
+    const configured = primary && this._sectionChandef(sections[primary]);
+    if (!configured || configured.channel !== sta.channel || configured.width <= sta.width)
+      return null;
+    for (const section of Object.values(sections))
+      this._setSectionChandef(band, section, sta);
+    log.info(`${LOG_TAG_STA_AP} ${configured.width} MHz AP on band ${band} is wider than the ${sta.width} MHz STA, narrowing it to the STA`);
+    return this._hostapdLines(sections);
+  }
+
+  // the channel and the 80 or 160 MHz width a 5G section sets, null for ACS or a narrower width
+  _sectionChandef(section) {
+    const channel = Number(section.channel) || 0;
+    const width = {"1": 80, "2": 160}[section.vht_oper_chwidth || section.he_oper_chwidth];
+    if (!channel || !width)
+      return null;
+    return {channel, width};
   }
 
   async _isAPRunningAt(bssConfigs, chandef) {
