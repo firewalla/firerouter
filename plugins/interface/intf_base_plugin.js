@@ -120,6 +120,11 @@ const ndppdConfDir = `${r.getUserConfigFolder()}/ndppd`;
 const mcproxyConfDir = `${r.getUserConfigFolder()}/mcproxy`;
 const dhcpcd6ConfDir = `${r.getUserConfigFolder()}/dhcpcd6`;
 
+// what a WAN check of the interface finds may differ after these: its link, uplink, address, DNS or presence changed
+const STATE_CHANGE_EVENTS = new Set([event.EVENT_IF_UP, event.EVENT_IF_DOWN, event.EVENT_WLAN_UP, event.EVENT_WLAN_DOWN,
+  event.EVENT_IP_CHANGE, event.EVENT_IP6_CHANGE, event.EVENT_DNS6_CHANGE, event.EVENT_IF_PRESENT, event.EVENT_IF_DISAPPEAR,
+  event.EVENT_WPA_CONNECTED, event.EVENT_WPA_DISCONNECTED]);
+
 class InterfaceBasePlugin extends Plugin {
 
   static async preparePlugin() {
@@ -1205,15 +1210,22 @@ class InterfaceBasePlugin extends Plugin {
     return lines;
   }
 
+  // dhclient statements of this interface besides the options it sends
+  _getDHClientExtraStatements() {
+    return [];
+  }
+
   async applyIpSettings() {
     if (this.networkConfig.dhcp) {
-      const dhcpOptions = this._getDHClientSendOptions();
+      const dhcpOptions = this._getDHClientSendOptions().concat(this._getDHClientExtraStatements());
       let dhclientConf = await fs.readFileAsync(`${r.getFireRouterHome()}/etc/dhclient.conf.template`, {encoding: "utf8"});
       dhclientConf=this._overrideNTPoverDHCP(dhclientConf);
       // a function, so $& or $$ in an option value is written as typed
       dhclientConf = dhclientConf.replace(/%ADDITIONAL_OPTIONS%/g, () => dhcpOptions.join("\n"));
       await fs.writeFileAsync(this._getDHClientConfigPath(), dhclientConf);
       await fs.writeFileAsync(this._getDHClientEnvPath(), this._getDHClientEnvContent());
+      // a lease announced from now on is the restarted client's
+      this._dhclientRestartTs = Date.now();
       await execFile("sudo", ["systemctl", "restart", `firerouter_dhclient@${this.name}`]).catch((err) => {
         this.fatal(`Failed to enable dhclient on interface ${this.name}: ${err.message}`);
       });
@@ -1897,6 +1909,8 @@ class InterfaceBasePlugin extends Plugin {
 
     // keep bluetooth up if status code is 3xx
     if(result.statusCode >= 300 && result.statusCode < 400) {
+      // whoever checked, a check of this interface that found no portal before no longer holds
+      this.noteStateChange();
       this.log.info(`looks like ${this.name} has captive on, sending bluetooth control message...`);
       await pclient.publishAsync(Message.MSG_FIRERESET_BLUETOOTH_CONTROL, "1").catch((err) => {});
       await this._onCaptivePortal(true);
@@ -2445,6 +2459,38 @@ class InterfaceBasePlugin extends Plugin {
       wanTestResult = this._wanStatus; // use a different name to differentiate from existing wanConnState
     }
     return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs, activeIntfs};
+  }
+
+  // counts the events after which a check of this interface, e.g. one that passed seconds ago, no longer holds; a check with
+  // failures is one of them. Those of the interfaces it is set up on, e.g. the link of a pppoe, arrive here too and count as well
+  propagateEvent(e) {
+    const payload = event.getEventPayload(e);
+    const eventType = event.getEventType(e);
+    if (STATE_CHANGE_EVENTS.has(eventType)
+      || eventType === event.EVENT_WAN_CONN_CHECK && !(payload && payload.active && _.isEmpty(payload.failures)))
+      this.noteStateChange();
+    // a check of a WAN taking a new uplink ends the hold of change notifications once the uplink is joined: a passed one once
+    // routing has taken the WAN, which releases it, or a few seconds later if routing has nothing to change; a failed one once
+    // the lease is there
+    if (eventType === event.EVENT_WAN_CONN_CHECK && payload && payload.intf === this.name && pl.isPublishHoldJoined(this.name)) {
+      if (payload.active)
+        pl.releasePublishesLater(this.name, 10000, "check passed, routing unchanged", () => {
+          const routing = pl.getPluginInstance("routing", "global");
+          return Boolean(routing && routing.isDefaultRoutingApplyPending && routing.isDefaultRoutingApplyPending());
+        });
+      else
+        // whether or not another WAN is ready, the WAN has no address yet
+        Promise.resolve(this.isAwaitingNewUplinkLease ? this.isAwaitingNewUplinkLease() : false).then((awaiting) => {
+          if (!awaiting)
+            return pl.releasePublishes(this.name, "check failed");
+        }).catch(() => {});
+    }
+    super.propagateEvent(e);
+  }
+
+  // also when a change is known before its event arrives, e.g. a lease whose event is delayed
+  noteStateChange() {
+    this.stateChangeCount = (this.stateChangeCount || 0) + 1;
   }
 
   onEvent(e) {

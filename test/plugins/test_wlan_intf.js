@@ -380,6 +380,34 @@ describe('Test wlan interface plugin', function() {
     });
   });
 
+  describe('lease of the uplink just joined', function() {
+    it('should count a lease only from the client restarted after the join', () => {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      plugin._awaitingLeaseSince = Date.now();
+      plugin._dhclientRestartTs = plugin._awaitingLeaseSince - 1000;
+      // the old client, before the restart
+      expect(plugin.onLeaseChanged()).to.equal(false);
+      expect(plugin._leaseTs).to.equal(undefined);
+      plugin._dhclientRestartTs = plugin._awaitingLeaseSince + 10;
+      // announced before that restart, though looked at after it
+      expect(plugin.onLeaseChanged(plugin._dhclientRestartTs - 1)).to.equal(false);
+      expect(plugin.onLeaseChanged(plugin._dhclientRestartTs + 1)).to.equal(true);
+      expect(plugin._leaseTs).to.be.a('number');
+      // no lease awaited, any lease counts
+      delete plugin._awaitingLeaseSince;
+      expect(plugin.onLeaseChanged()).to.equal(true);
+    });
+  });
+
+  describe('dhclient of a Wi-Fi WAN', function() {
+    it('should ask for a lease right away instead of first requesting the last address, on a WAN only', () => {
+      const wan = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
+      expect(wan._getDHClientExtraStatements()).to.eql(["reboot 0;"]);
+      const lan = stub.build(WLANInterfacePlugin, 'wlan1', {meta: {type: 'lan'}, enabled: true, ipv4: '192.0.2.1/24'});
+      expect(lan._getDHClientExtraStatements()).to.eql([]);
+    });
+  });
+
   describe('lease awaited after the STA connected', function() {
     const wan = () => {
       const plugin = stub.build(WLANInterfacePlugin, 'wlan0', {meta: {type: 'wan'}, enabled: true, dhcp: true});
@@ -420,6 +448,9 @@ describe('Test wlan interface plugin', function() {
         ? {getAllWANPlugins: () => [plugin, {name: "eth0", isReady: () => true}]} : origGetPluginInstance(category, name);
       try {
         expect(await plugin.isAwaitingLease()).to.equal(false);
+        // a check of this WAN itself still waits for it
+        plugin.carrierState = async () => "1";
+        expect(await plugin.isAwaitingNewUplinkLease()).to.equal(true);
       } finally {
         pl.getPluginInstance = origGetPluginInstance;
       }
@@ -430,10 +461,228 @@ describe('Test wlan interface plugin', function() {
       plugin._awaitingLeaseSince = Date.now();
       plugin.onIpChangeApplied();
       expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
+      // the client restarted for the new uplink
+      plugin._dhclientRestartTs = Date.now();
       plugin.onLeaseChanged();
       expect(plugin._awaitingLeaseSince).to.not.equal(undefined);
       plugin.onIpChangeApplied();
       expect(plugin._awaitingLeaseSince).to.equal(undefined);
+    });
+  });
+
+  describe('networks changed while wpa_supplicant runs', function() {
+    const Plugin = require('../../plugins/plugin.js');
+    const platform = require('../../platform/PlatformLoader.js').getPlatform();
+    const fs = require('fs');
+    const os = require('os');
+    const path = require('path');
+    const TG = {psk: "secret123", ssid: "HomeNet", priority: 0};
+    const SG = {ssid: "OfficeNet", key_mgmt: "WPA-EAP-SHA256", eap: "PEAP", identity: "user", password: "secret123", priority: 0};
+    const origPrepare = platform.prepareWpaSupplicantStart;
+    const origLock = pl.acquireApplyLock;
+    const origSchedule = pl.scheduleReapply;
+    const baseProto = Object.getPrototypeOf(WLANInterfacePlugin.prototype);
+    const origBaseApply = baseProto.apply;
+    let dir;
+    let prepared;
+    let locked;
+    let rebuilt;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "wlan-append-"));
+      prepared = [];
+      locked = [];
+      platform.prepareWpaSupplicantStart = async (intf, networks) => { prepared.push(networks.map(n => n.ssid)); };
+      pl.acquireApplyLock = (func) => { locked.push(func); return Promise.resolve(); };
+      pl.scheduleReapply = () => {};
+      // the full apply of the interface, recorded with the networks it is to prepare for
+      rebuilt = [];
+      baseProto.apply = async function() { rebuilt.push(["apply", (this._changedNetworks || []).map(n => n.ssid)]); };
+    });
+    afterEach(() => {
+      platform.prepareWpaSupplicantStart = origPrepare;
+      pl.acquireApplyLock = origLock;
+      pl.scheduleReapply = origSchedule;
+      baseProto.apply = origBaseApply;
+      for (const f of fs.readdirSync(dir))
+        fs.unlinkSync(path.join(dir, f));
+      fs.rmdirSync(dir);
+    });
+    const config = (networks, extra = {}) => Object.assign({meta: {type: 'wan', uuid: 'u'}, enabled: true, dhcp: true,
+      wpaSupplicant: {networks}}, extra);
+    // the plugin applied with networks, its config file in dir with one block per network as writeConfigFile writes it
+    function applied(networks) {
+      const plugin = stub.build(WLANInterfacePlugin, 'wlan0', config(networks));
+      plugin._getWpaSupplicantConfigPath = () => path.join(dir, "wlan0.conf");
+      plugin.flush = async () => { rebuilt.push(["flush"]); };
+      plugin.writeConfigFile = async () => {
+        const blocks = plugin.networkConfig.wpaSupplicant.networks.map(n =>
+          `network={\n\tssid="${n.ssid}"\n\tpriority=0\n}\n`);
+        fs.writeFileSync(plugin._getWpaSupplicantConfigPath(), ["ctrl_interface=DIR=/tmp"].concat(blocks).join("\n"));
+      };
+      return plugin;
+    }
+    // what the loader does with a changed config, up to the apply
+    async function loaderApply(plugin, next) {
+      plugin.propagateConfigChanged(plugin.getConfigChangeType(next));
+      const flushed = plugin.isReapplyNeeded() && plugin.isFlushNeeded(next);
+      await plugin.configure(next);
+      if (plugin.isReapplyNeeded() && !flushed)
+        await plugin.apply();
+      plugin.propagateConfigChanged(Plugin.CHANGE_NONE);
+      return flushed;
+    }
+    function wpa(state, ids) {
+      stub.outputFor('-i wlan0 status', `wpa_state=${state}\n`);
+      stub.outputFor('list_networks', ["network id / ssid / bssid / flags"].concat(ids.map(id => `${id}\tx\tany\t`)).join("\n"));
+      stub.outputFor('add_network', String(ids.length));
+      stub.outputFor('set_network', "OK");
+      stub.outputFor('enable_network', "OK");
+      stub.outputFor('reconfigure', "OK");
+    }
+
+    it('takes a change of its networks as a change of its own, anything else as a full one', () => {
+      const plugin = applied([TG]);
+      // appended, reordered, removed, edited
+      expect(plugin.getConfigChangeType(config([TG, SG]))).to.equal(Plugin.CHANGE_SELF);
+      expect(plugin.getConfigChangeType(config([SG]))).to.equal(Plugin.CHANGE_SELF);
+      expect(plugin.getConfigChangeType(config([]))).to.equal(Plugin.CHANGE_SELF);
+      expect(plugin.getConfigChangeType(config([Object.assign({}, TG, {psk: "other"})]))).to.equal(Plugin.CHANGE_SELF);
+      const two = applied([TG, SG]);
+      expect(two.getConfigChangeType(config([SG, TG]))).to.equal(Plugin.CHANGE_SELF);
+      // anything besides the networks
+      expect(plugin.getConfigChangeType(config([TG, SG], {mtu: 1400}))).to.equal(Plugin.CHANGE_FULL);
+      expect(plugin.getConfigChangeType(Object.assign(config([TG]), {wpaSupplicant: {networks: [TG], bgscan: "simple"}}))).to.equal(Plugin.CHANGE_FULL);
+      expect(plugin.getConfigChangeType(config([TG], {enabled: false}))).to.equal(Plugin.CHANGE_FULL);
+      const lanConfig = (networks) => Object.assign(config(networks), {meta: {type: 'lan'}, dhcp: false});
+      const lan = stub.build(WLANInterfacePlugin, 'wlan0', lanConfig([TG]));
+      expect(lan.getConfigChangeType(lanConfig([TG, SG]))).to.not.equal(Plugin.CHANGE_SELF);
+    });
+
+    it('does not pass a change of its own to what is set up on top of it', () => {
+      const plugin = applied([TG]);
+      const routing = {propagateConfigChanged: () => { throw new Error("propagated"); }};
+      plugin.changeSubscribers.push(routing);
+      plugin.propagateConfigChanged(Plugin.CHANGE_SELF);
+      expect(plugin.isReapplyNeeded()).to.equal(true);
+    });
+
+    it('adds the appended networks to the running wpa_supplicant without a flush', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [0]);
+      const flushed = await loaderApply(plugin, config([TG, SG]));
+      expect(flushed).to.equal(false);
+      expect(stub.matching('add_network').length).to.equal(1);
+      expect(stub.matching('set_network 1 ssid "OfficeNet"').length).to.equal(1);
+      expect(stub.matching('enable_network 1').length).to.equal(1);
+      expect(stub.matching('systemctl').length).to.equal(0);
+      expect(locked).to.have.lengthOf(0);
+      expect(rebuilt).to.deep.equal([]);
+      expect(plugin.takeUplinkChange()).to.equal(false);
+      // connected, the switch the app sends next prepares the AP and the hold
+      expect(prepared).to.deep.equal([]);
+      expect(fs.readFileSync(path.join(dir, "wlan0.conf"), "utf8")).to.include('ssid="OfficeNet"');
+    });
+
+    it('prepares the platform first while not connected, as wpa_supplicant joins the network right away', async() => {
+      const plugin = applied([TG]);
+      wpa("SCANNING", [0]);
+      await loaderApply(plugin, config([TG, SG]));
+      expect(prepared).to.deep.equal([["OfficeNet"]]);
+      expect(stub.matching('enable_network 1').length).to.equal(1);
+    });
+
+    it('has wpa_supplicant read the list again for any change but an append its ids follow, without a flush', async() => {
+      // removed, reordered, edited, and appended while the ids do not follow the list, e.g. after a switch added a network
+      for (const [from, to, ids, changed] of [[[TG, SG], [SG], [0, 1], []], [[TG, SG], [SG, TG], [0, 1], []],
+        [[TG], [Object.assign({}, TG, {psk: "other"})], [0], ["HomeNet"]], [[TG], [TG, SG], [2], ["OfficeNet"]],
+        [[TG], [TG, SG], [0, 1], ["OfficeNet"]]]) {
+        stub.reset();
+        locked.length = 0;
+        rebuilt.length = 0;
+        prepared.length = 0;
+        const plugin = applied(from);
+        const marked = [];
+        plugin.changeSubscribers.push({propagateConfigChanged: (changeType) => marked.push(changeType)});
+        wpa("COMPLETED", ids);
+        const flushed = await loaderApply(plugin, config(to));
+        const label = JSON.stringify([to.map(n => n.ssid), ids]);
+        expect(flushed, label).to.equal(false);
+        expect(stub.matching('reconfigure').length, label).to.equal(1);
+        expect(stub.matching('add_network').length, label).to.equal(0);
+        expect(rebuilt, label).to.deep.equal([]);
+        expect(marked, label).to.deep.equal([]);
+        expect(locked, label).to.have.lengthOf(0);
+        // it joins by the new list right away, as at a start
+        expect(prepared, label).to.deep.equal([changed]);
+        const file = fs.readFileSync(path.join(dir, "wlan0.conf"), "utf8");
+        expect(file.indexOf('ssid="OfficeNet"') !== -1, label).to.equal(to.some(n => n.ssid === "OfficeNet"));
+      }
+    });
+
+    it('rebuilds itself in the same apply when wpa_supplicant is not running or refuses to read the list again', async() => {
+      for (const [state, reconfigure] of [[null, "OK"], ["COMPLETED", "FAIL"]]) {
+        stub.reset();
+        locked.length = 0;
+        rebuilt.length = 0;
+        const plugin = applied([TG]);
+        const marked = [];
+        plugin.changeSubscribers.push({propagateConfigChanged: (changeType) => marked.push(changeType)});
+        if (state)
+          wpa(state, [0]);
+        stub.outputFor('reconfigure', reconfigure);
+        await loaderApply(plugin, config([SG]));
+        expect(stub.matching('add_network').length).to.equal(0);
+        // done before the save returns, so the switch that follows finds wpa_supplicant on the new list
+        expect(rebuilt).to.deep.equal([["flush"], ["apply", ["OfficeNet"]]]);
+        // what is set up on top of it only after this reapply, and the interface itself not again
+        expect(marked).to.deep.equal([]);
+        expect(locked).to.have.lengthOf(1);
+        await locked[0]();
+        expect(marked).to.deep.equal([Plugin.CHANGE_FULL]);
+        expect(plugin.isReapplyNeeded()).to.equal(false);
+        // left for the routing apply of the rebuild
+        expect(plugin.takeUplinkChange()).to.equal(true);
+      }
+    });
+
+    it('rebuilds itself in the same apply when wpa_supplicant refuses a setting', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [0]);
+      stub.outputFor('set_network', "FAIL");
+      await loaderApply(plugin, config([TG, SG]));
+      expect(rebuilt).to.deep.equal([["flush"], ["apply", ["OfficeNet"]]]);
+      expect(locked).to.have.lengthOf(1);
+    });
+
+    it('keeps the network values out of the log when wpa_cli fails on a setting', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [0]);
+      const errors = [];
+      plugin.log = Object.assign(Object.create(plugin.log), {error: (...args) => errors.push(args.join(" "))});
+      const origExec = WLANInterfacePlugin.execWpaCli;
+      // as a failed run reports itself: the command line in the message, the exit status in code
+      WLANInterfacePlugin.execWpaCli = async (ifname, ctrlDir, args) => {
+        if (args[0] === "set_network")
+          throw Object.assign(new Error(`Command failed: wpa_cli ${args.join(" ")}`), {code: 255});
+        return origExec(ifname, ctrlDir, args);
+      };
+      try {
+        await loaderApply(plugin, config([TG, SG]));
+      } finally {
+        WLANInterfacePlugin.execWpaCli = origExec;
+      }
+      expect(errors.join("\n")).to.include("Failed to set ssid of network 1 on wlan0, wpa_cli exited with 255");
+      expect(errors.join("\n")).to.not.include("OfficeNet");
+      expect(rebuilt).to.deep.equal([["flush"], ["apply", ["OfficeNet"]]]);
+    });
+
+    it('takes the full change when one is pending besides the append', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [0]);
+      plugin.propagateConfigChanged(Plugin.CHANGE_FULL);
+      const flushed = await loaderApply(plugin, config([TG, SG]));
+      expect(flushed).to.equal(true);
+      expect(stub.matching('add_network').length).to.equal(0);
     });
   });
 });

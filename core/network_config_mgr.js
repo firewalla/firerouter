@@ -47,6 +47,18 @@ const WLAN_SCAN_MIN_INTERVAL_STA_CONNECTED = 60000;
 const WLAN_SCAN_NO_SCAN_AFTER_STA_CONNECTED = 120000;
 const WLAN_SCAN_MAX_AGE_STA_JUST_CONNECTED = 300000;
 
+// the app checks a WAN live again right after it passed, before it finishes the setup of a WAN
+const LIVE_PASS_REUSE_MAX_AGE = 10000;
+// how long a check waits for the lease of the uplink a Wi-Fi WAN just joined
+const LEASE_WAIT_FOR_CHECK = 20000;
+
+// no failure, and the http check got the expected page: no captive portal, whose login the app may be waiting for
+function isCleanPass(result) {
+  const http = result && result.http;
+  return Boolean(result && result.active && _.isEmpty(result.failures) && http && http.statusCode === http.expectedCode
+    && !http.redirectURL && !http.contentMismatch);
+}
+
 // TEMP-DISABLED reasons that mean the credentials were rejected, wpa_supplicant's retry won't help
 const EARLY_FAIL_REASONS = new Set(['WRONG_KEY', 'AUTH_FAILED']);
 
@@ -105,6 +117,9 @@ class NetworkConfigManager {
   constructor() {
     if(instance === null) {
       this.wanTestResult = {};
+      this._livePass = {};
+      this._otherChecks = {};
+      this._runningChecks = {};
       instance = this;
     }
 
@@ -153,6 +168,7 @@ class NetworkConfigManager {
   }
 
   async switchWifi(intf, ssid, params = {}, testOnly = false) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
     return new Promise((resolve, reject) => {
       lock.acquire(LOCK_SWITCH_WIFI, async (done) => {
         let checkTask = null;
@@ -168,9 +184,13 @@ class NetworkConfigManager {
             monitor.quit();
           if (cleanup)
             await cleanup();
+          // back on the previous uplink, nothing to wait for
+          if (heldBySwitch && !_.isEmpty(errors))
+            await pluginLoader.releasePublishes(intf, "switch failed").catch(() => {});
           done(null, errors);
         };
         let undoDisable = null;
+        let heldBySwitch = false;
         try {
           // only the config is needed, the state of the interface takes many commands while a config apply keeps the box busy
           const iface = await ns.getInterface(intf, false);
@@ -195,12 +215,7 @@ class NetworkConfigManager {
           const wpaCliPath = await platform.getWpaCliBinPath();
           const socketDir = `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`;
           const wpaCli = (...args) => execFile("sudo", [wpaCliPath, "-p", socketDir, "-i", intf, ...args]);
-          // wpa_cli exits 0 when wpa_supplicant replies FAIL
-          const wpaCliOK = (...args) => wpaCli(...args).then((result) => {
-            const reply = result.stdout.trim();
-            if (reply !== "OK")
-              throw new Error(reply || `no reply to ${args[0]}`);
-          });
+          const wpaCliOK = (...args) => wpaCli(...args).then((result) => util.expectWpaCliOK(result, args));
           const isWPAComplate = async () => {
             return await exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} status | grep wpa_state`).then(result => result.stdout.trim().endsWith("=COMPLETED")).catch((err) => false);
           };
@@ -242,6 +257,10 @@ class NetworkConfigManager {
               });
             return;
           }
+          // a real switch: what firewalla reloads for it waits until the WAN is up on the new uplink
+          // a hold the config apply started stays with it if the switch fails
+          if (!testOnly)
+            heldBySwitch = pluginLoader.holdPublishes(intf, `switch to ${ssid}`);
           await platform.prepareSwitchWifi();
           await resetLinkIfNeeded();
           let selectedNetwork = networks.find(n => n.ssid === ssid || n.ssidHex === ssidHex); // in case of non-ascii characters, need to compare with hex string
@@ -385,7 +404,18 @@ class NetworkConfigManager {
     });
   }
 
-  async checkWanConnectivity(iface, options = {pingTestCount: 1}) {
+  // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before fails
+  // and the app checks again a round later. Until the deadline, the check then goes on as before
+  // ofNewUplink: wait whether or not another WAN is ready
+  async _awaitLease(intfPlugin, deadline, ofNewUplink = false) {
+    const awaiting = () => ofNewUplink && intfPlugin.isAwaitingNewUplinkLease ? intfPlugin.isAwaitingNewUplinkLease()
+      : intfPlugin.isAwaitingLease ? intfPlugin.isAwaitingLease() : false;
+    while (intfPlugin && Date.now() < deadline && await Promise.resolve(awaiting()).catch(() => false))
+      await util.delay(1000);
+  }
+
+  // leaseDeadline: until when to wait for the lease, e.g. of a caller that waited for it already
+  async checkWanConnectivity(iface, options = {pingTestCount: 1}, leaseDeadline = Date.now() + LEASE_WAIT_FOR_CHECK) {
     const pluginLoader = require('../plugins/plugin_loader.js');
     const intfPlugin = pluginLoader.getPluginInstance("interface", iface);
     if (!intfPlugin)
@@ -393,10 +423,7 @@ class NetworkConfigManager {
     if (!intfPlugin.isWAN())
       throw new Error(`Interface ${iface} is not a WAN interface`);
 
-    // a Wi-Fi WAN that just joined an uplink has no usable address, DNS or routes until its lease is applied, a check before
-    // fails and the app checks again a round later. Up to 20s, the check then goes on as before
-    for (let i = 0; i < 20 && intfPlugin.isAwaitingLease && await intfPlugin.isAwaitingLease().catch(() => false); i++)
-      await util.delay(1000);
+    await this._awaitLease(intfPlugin, leaseDeadline);
 
     let result = {};
 
@@ -434,12 +461,19 @@ class NetworkConfigManager {
     result.ts = Math.floor(new Date() / 1000);
 
     this.wanTestResult[iface] = result.ts;
+    // whoever asked, a pass from before is not taken again after a check with another result, e.g. a captive portal
+    if (!isCleanPass(result))
+      this._otherChecks[iface] = (this._otherChecks[iface] || 0) + 1;
 
     if (result.active) {
       // if the wan is active after live check, immediately set the wan connectivity status to true on this wan to speed up the status update
       // propagate it like WanConnCheckSensor does, so the routing plugin can select this wan now instead of after the next periodic check
       const event = require('./event.js');
       intfPlugin.propagateEvent(event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: iface, active: true, forceState: true, failures: []}));
+    } else if (pluginLoader.isPublishHoldJoined(iface)
+      && !(intfPlugin.isAwaitingNewUplinkLease && await intfPlugin.isAwaitingNewUplinkLease().catch(() => false))) {
+      // no event for a failed manual check, it ends a hold of the WAN on its new uplink itself, once the lease is there
+      await pluginLoader.releasePublishes(iface, "check failed").catch(() => {});
     }
 
     return result;
@@ -462,7 +496,62 @@ class NetworkConfigManager {
     if (intfPlugin.isReady() || _.isEmpty(await intfPlugin.getIPv4Addresses().catch(() => null)))
       return;
     log.info(`Checking the WAN connectivity of ${intf} after it switched uplink`);
-    await this.checkWanConnectivity(intf);
+    await this._liveCheckWan(intf);
+  }
+
+  // a live check of a WAN that passed seconds ago without a captive portal is taken again while nothing of the WAN changed
+  // since: its config, no event of its link, uplink, address or DNS, no check with another result, and it is still ready.
+  // A caller joins a check of the WAN that is running already: the app's check runs while the one after an uplink switch does,
+  // and the http check of the second one would be skipped and fall back to other sites
+  async _liveCheckWan(name) {
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const intfPlugin = pluginLoader.getPluginInstance("interface", name);
+    // a reapply configures every instance again with an equal copy of its config. The addresses, as a lease that expires or
+    // fails raises no event
+    // the counters read after the lookup, a change meanwhile is in them
+    const state = async () => {
+      if (!intfPlugin)
+        return null;
+      const ip4s = await intfPlugin.getIPv4Addresses().catch(() => null);
+      return _.cloneDeep([intfPlugin.networkConfig, intfPlugin.stateChangeCount, this._otherChecks[name], ip4s]);
+    };
+    // the lease of a new uplink first: a check that started before it would not be joined by one after it, e.g. the app's check
+    // and the one after an uplink switch, whose http checks of the same page would collide. Also while another WAN is ready, as
+    // the one after the switch waits for it then too. The check takes the same deadline
+    const leaseDeadline = Date.now() + LEASE_WAIT_FOR_CHECK;
+    await this._awaitLease(intfPlugin, leaseDeadline, true);
+    const last = this._livePass[name];
+    const age = last && this._now() - last.ts;
+    // the same instance, not one the WAN was created again as
+    if (last && last.plugin === intfPlugin && age >= 0 && age < LIVE_PASS_REUSE_MAX_AGE && intfPlugin && intfPlugin.isReady()
+      && _.isEqual(await state(), last.state)) {
+      log.info(`Taking the live check of ${name} that passed ${age}ms ago`);
+      return _.cloneDeep(last.result);
+    }
+    delete this._livePass[name];
+    const before = await state();
+    const running = this._runningChecks[name];
+    if (running && running.plugin === intfPlugin && _.isEqual(running.state, before)) {
+      log.info(`Joining the running live check of ${name}`);
+      return _.cloneDeep(await running.promise);
+    }
+    const check = {plugin: intfPlugin, state: before, promise: this.checkWanConnectivity(name, {pingTestCount: 1}, leaseDeadline)};
+    this._runningChecks[name] = check;
+    let result;
+    try {
+      result = await check.promise;
+    } finally {
+      if (this._runningChecks[name] === check)
+        delete this._runningChecks[name];
+    }
+    if (isCleanPass(result) && intfPlugin && _.isEqual(await state(), before))
+      this._livePass[name] = {plugin: intfPlugin, ts: this._now(), state: before, result: _.cloneDeep(result)};
+    return result;
+  }
+
+  // a monotonic clock, unlike Date.now() not moved by a clock correction
+  _now() {
+    return Number(process.hrtime.bigint() / 1000000n);
   }
 
   getWanTestResult() {
@@ -489,8 +578,7 @@ class NetworkConfigManager {
 
       for(const name in wans) {
         let checkFunc = async () => {
-          const result = await this.checkWanConnectivity(name);
-          results[name] = result;
+          results[name] = await this._liveCheckWan(name);
         };
         promises.push(checkFunc());
       }
@@ -599,13 +687,7 @@ class NetworkConfigManager {
 
     if (wlan) results.push(wlan)
 
-    const selfWlanMacs = []
-    const config = await this.getActiveConfig()
-    const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
-    for (const intf of hostapdIntf) {
-      const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
-      selfWlanMacs.push(buffer.toString().trim().toUpperCase())
-    }
+    const selfWlanMacs = await this._getSelfWlanMacs()
     await platform.setDFSScanState(false);
 
     return _.sortBy(results.filter(r => !selfWlanMacs.includes(r.mac)), 'channel')
@@ -635,6 +717,14 @@ class NetworkConfigManager {
       }
     }
     const apScanInterface = platform.getAPScanInterface();
+    if (!waitForScan) {
+      const searching = await this._getSearchingStaWlans(apScanInterface).catch((err) => {
+        log.warn('Failed to read the scan results of the Wi-Fi client', err.message);
+        return null;
+      });
+      if (searching)
+        return searching;
+    }
     const intfPlugin = pluginLoader.getPluginInstance('interface', apScanInterface);
     if (!intfPlugin) {
       log.warn(`AP scan interface ${apScanInterface} is not found in network config`);
@@ -713,25 +803,11 @@ class NetworkConfigManager {
                 break
               }
 
-              const split = line.split('\t');
-              if (split.length < 4) { 
+              const wlan = this._parseBssLine(line)
+              if (!wlan) {
                 log.verbose('ignoring line', line)
                 break
               }
-
-              const mac = split.shift().toUpperCase()
-              const freq = parseInt(split.shift())
-              const signal = parseInt(split.shift())
-              const flags = split.shift().split(/[\[\]]/).filter(Boolean)
-
-              const wlan = { mac, freq, signal, flags }
-
-              wlan.ssid = util.parseEscapedString(split.shift())
-              const testSet = new Set(wlan.ssid)
-              if (testSet.size == 1 && testSet.values().next().value == '\x00') {
-                wlan.ssid = ""
-              }
-
               results.push(wlan)
 
               break
@@ -771,13 +847,7 @@ class NetworkConfigManager {
         }
       })
 
-      const selfWlanMacs = []
-      const config = await this.getActiveConfig()
-      const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
-      for (const intf of hostapdIntf) {
-        const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
-        selfWlanMacs.push(buffer.toString().trim().toUpperCase())
-      }
+      const selfWlanMacs = await this._getSelfWlanMacs()
 
       return await new Promise((resolve, reject) => {
         deferred.promise.then(() => {
@@ -798,6 +868,58 @@ class NetworkConfigManager {
         WLANInterfacePlugin.releaseAPScanInterface();
       }
     }
+  }
+
+  // a Wi-Fi client searching for its network scans all channels every few seconds on the radio the AP scan interface shares,
+  // which then has its scans refused and nothing to return for a minute. The client's own results are as fresh, null if it
+  // has none or is not searching
+  async _getSearchingStaWlans(apScanInterface) {
+    const staIntf = platform.getWifiClientInterface();
+    if (!staIntf || staIntf === apScanInterface)
+      return null;
+    const pluginLoader = require('../plugins/plugin_loader.js');
+    const WLANInterfacePlugin = require('../plugins/interface/wlan_intf_plugin');
+    const staPlugin = pluginLoader.getPluginInstance('interface', staIntf);
+    if (!staPlugin || _.get(await staPlugin.getWpaStatus().catch(() => null), "wpa_state") !== "SCANNING")
+      return null;
+    const result = await WLANInterfacePlugin.execWpaCli(staIntf, `${r.getRuntimeFolder()}/wpa_supplicant/${staIntf}`, [platform.getWpaCliScanResultCommand()]);
+    const selfWlanMacs = await this._getSelfWlanMacs();
+    const wlans = result.stdout.split('\n').slice(1).map(line => this._parseBssLine(line)).filter(wlan => wlan && !selfWlanMacs.includes(wlan.mac));
+    if (_.isEmpty(wlans))
+      return null;
+    log.info(`${staIntf} is searching for its network, returning the ${wlans.length} SSIDs of its scans`);
+    this.lastWlanScan = {ts: Date.now(), wlans};
+    return wlans;
+  }
+
+  // a row of scan_result or all_bss: bssid, frequency, signal level, flags and ssid separated by tabs, null for anything else
+  _parseBssLine(line) {
+    const split = line.split('\t');
+    if (split.length < 4)
+      return null;
+    const mac = split.shift().toUpperCase()
+    const freq = parseInt(split.shift())
+    const signal = parseInt(split.shift())
+    const flags = split.shift().split(/[\[\]]/).filter(Boolean)
+    const wlan = { mac, freq, signal, flags }
+    wlan.ssid = util.parseEscapedString(split.shift())
+    const testSet = new Set(wlan.ssid)
+    if (testSet.size == 1 && testSet.values().next().value == '\x00') {
+      wlan.ssid = ""
+    }
+    return wlan
+  }
+
+  // MAC addresses of the box's own APs, left out of scan results
+  async _getSelfWlanMacs() {
+    const selfWlanMacs = []
+    const config = await this.getActiveConfig()
+    const hostapdIntf = _.isObject(config.hostapd) ? Object.keys(config.hostapd) : []
+    for (const intf of hostapdIntf) {
+      const buffer = await fsp.readFile(r.getInterfaceSysFSDirectory(intf) + '/address')
+      selfWlanMacs.push(buffer.toString().trim().toUpperCase())
+    }
+    return selfWlanMacs
   }
 
   // the most recent non-empty result of getWlansViaWpaSupplicant, null if older than maxAge milliseconds
