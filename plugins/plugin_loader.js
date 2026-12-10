@@ -128,9 +128,79 @@ function _isConfigEqual(c1, c2) {
   return _.isEqual(c1Copy, c2Copy);
 }
 
+// firewalla reloads its whole network setup on each of these, a Wi-Fi WAN taking a new uplink would have it reload several
+// times while the WAN is checked. Held per WAN from the start of the change until routing takes the WAN or its check fails,
+// PUBLISH_HOLD_MAX at most, then sent once
+const PUBLISH_HOLD_MAX = 45000;
+const publishHolds = {};
+// flags a hold kept are pending after it ended, until they are published
+let releasedHeldFlags = false;
+
+// joined: the WAN has joined its new uplink, a failed check from before that ends nothing. Held again, e.g. once the uplink is
+// joined after a switch, it keeps the deadline of the first hold. True if this call started the hold
+function holdPublishes(intf, reason, joined = false) {
+  const prev = publishHolds[intf];
+  if (prev) {
+    // a release armed by a passed check of an earlier association does not hold for this one
+    if (joined && prev.late) {
+      clearTimeout(prev.timer);
+      prev.late = false;
+      prev.timer = setTimeout(() => releasePublishes(intf, "timeout"), Math.max(0, prev.deadline - Date.now()));
+    }
+    prev.joined = prev.joined || joined;
+    return false;
+  }
+  log.info(`Holding change notifications to firewalla while ${intf} takes a new uplink (${reason})`);
+  const since = Date.now();
+  publishHolds[intf] = {since, deadline: since + PUBLISH_HOLD_MAX, joined,
+    timer: setTimeout(() => releasePublishes(intf, "timeout"), PUBLISH_HOLD_MAX)};
+  return true;
+}
+
+function isPublishHoldJoined(intf) {
+  return Boolean(publishHolds[intf] && publishHolds[intf].joined);
+}
+
+async function releasePublishes(intf, reason) {
+  const hold = publishHolds[intf];
+  if (!hold)
+    return;
+  clearTimeout(hold.timer);
+  delete publishHolds[intf];
+  log.info(`Releasing change notifications to firewalla held for ${intf} ${Date.now() - hold.since}ms (${reason})`);
+  if (CHANGE_FLAGS & (FLAG_CHANGE | FLAG_IFACE_CHANGE))
+    releasedHeldFlags = true;
+  // a reapply about to run, e.g. on wan_switched, sends them at its end, together with its own
+  if (!isPublishHeld() && !isApplyInProgress() && !isReapplyPending())
+    await publishChangeFlags();
+}
+
+// ms later, unless waitMore() then, e.g. routing about to take the WAN, which releases it itself. Not after the deadline
+function releasePublishesLater(intf, ms, reason, waitMore = () => false) {
+  const hold = publishHolds[intf];
+  if (!hold || hold.late)
+    return;
+  hold.late = true;
+  clearTimeout(hold.timer);
+  const fire = () => {
+    if (publishHolds[intf] !== hold)
+      return;
+    if (Date.now() < hold.deadline && waitMore()) {
+      hold.timer = setTimeout(fire, Math.min(1000, hold.deadline - Date.now()));
+      return;
+    }
+    releasePublishes(intf, Date.now() < hold.deadline ? reason : "timeout").catch(() => {});
+  };
+  hold.timer = setTimeout(fire, Math.max(0, Math.min(ms, hold.deadline - Date.now())));
+}
+
+function isPublishHeld() {
+  return !_.isEmpty(publishHolds);
+}
+
 async function publishChangeApplied() {
   // publish to redis db used by Firewalla
-  if (!isApplyInProgress())
+  if (!isApplyInProgress() && !isPublishHeld())
     await fwpclient.publishAsync(Message.MSG_FR_CHANGE_APPLIED, "");
   else
     CHANGE_FLAGS |= FLAG_CHANGE;
@@ -138,7 +208,7 @@ async function publishChangeApplied() {
 
 async function publishIfaceChangeApplied() {
   // publish to redis db used by Firewalla
-  if (!isApplyInProgress())
+  if (!isApplyInProgress() && !isPublishHeld())
     await fwpclient.publishAsync(Message.MSG_FR_IFACE_CHANGE_APPLIED, "");
   else
     CHANGE_FLAGS |= FLAG_IFACE_CHANGE;
@@ -219,6 +289,16 @@ async function applyInstance(instance, pluginConf, errors) {
 
 // to be called after applyInProgress is cleared, so that the publish functions send to redis immediately
 async function publishChangeFlags() {
+  // the reload ones are kept for the release of the hold, the APC one is not held. Those a hold kept are sent once no queued reapply
+  // is left, which sends them with its own
+  if (isPublishHeld() || (releasedHeldFlags && isReapplyPending())) {
+    if (CHANGE_FLAGS & FLAG_APC_CHANGE) {
+      CHANGE_FLAGS &= ~FLAG_APC_CHANGE;
+      await publishAPCChangeApplied();
+    }
+    return;
+  }
+  releasedHeldFlags = false;
   if (CHANGE_FLAGS & FLAG_CHANGE)
     await publishChangeApplied();
   if (CHANGE_FLAGS & FLAG_IFACE_CHANGE)
@@ -455,10 +535,24 @@ async function reapplyInstances(category, configs) {
   });
 }
 
+// a reapply asked for has not completed yet, scheduled or queued behind the apply lock
+let reapplyRequested = 0;
+let reapplyCompleted = 0;
+function isReapplyPending() {
+  return reapplyCompleted < reapplyRequested;
+}
+
 function scheduleReapply() {
+  reapplyRequested++;
   if (!scheduledReapplyTask) {
     scheduledReapplyTask = setTimeout(() => {
-      reapply(null, false);
+      const upTo = reapplyRequested;
+      reapply(null, false).finally(async () => {
+        reapplyCompleted = Math.max(reapplyCompleted, upTo);
+        // its own publish skipped the held ones while it was pending, a hold that ended meanwhile is sent now
+        if (!isPublishHeld() && !isApplyInProgress() && !isReapplyPending())
+          await publishChangeFlags();
+      }).catch(() => {});
     }, 4000);
   } else {
     scheduledReapplyTask.refresh();
@@ -487,5 +581,11 @@ module.exports = {
   isApplyInProgress: isApplyInProgress,
   getLastAppliedTimestamp: getLastAppliedTimestamp,
   publishChangeApplied: publishChangeApplied,
-  publishIfaceChangeApplied: publishIfaceChangeApplied
+  publishIfaceChangeApplied: publishIfaceChangeApplied,
+  holdPublishes: holdPublishes,
+  releasePublishes: releasePublishes,
+  releasePublishesLater: releasePublishesLater,
+  isPublishHoldJoined: isPublishHoldJoined,
+  // for tests
+  _publishHolds: publishHolds
 };

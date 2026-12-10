@@ -58,6 +58,13 @@ function wrapIptables(rule) {
   }
 }
 
+// wpa_cli exits 0 when wpa_supplicant replies FAIL, so the reply to a command expecting OK is checked
+function expectWpaCliOK(result, args) {
+  const reply = result.stdout.trim();
+  if (reply !== "OK")
+    throw new Error(reply || `no reply to ${args[0]}`);
+}
+
 // a failed wpa_cli run's message carries its command line, which can hold a psk or password
 function wpaCliFailureMessage(err, what) {
   return err.code !== undefined ? `Failed to ${what}, wpa_cli exited with ${err.code}` : err.message;
@@ -402,6 +409,7 @@ async function writeFileAtomic(path, content) {
 }
 
 module.exports = {
+  expectWpaCliOK: expectWpaCliOK,
   wpaCliFailureMessage: wpaCliFailureMessage,
   writeFileAtomic: writeFileAtomic,
   extend: extend,
