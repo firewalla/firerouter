@@ -212,3 +212,197 @@ describe('Test pppoe interface dhcpcd lease6 removal', function(){
     expect(stub.matching("rm -f /var/lib/dhcpcd/pppoe0.lease6")).to.have.lengthOf(1);
   });
 });
+
+// preparePlugin replaces the in-tree pppoe.ko with the platform's own build, so a PPPoE WAN does
+// not forward UDP with broken checksums. A box keeps its WAN across an ordinary firerouter
+// restart, so the module may only be touched on the upgrade that actually changes it.
+describe('Test pppoe kernel module override', function(){
+  this.timeout(30000);
+
+  const r = require('../../util/firerouter.js');
+  const Platform = stub.load(require.resolve('../../platform/Platform.js'));
+  const KERNEL = "6.6.104";
+  const SRC = `${r.getFireRouterHome()}/platform/orange/files/kernel_modules/${KERNEL}/pppoe.ko`;
+  const DST = `/lib/modules/${KERNEL}/kernel/drivers/net/ppp/pppoe.ko`;
+  const UNIT = "firerouter_pppd@pppoe0.service";
+  const OTHER_ID = "0".repeat(40);
+
+  // the build-id the kernel would report for a box running the module this platform ships, read
+  // out of the real .ko by the code under test
+  let shippedId;
+  before(async() => {
+    shippedId = await new Platform()._gnuBuildId(SRC);
+  });
+
+  // loaded: what /sys/module/pppoe says the kernel is running - a build-id, null when the module
+  // cannot be identified, or "none" for a boot where pppd has yet to load it
+  const platformWith = (loaded) => {
+    const platform = new Platform();
+    platform.getName = () => "orange";
+    platform._isPPPoEKernelModuleLoaded = async () => loaded !== "none";
+    platform._loadedPPPoEBuildId = async () => (loaded === "none" ? null : loaded);
+    return platform;
+  };
+
+  const arrange = () => {
+    stub.reset();
+    const hash = fs.readFileSync(`${SRC}.sha256`, "utf8").trim();
+    stub.outputFor("uname -r", `${KERNEL}\n`);
+    // sha256sum is asked for the source alone, then for source and destination together
+    stub.outputFor("sha256sum", (cmd) =>
+      cmd.trim().split(/\s+/).slice(1).map(f => `${hash}  ${f}`).join("\n") + "\n");
+    stub.outputFor("list-units", `${UNIT} loaded active exited FireRouter PPPoE Client\n`);
+  };
+
+  const moduleCalls = () => stub.calls.filter(c =>
+    /cp -f|depmod|rmmod|modprobe|systemctl (stop|start) firerouter_pppd/.test(c));
+
+  after(() => {
+    // the stub is baked into the module's captured execFile, drop it so other suites get the real one
+    delete require.cache[require.resolve('../../platform/Platform.js')];
+  });
+
+  it('should read the build-id out of the shipped module', () => {
+    expect(shippedId).to.match(/^[0-9a-f]{40}$/);
+  });
+
+  it('should touch nothing when the kernel already runs the shipped module', async() => {
+    arrange();
+    // cmp resolving is cmp(1) reporting the two files identical
+    await platformWith(shippedId).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should reload when the file is in place but the kernel runs another module', async() => {
+    arrange();
+    // nothing to copy, and the reload still has to happen: this is the state a reload that could
+    // not unload a busy module leaves behind
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should not reload when the shipped module is rejected or cannot be copied', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    // the integrity check rejects the source, so dst keeps whatever it had and reloading for it
+    // would bounce the WAN on every start without ever installing anything
+    stub.failOn("sha256sum");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(stub.matching("systemctl stop firerouter_pppd")).to.be.empty;
+    expect(stub.matching("rmmod")).to.be.empty;
+    expect(stub.matching("depmod")).to.be.empty;
+  });
+
+  it('should leave the loaded module alone when it cannot be identified', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith(null).overridePPPoEKernelModule();
+    expect(stub.matching(`cp -f ${SRC}`)).to.have.lengthOf(1);
+    expect(stub.matching("rmmod")).to.be.empty;
+    expect(stub.matching("systemctl stop firerouter_pppd")).to.be.empty;
+  });
+
+  it('should replace the module and bounce pppd when it changed', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should check a newly installed module loads, on a boot, and leave it unloaded for pppd', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      "sudo rmmod pppoe",
+    ]);
+    // nothing is running yet, so no WAN is interrupted
+    expect(stub.matching("systemctl")).to.be.empty;
+  });
+
+  it('should put the image module back on a boot when the new one will not load', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("modprobe pppoe");
+    // without this the box would come up on a module pppd cannot load, and the next boot would
+    // install the same one again
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      `sudo cp -f /media/root-ro${DST} ${DST}`,
+      "sudo depmod -a",
+    ]);
+  });
+
+  it('should touch nothing on a boot when the module was already installed', async() => {
+    arrange();
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should put the image module back when the shipped one will not load', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    // only the load of the shipped module fails, so the fallback has to be seen loading the image's
+    stub.failOn("modprobe pppoe", 1);
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo cp -f /media/root-ro${DST} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should override the module before the rest of preparePlugin', async() => {
+    stub.reset();
+    const loader = require('../../platform/PlatformLoader.js');
+    const callsBeforeOverride = [];
+    const orig = loader.platform;
+    // the plugin resolves the platform when it is required, so hand it the fake before loading it
+    loader.platform = {overridePPPoEKernelModule: async () => callsBeforeOverride.push(stub.calls.length)};
+    const resolved = require.resolve('../../plugins/interface/pppoe_intf_plugin.js');
+    try {
+      await stub.load(resolved).preparePlugin();
+    } finally {
+      loader.platform = orig;
+      delete require.cache[resolved];
+    }
+    // the module is replaced first, so pppd cannot be started on the old one by the rest of setup
+    expect(callsBeforeOverride).to.deep.equal([0]);
+    expect(stub.matching("ip-up.d")).to.not.be.empty;
+  });
+
+  it('should keep the new module on disk when it cannot be unloaded', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("rmmod pppoe");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    // the old module is still loaded and still works, so the disk keeps the new one, and the next
+    // firerouter start retries the reload because the build-ids still differ
+    expect(stub.matching(`cp -f /media/root-ro${DST}`)).to.be.empty;
+    expect(stub.matching(`systemctl start ${UNIT}`)).to.have.lengthOf(1);
+  });
+});
