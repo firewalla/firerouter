@@ -333,6 +333,14 @@ describe('Test switchWifi early failure', function() {
     expect(monitor).to.equal(null, 'no wpa_cli monitor is spawned for a rejected request');
   });
 
+  it('should accept the WPA3 keys and set them on the network', async () => {
+    hooks.list = '0\tOld\tany\t[CURRENT]\n1\tlab\tany\t\n';
+    hooks.failSelect = true;
+    const result = await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'SAE', ieee80211w: 2, sae_password: 'pw' });
+    expect(result).to.not.eql(['Invalid wpa_supplicant parameter: ieee80211w']);
+    expect(wpaOf()).to.include.members(['set_network 1 key_mgmt SAE', 'set_network 1 ieee80211w 2', 'set_network 1 sae_password 7077']);
+  });
+
   it('should prepare selecting only after the network is set up, with the pinned BSSID', async () => {
     hooks.list = '0\tOld\tany\t[CURRENT]\n1\tlab\t20:6d:31:ef:b3:70\t\n';
     hooks.completed = true;

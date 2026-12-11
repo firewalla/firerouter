@@ -53,9 +53,14 @@ describe('Test logger redaction', function() {
       }
     };
     const out = logged("Network config of interface-->wlan0 changed", config);
-    expect(out).to.not.include("S3cret");
+    expect(out).to.not.match(/S3cret|alice/);
     expect(out).to.include("office");
-    expect(out).to.include("alice");
+  });
+
+  it('should redact pppoe usernames along with their passwords', () => {
+    const out = logged("Network config of interface-->pppoe0 changed", { username: "alice@isp.example", password: "S3cret-ppp", mtu: 1492 });
+    expect(out).to.not.match(/S3cret|alice/);
+    expect(out).to.include("1492");
   });
 
   it('should redact wireguard private and preshared keys', () => {
