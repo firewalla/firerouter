@@ -31,7 +31,8 @@ process.env.FIREROUTER_HOME = process.env.FIREROUTER_HOME || path.resolve(__dirn
 const cpp = require('child-process-promise');
 
 const calls = [];
-// commands containing one of these reject instead of resolving, for the failure paths
+// commands containing one of these reject instead of resolving, for the failure paths; times is how
+// many matching commands still fail
 const failing = [];
 // stdout to return for commands containing the needle, for code that reads a command's output;
 // a function is called with the command line and returns the stdout
@@ -39,8 +40,12 @@ const outputs = {};
 
 function record(cmd) {
   calls.push(cmd);
-  if (failing.some(needle => cmd.includes(needle)))
+  const fail = failing.find(f => cmd.includes(f.needle));
+  if (fail) {
+    if (--fail.times <= 0)
+      failing.splice(failing.indexOf(fail), 1);
     return Promise.reject(new Error(`stubbed failure: ${cmd}`));
+  }
   const needle = Object.keys(outputs).find(n => cmd.includes(n));
   const out = needle ? outputs[needle] : "";
   return Promise.resolve({stdout: typeof out === "function" ? out(cmd) : out, stderr: ""});
@@ -100,7 +105,7 @@ module.exports = {
   fakeInterface,
   calls,
   reset: () => { calls.length = 0; failing.length = 0; Object.keys(outputs).forEach(k => delete outputs[k]); },
-  failOn: (needle) => { failing.push(needle); },
+  failOn: (needle, times = Infinity) => { failing.push({needle, times}); },
   outputFor: (needle, stdout) => { outputs[needle] = stdout; },
   matching: (needle) => calls.filter(c => c.includes(needle)),
 };

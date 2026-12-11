@@ -58,7 +58,10 @@ describe('Test bridge interface plugin', function(){
         Object.assign({intf: ["eth1", "eth2"], enabled: true}, extra));
       plugin.subscribeChangeFrom = () => {};
       plugin._getSysFSClassNetValueOf = async (intf, key) => (intf === "br0" && key === "bridge/stp_state") ? stpState : null;
-      plugin._stateSync = { startMonitor: async () => {}, stopMonitor: async () => {}, syncInitialPortStates: async () => {} };
+      plugin._stateSync = {
+        startMonitor: async () => {}, stopMonitor: async () => {}, syncInitialPortStates: async () => {},
+        addVlanPort: async (port, add) => { await add(); },
+      };
       return plugin;
     }
 
@@ -91,6 +94,44 @@ describe('Test bridge interface plugin', function(){
         await build({}, "2").createInterface();
         expect(stub.matching("brctl stp br0")).to.be.deep.equal(["sudo brctl stp br0 off", "sudo brctl stp br0 on"]);
       });
+    });
+
+    describe('mixed bridge with a vlan member', function(){
+      function holdAdds(plugin) {
+        const held = [];
+        plugin._stateSync.addVlanPort = async (port, add) => { held.push(port); await add(); };
+        return held;
+      }
+
+      it('should add a VLAN member through the hold-down path and the other members directly', async()=> {
+        const plugin = build({intf: ["eth2", "eth3", "eth0.3999"]}, "1");
+        const held = holdAdds(plugin);
+        await plugin.createInterface();
+        expect(held).to.be.deep.equal(["eth0.3999"]);
+        expect(stub.matching("brctl addif br0").length).to.be.equal(3);
+      });
+
+      it('should leave a VLAN member already in the bridge alone', async()=> {
+        fsp.readdir = async () => ["eth0.3999"];
+        const plugin = build({intf: ["eth2", "eth3", "eth0.3999"]}, "1");
+        const held = holdAdds(plugin);
+        await plugin.createInterface();
+        expect(held).to.be.deep.equal([]);
+        expect(stub.matching("brctl addif br0 eth0.3999")).to.be.deep.equal([]);
+      });
+
+      it('should add VLAN members directly when mstpd does not run the bridge', async()=> {
+        const stpOff = build({intf: ["eth2", "eth0.3999"], stp: false}, "1");
+        const heldOff = holdAdds(stpOff);
+        await stpOff.createInterface();
+        const allVlan = build({intf: ["eth1.10", "eth2.10"]}, "1");
+        const heldVlan = holdAdds(allVlan);
+        await allVlan.createInterface();
+        expect(heldOff.concat(heldVlan)).to.be.deep.equal([]);
+        expect(stub.matching("brctl addif br0 eth0.3999").length).to.be.equal(1);
+        expect(stub.matching("brctl addif br0 eth1.10").length).to.be.equal(1);
+      });
+
     });
 
     describe('priority', function(){
@@ -463,6 +504,256 @@ describe('Test bridge interface plugin', function(){
       });
     });
 
+    describe('BPDU filter on VLAN members', function(){
+      const origReaddir = fsp.readdir;
+      const origAccess = fsp.access;
+      const origBase = BridgePortStateSync.RETRY_BASE_MS;
+      const origReadFile = fsp.readFile;
+      const origPath = process.env.PATH;
+      const fs = require('fs');
+      const os = require('os');
+      const path = require('path');
+      const wait = (ms = 0) => new Promise(resolve => setTimeout(resolve, ms));
+      const bpdu = "mstpctl setportbpdufilter";
+      const lowers = {"eth1.100": "eth1", "eth2.200": "eth2"};
+      const goldVlanLine = (port, lower, state) =>
+        `5: ${port} state UP @${lower}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 state ${state} priority 32 cost 4`;
+      const vlanLine = (port, lower, state) =>
+        `5: ${port}@${lower}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 state ${state} priority 32 cost 4`;
+      let dir;
+      const monitored = [];
+
+      before(() => {
+        dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-bridge-"));
+        fs.writeFileSync(path.join(dir, "bridge"), "#!/bin/sh\nexec sleep 30\n", {mode: 0o755});
+      });
+      after(() => {
+        fs.unlinkSync(path.join(dir, "bridge"));
+        fs.rmdirSync(dir);
+      });
+      beforeEach(() => {
+        stub.reset();
+        fsp.readdir = async (p) => {
+          const m = p.match(/^\/sys\/class\/net\/([^/]+)\/$/);
+          if (m && lowers[m[1]])
+            return ["address", `lower_${lowers[m[1]]}`, "master"];
+          if (m && m[1] === "wlan5g_a.sta1")
+            return ["address", "master"];
+          throw new Error(`ENOENT: ${p}`);
+        };
+        fsp.access = async () => { throw new Error("ENOENT"); };
+        BridgePortStateSync.RETRY_BASE_MS = 5;
+      });
+      afterEach(async () => {
+        for (const sync of monitored.splice(0))
+          await sync.stopMonitor();
+        fsp.readdir = origReaddir;
+        fsp.access = origAccess;
+        fsp.readFile = origReadFile;
+        process.env.PATH = origPath;
+        BridgePortStateSync.RETRY_BASE_MS = origBase;
+      });
+
+      it('should filter every VLAN member in a mixed bridge, including a forwarding LAN port', async()=> {
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"), vlanLine("eth2.200", "eth2", "forwarding"));
+        await wait(20);
+        expect(stub.matching("setportbpdufilter").map(c => c.split(" ").slice(-3).join(" ")).sort()).to.be.deep.equal([
+          "br0 eth1.100 yes", "br0 eth2.200 yes",
+        ]);
+        expect(stub.matching("setportadminedge").map(c => c.split(" ").slice(-3).join(" ")).sort()).to.be.deep.equal([
+          "br0 eth1.100 yes", "br0 eth2.200 yes",
+        ]);
+      });
+
+      it('should set the filter on a VLAN member already in the bridge', async()=> {
+        process.env.PATH = `${dir}${path.delimiter}${origPath}`;
+        fsp.readFile = async () => "3\n";
+        const sync = newSync();
+        monitored.push(sync);
+        await sync.startMonitor(["eth2", "eth1.100"]);
+        await wait(20);
+        expect(stub.matching("mstpctl set").map(c => c.replace(/^sudo \S+\/mstpctl /, ""))).to.be.deep.equal([
+          "setportbpdufilter br0 eth1.100 yes", "setportadminedge br0 eth1.100 yes",
+        ]);
+      });
+
+      it('should set it again after the port is disabled, detached or the monitor restarts', async()=> {
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(20);
+        feed(sync, goldVlanLine("eth1.100", "eth1", "disabled"), goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(20);
+        expect(stub.matching(bpdu).length).to.be.equal(1);
+        feed(sync, "Deleted 5: eth1.100 state DOWN @eth1: <BROADCAST,MULTICAST> mtu 1500 state DOWN ");
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(20);
+        expect(stub.matching(bpdu).length).to.be.equal(2);
+        process.env.PATH = `${dir}${path.delimiter}${origPath}`;
+        fsp.readFile = async () => "3\n";
+        monitored.push(sync);
+        await sync.startMonitor(["eth1.100"]);
+        await wait(20);
+        expect(stub.matching(bpdu).length).to.be.equal(3);
+      });
+
+      it('should leave wired ports and VLAN-looking interfaces without a lower device alone', async()=> {
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth9.100", "eth9", "blocking"), line("eth2", "blocking"), line("wlan5g_a.sta1", "blocking"));
+        await wait(20);
+        expect(stub.matching(bpdu)).to.be.deep.equal([]);
+        expect(stub.matching("setportadminedge")).to.be.deep.equal([]);
+      });
+
+      it('should retry until mstpd knows the VLAN port', async()=> {
+        stub.failOn("setportbpdufilter", 2);
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(100);
+        expect(stub.matching(bpdu).length).to.be.equal(3);
+        expect(stub.matching("setportadminedge br0 eth1.100 yes").length).to.be.equal(1);
+        expect(logs.warn).to.be.deep.equal([]);
+      });
+
+      it('should give up after bounded retries and try again at the next port-up', async()=> {
+        stub.failOn("setportbpdufilter");
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(100);
+        expect(stub.matching(bpdu).length).to.be.equal(BridgePortStateSync.RETRY_MAX + 1);
+        expect(stub.matching("setportadminedge")).to.be.deep.equal([]);
+        expect(logs.warn.length).to.be.equal(1);
+        stub.reset();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(20);
+        expect(stub.matching(bpdu).length).to.be.equal(1);
+      });
+
+      it('should stop retrying after the VLAN member leaves the bridge', async()=> {
+        stub.failOn("setportbpdufilter");
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(0);
+        feed(sync, "Deleted 5: eth1.100 state DOWN @eth1: <BROADCAST,MULTICAST> mtu 1500 state DOWN ");
+        await wait(50);
+        expect(stub.matching(bpdu).length).to.be.equal(1);
+        expect(logs.warn).to.be.deep.equal([]);
+      });
+
+      it('should stop retrying when the monitor stops, warning once', async()=> {
+        stub.failOn("setportbpdufilter");
+        const sync = newSync();
+        process.env.PATH = `${dir}${path.delimiter}${origPath}`;
+        await sync.startMonitor([]);
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(0);
+        await sync.stopMonitor();
+        await wait(50);
+        expect(stub.matching(bpdu).length).to.be.equal(1);
+        expect(logs.warn.length).to.be.equal(1);
+      });
+
+      it('should not let a retry of an earlier join write for a port that joined again', async()=> {
+        stub.failOn("setportbpdufilter", 1);
+        const sync = newSync();
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(0);
+        feed(sync, "Deleted 5: eth1.100 state DOWN @eth1: <BROADCAST,MULTICAST> mtu 1500 state DOWN ");
+        feed(sync, goldVlanLine("eth1.100", "eth1", "blocking"));
+        await wait(50);
+        expect(stub.matching(bpdu).length).to.be.equal(2);
+        expect(stub.matching("setportadminedge br0 eth1.100 yes").length).to.be.equal(1);
+      });
+    });
+
+    describe('joining the bridge', function(){
+      const origReaddir = fsp.readdir;
+      const origReadFile = fsp.readFile;
+      const origBase = BridgePortStateSync.RETRY_BASE_MS;
+      const bpdu = "mstpctl setportbpdufilter";
+      const goldVlanLine = (port, lower, state) =>
+        `5: ${port} state UP @${lower}: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 state ${state} priority 32 cost 4`;
+      const addif = "sudo brctl addif br0 eth1.100";
+      const added = async () => { stub.calls.push(addif); return true; };
+      const ofPort = () => stub.calls.filter(c => c.includes("eth1.100")).map(c => c.replace(/^sudo \S+\/mstpctl /, "mstpctl "));
+
+      beforeEach(() => {
+        stub.reset();
+        fsp.readdir = async () => ["address", "lower_eth1", "master"];
+        fsp.readFile = async () => "0x1003\n";
+        BridgePortStateSync.RETRY_BASE_MS = 5;
+      });
+      afterEach(() => {
+        fsp.readdir = origReaddir;
+        fsp.readFile = origReadFile;
+        BridgePortStateSync.RETRY_BASE_MS = origBase;
+      });
+
+      it('should hold the port down until its filter and edge are set', async()=> {
+        await newSync().addVlanPort("eth1.100", added);
+        expect(ofPort()).to.be.deep.equal([
+          "sudo ip link set dev eth1.100 down", addif,
+          "mstpctl setportbpdufilter br0 eth1.100 yes", "mstpctl setportadminedge br0 eth1.100 yes",
+          "sudo ip link set dev eth1.100 up",
+        ]);
+      });
+
+      it('should wait for a write the monitor started while the port was being added', async()=> {
+        const sync = newSync();
+        await sync.addVlanPort("eth1.100", async () => {
+          stub.calls.push(addif);
+          feed(sync, goldVlanLine("eth1.100", "eth1", "disabled"));
+          return true;
+        });
+        expect(ofPort()).to.be.deep.equal([
+          "sudo ip link set dev eth1.100 down", addif,
+          "mstpctl setportbpdufilter br0 eth1.100 yes", "mstpctl setportadminedge br0 eth1.100 yes",
+          "sudo ip link set dev eth1.100 up",
+        ]);
+      });
+
+      it('should leave a port down that the config keeps disabled', async()=> {
+        fsp.readFile = async () => "0x1002\n";
+        await newSync().addVlanPort("eth1.100", added);
+        expect(ofPort()).to.be.deep.equal([
+          addif, "mstpctl setportbpdufilter br0 eth1.100 yes", "mstpctl setportadminedge br0 eth1.100 yes",
+        ]);
+      });
+
+      it('should write again for a port the monitor remembers from before it left the bridge', async()=> {
+        const sync = newSync();
+        await sync.addVlanPort("eth1.100", added);
+        await sync.addVlanPort("eth1.100", added);
+        expect(stub.matching(bpdu).length).to.be.equal(2);
+      });
+
+      it('should bring the port up and write nothing when it could not be added', async()=> {
+        await newSync().addVlanPort("eth1.100", async () => false);
+        expect(ofPort()).to.be.deep.equal(["sudo ip link set dev eth1.100 down", "sudo ip link set dev eth1.100 up"]);
+        expect(logs.warn).to.be.deep.equal([]);
+      });
+
+      it('should bring the port up when the filter never lands, warning once', async()=> {
+        stub.failOn("setportbpdufilter");
+        await newSync().addVlanPort("eth1.100", added);
+        expect(ofPort().pop()).to.be.equal("sudo ip link set dev eth1.100 up");
+        expect(logs.warn.length).to.be.equal(1);
+      });
+
+      it('should go on when the port cannot be put down', async()=> {
+        stub.failOn("link set dev eth1.100 down");
+        await newSync().addVlanPort("eth1.100", added);
+        expect(stub.matching(bpdu).length).to.be.equal(1);
+        expect(ofPort().pop()).to.be.equal("sudo ip link set dev eth1.100 up");
+      });
+
+      it('should warn when the port cannot be brought up', async()=> {
+        stub.failOn("link set dev eth1.100 up");
+        await newSync().addVlanPort("eth1.100", added);
+        expect(logs.warn.length).to.be.equal(1);
+      });
+    });
+
     describe('first sighting and change', function(){
       const kernelLines = () => logs.info.filter(m => m.includes("(kernel"));
 
@@ -690,6 +981,31 @@ describe('Test bridge interface plugin', function(){
         feed(sync, goldLine("eth2", "forwarding"));
         expect(events.length).to.be.equal(1);
         expect(events[0].slice(0, 3)).to.be.deep.equal(["bridge_port_stp_state", "eth2", 0]);
+      });
+    });
+
+    describe('line formats with @lower', function(){
+      it('should not mirror the state of a vlan port of another bridge from a line with the state token before @lower', async()=> {
+        const origReadlink = fsp.readlink, origReadFile = fsp.readFile;
+        fsp.readlink = async (file) => file === "/sys/class/net/eth2/master" ? "../br0" : (() => { throw new Error("ENOENT"); })();
+        fsp.readFile = async () => "3\n";
+        try {
+          const sync = newSync();
+          feed(sync, "4: eth2.100 state UP @eth2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br1 state blocking priority 32 cost 4");
+          await settle();
+          expect(sync.applied).to.be.deep.equal([]);
+        } finally {
+          fsp.readlink = origReadlink;
+          fsp.readFile = origReadFile;
+        }
+      });
+
+      it('should publish a vlan device line with the state token before @lower', ()=> {
+        const sync = newSync();
+        seed(sync, "eth0.100", "discarding");
+        feed(sync, "4: eth0.100 state UP @eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 master br0 state forwarding priority 32 cost 4");
+        expect(events.length).to.be.equal(1);
+        expect(events[0].slice(0, 3)).to.be.deep.equal(["bridge_port_stp_state", "eth0.100", 0]);
       });
     });
 
