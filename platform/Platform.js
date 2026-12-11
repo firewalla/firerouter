@@ -384,6 +384,128 @@ class Platform {
     return copiedFiles;
   }
 
+  // Replaces the in-tree pppoe.ko with this platform's build, when one ships under
+  // files/kernel_modules/<release>.
+  async overridePPPoEKernelModule() {
+    const src = await this.getKoPath("pppoe");
+    const shipped = await fsp.access(src, fs.constants.F_OK).then(() => true).catch(() => false);
+    if (!shipped)
+      return;
+    const kernelRelease = await execFile("uname", ["-r"]).then(result => result.stdout.trim());
+    const dst = `/lib/modules/${kernelRelease}/kernel/drivers/net/ppp/pppoe.ko`;
+    // asked here rather than left to _copyFilesWithIntegrity, which answers "nothing to do" and
+    // "the file was rejected" with the same false: a rejected source leaves dst as it was, and
+    // reloading for it would bounce the WAN on every start without ever installing anything
+    const installed = await execFile("cmp", ["-s", src, dst]).then(() => true).catch(() => false);
+    if (!installed) {
+      if (!await this._copyFilesWithIntegrity([{src, dst, restore: `/media/root-ro${dst}`}])) {
+        log.error(`Failed to install ${dst} from ${src}, not reloading the pppoe kernel module`);
+        return;
+      }
+      await execFile("sudo", ["depmod", "-a"]).catch((err) => log.error(`Failed to depmod after updating ${dst}:`, err));
+      log.info(`Updated ${dst} from ${src}`);
+    }
+    await this._reloadPPPoEKernelModule(src, dst, `/media/root-ro${dst}`, !installed);
+  }
+
+  // A GNU build-id note is namesz=4 descsz=20 type=3 then "GNU\0" and the 20 byte id. The kernel
+  // puts the loaded module's note in /sys/module/<m>/notes and the same note sits in the .ko, so
+  // both sides identify without anything being recorded when the module is loaded. firewalla's
+  // scripts/tls_module_id.sh identifies its own modules this way.
+  async _gnuBuildId(path) {
+    const NOTE_HEADER = Buffer.from("040000001400000003000000474e5500", "hex");
+    const content = await fsp.readFile(path).catch(() => null);
+    if (!content)
+      return null;
+    const at = content.indexOf(NOTE_HEADER);
+    if (at < 0 || at + NOTE_HEADER.length + 20 > content.length)
+      return null;
+    return content.subarray(at + NOTE_HEADER.length, at + NOTE_HEADER.length + 20).toString("hex");
+  }
+
+  async _loadedPPPoEBuildId() {
+    return this._gnuBuildId("/sys/module/pppoe/notes/.note.gnu.build-id");
+  }
+
+  async _isPPPoEKernelModuleLoaded() {
+    return fsp.access("/sys/module/pppoe", fs.constants.F_OK).then(() => true).catch(() => false);
+  }
+
+  // The running module keeps the old code until it is unloaded, and it cannot be unloaded while a
+  // session holds it, so each PPPoE WAN is bounced. Driven by what the kernel is running rather
+  // than by what was just copied: a reload that could not happen, because the module was busy at
+  // the time, is retried the next time firerouter starts instead of waiting for a reboot.
+  // Puts the image's own module back, for a shipped one the kernel will not take.
+  async _restorePPPoEKernelModule(dst, restore) {
+    return execFile("sudo", ["cp", "-f", restore, dst])
+      .then(() => execFile("sudo", ["depmod", "-a"]))
+      .catch((err) => log.error(`Failed to roll back pppoe kernel module:`, err));
+  }
+
+  // On a boot pppd is what loads the module, and a module it cannot load would show up as a WAN
+  // that never comes up, with the next boot installing the same module again. So load it here and
+  // unload it again, leaving the kernel as pppd expects to find it, and put the image's module
+  // back when it will not load.
+  async _preflightPPPoEKernelModule(dst, restore) {
+    try {
+      await execFile("sudo", ["modprobe", "pppoe"]);
+    } catch (err) {
+      log.error(`Shipped pppoe kernel module failed to load, rolling back to ${restore}:`, err);
+      await this._restorePPPoEKernelModule(dst, restore);
+      return;
+    }
+    await execFile("sudo", ["rmmod", "pppoe"]).catch((err) => log.error(`Failed to unload the pppoe kernel module after checking it:`, err));
+  }
+
+  async _reloadPPPoEKernelModule(src, dst, restore, replaced) {
+    if (!await this._isPPPoEKernelModuleLoaded()) {
+      if (replaced)
+        await this._preflightPPPoEKernelModule(dst, restore);
+      return;  // pppd loads the module from dst itself
+    }
+    const loadedId = await this._loadedPPPoEBuildId();
+    const shippedId = await this._gnuBuildId(src);
+    if (!loadedId || !shippedId) {
+      // an id of a corrupt file could differ from the loaded module and buy a reload that then
+      // fails to load anything, so leave a module that is working alone
+      log.error(`Cannot identify the pppoe kernel module, not reloading it`);
+      return;
+    }
+    if (loadedId === shippedId)
+      return;  // the kernel is already running the module we ship
+    const units = await execFile("systemctl", ["list-units", "--state=active", "--no-legend", "--plain", "firerouter_pppd@*"])
+      .then(result => result.stdout.split("\n").map(line => line.trim().split(/\s+/)[0]).filter(unit => unit.startsWith("firerouter_pppd@")))
+      .catch((err) => {
+        log.error(`Failed to list pppd instances, pppoe kernel module is not reloaded:`, err);
+        return null;
+      });
+    if (!units)
+      return;
+    for (const unit of units)
+      await execFile("sudo", ["systemctl", "stop", unit]).catch((err) => log.error(`Failed to stop ${unit}:`, err));
+    let unloaded = false;
+    try {
+      await execFile("sudo", ["rmmod", "pppoe"]);
+      unloaded = true;
+      await execFile("sudo", ["modprobe", "pppoe"]);
+      log.info(`Reloaded pppoe kernel module`);
+    } catch (err) {
+      if (!unloaded) {
+        // the old module is still loaded and still works, the new one takes effect on the next boot
+        log.error(`Failed to unload pppoe kernel module:`, err);
+      } else {
+        // the kernel has no pppoe module left and the shipped one will not load, so put the image's
+        // own module back: without it the PPPoE WANs never come up again, not even after a reboot
+        log.error(`Shipped pppoe kernel module failed to load, rolling back to ${restore}:`, err);
+        await this._restorePPPoEKernelModule(dst, restore);
+        await execFile("sudo", ["modprobe", "pppoe"]).catch((modErr) => log.error(`Failed to load the rolled back pppoe kernel module:`, modErr));
+      }
+    } finally {
+      for (const unit of units)
+        await execFile("sudo", ["systemctl", "start", unit]).catch((err) => log.error(`Failed to start ${unit}:`, err));
+    }
+  }
+
   getModelName() {
     return "";
   }
