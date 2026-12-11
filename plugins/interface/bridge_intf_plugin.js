@@ -350,8 +350,7 @@ class BridgePortStateSync {
       const state = await BridgePortStateSync.readBrifState(this._bridgeName, physicalIntf);
       if (state !== undefined) {
         // a port already in the bridge gets no port-up line, e.g. the bridge is kept across an apply
-        if (isVlanPort(physicalIntf))
-          this._setEdgeOnce(physicalIntf, true);
+        this._setEdgeOnce(physicalIntf, isVlanPort(physicalIntf));
         // never over a line handled while the read was pending
         if (!this._lastStates.has(physicalIntf)) {
           const word = Object.keys(BridgePortStateSync.STATE_NUMBERS).find(k => BridgePortStateSync.STATE_NUMBERS[k] === state);
@@ -490,10 +489,7 @@ class BridgePortStateSync {
       return false;
     // mstpd learns of a new port a moment after the kernel, so a failed call is retried with doubling pauses, then thrown;
     // false if the monitor stopped or the port left meanwhile
-    const done = await this._retryWhileWanted(port, isCurrent, async () => {
-      await mstpctl("setportbpdufilter", this._bridgeName, port, "yes");
-      await mstpctl("setportadminedge", this._bridgeName, port, "yes");
-    });
+    const done = await this._retryWhileWanted(port, isCurrent, () => this._setFilterAndEdge(port));
     if (!done)
       return true;
     this._log.info(`Set BPDU filter and edge port of ${port} on ${this._bridgeName} to yes`);
@@ -520,13 +516,19 @@ class BridgePortStateSync {
     }
   }
 
+  async _setFilterAndEdge(port) {
+    await mstpctl("setportbpdufilter", this._bridgeName, port, "yes");
+    await mstpctl("setportadminedge", this._bridgeName, port, "yes");
+  }
+
   // a port of an AP that comes back, e.g. after hostapd was stopped, is not point-to-point, so RSTP takes it for an edge port
   // only after max age (20s) without a BPDU: its associated clients have no LAN meanwhile. The clients of an AP are no bridges,
   // and an edge port that gets a BPDU is a normal port again. A WDS station interface (<ap>.staN) can be a bridge, it is left
   async _setEdgeIfAP(port) {
     if (port.includes(".sta") || !await fsp.access(`/sys/class/net/${port}/phy80211`).then(() => true).catch(() => false))
       return;
-    await mstpctl("setportadminedge", this._bridgeName, port, "yes");
+    // filtered too, so no BPDU goes out over the air to the clients
+    await this._setFilterAndEdge(port);
     this._log.info(`Set ${port} as an edge port of ${this._bridgeName}`);
   }
 
