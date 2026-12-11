@@ -918,7 +918,7 @@ class OrangePlatform extends Platform {
       const b = prev[header] || {};
       for (const key of _.union(Object.keys(a), Object.keys(b)))
         if (a[key] !== b[key])
-          diffs.push(`${header} ${key}: ${/pass|psk|key/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
+          diffs.push(`${header} ${key}: ${/pass|psk|key|secret/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
     }
     return diffs.join("; ") || "unknown";
   }
@@ -1671,11 +1671,14 @@ class OrangePlatform extends Platform {
       return;
     // registered first, so a failure half way is released like the hold itself
     this._uplinkPin = {intf, id, ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
-    // wpa_cli exits 0 when wpa_supplicant replies FAIL
     const set = async (key, value) => {
-      const reply = (await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, key, value])).stdout.trim();
-      if (reply !== "OK")
-        throw new Error(`set_network ${id} ${key}: ${reply || "no reply"}`);
+      const args = ["set_network", id, key, value];
+      const result = await execFile(wpaCli[0], [...wpaCli.slice(1), ...args]);
+      try {
+        util.expectWpaCliOK(result, args);
+      } catch (err) {
+        throw new Error(`set_network ${id} ${key}: ${err.message}`);
+      }
     };
     try {
       await set("bssid", bss.bssid.toLowerCase());
