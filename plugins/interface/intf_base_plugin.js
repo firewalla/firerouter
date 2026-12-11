@@ -59,6 +59,18 @@ const OFF_ON_THRESHOLD = 5;
 const CONNTRACK_MONITOR_SEC_DEFAULT = 5;
 const CONNTRACK_MONITOR_SEC_AFTER_SUCCESS = 8;
 const CONNTRACK_MONITOR_SEC_AFTER_FAILURE = 10;
+// seconds, matches the timeout osi_exception_set is created with in prepare_network_env.sh
+const OSI_EXCEPTION_TIMEOUT = 600;
+// firemain creates it on start, /dev/shm is empty after a reboot
+const FIREMAIN_TOUCH_FILE = "/dev/shm/main.touch";
+// dhclient syntax of the dhcpOptions keys the app and MSP write, any other key is sent as text
+const DHCLIENT_SEND_FORMATS = {
+  "dhcp-lease-time": "uint32",
+  "host-name": "text",
+  "vendor-class-identifier": "text",
+  "dhcp-client-identifier": "text",
+  "vendor-encapsulated-options": "text",
+};
 
 const DUID_RECORD_MAX = 10;
 
@@ -66,6 +78,15 @@ const DUID_RECORD_MAX = 10;
 const PING_RESULT_SUCCESS = 'success';
 const PING_RESULT_FAILED = 'failed';
 const PING_RESULT_ALL_FAILED = 'all_failed';
+
+// Longest a withdrawn prefix is kept as a deprecated address. A host will not honour more than
+// 2 hours anyway (RFC 4862 5.5.3(e)), which is also dnsmasq's own ceiling.
+const MAX_DEPRECATED_PREFIX_LIFETIME = 7200;
+// Floor used when the upstream lease is already fully expired (e.g. a WAN outage outlasted it).
+// LAN clients cache their own, usually much longer, preferred lifetime and have no other way to
+// learn the prefix is gone, so it's still worth one short-lived withdrawal advertisement rather
+// than staying silent.
+const MIN_DEPRECATED_PREFIX_LIFETIME = 120;
 
 const IP6_NUM_DISCARD_DEPRECATED = 100;
 const IP6_NUM_MAX = 1000;
@@ -96,12 +117,19 @@ function createAbortController() {
 }
 
 const ndppdConfDir = `${r.getUserConfigFolder()}/ndppd`;
+const mcproxyConfDir = `${r.getUserConfigFolder()}/mcproxy`;
 const dhcpcd6ConfDir = `${r.getUserConfigFolder()}/dhcpcd6`;
+
+// what a WAN check of the interface finds may differ after these: its link, uplink, address, DNS or presence changed
+const STATE_CHANGE_EVENTS = new Set([event.EVENT_IF_UP, event.EVENT_IF_DOWN, event.EVENT_WLAN_UP, event.EVENT_WLAN_DOWN,
+  event.EVENT_IP_CHANGE, event.EVENT_IP6_CHANGE, event.EVENT_DNS6_CHANGE, event.EVENT_IF_PRESENT, event.EVENT_IF_DISAPPEAR,
+  event.EVENT_WPA_CONNECTED, event.EVENT_WPA_DISCONNECTED]);
 
 class InterfaceBasePlugin extends Plugin {
 
   static async preparePlugin() {
     await fs.mkdirAsync(`${ndppdConfDir}`, { recursive: true }).catch((err) => { });
+    await fs.mkdirAsync(`${mcproxyConfDir}`, { recursive: true }).catch((err) => { });
     await fs.mkdirAsync(`${dhcpcd6ConfDir}`, { recursive: true }).catch((err) => { });
   }
 
@@ -120,6 +148,10 @@ class InterfaceBasePlugin extends Plugin {
       }
     }
     if (!af || af == 6) {
+      // Snapshot before the flush below wipes it, see _deprecateObsoleteIPv6Prefixes: a prefix that
+      // does not come back is a renumbering.
+      if (this.isLAN())
+        this._previousIP6s = await this._getGlobalIPv6Addresses();
       // make sure to stop dhcpv6 client no matter if dhcp6 is enabled
       if (this.networkConfig.dhcp6) {
         await execFile("sudo", ["systemctl", "stop", `firerouter_dhcpcd6@${this.name}`]).catch((err) => {});
@@ -161,7 +193,9 @@ class InterfaceBasePlugin extends Plugin {
 
       // remove cached router-advertisement ipv6 address file
       if (this.networkConfig.dhcp6) {
-        await exec(`sudo rm /dev/shm/dhcpcd.*.${this.name}`).catch((err) => {});
+        // *_deprecated is spared: it states how long an already withdrawn upstream prefix stays
+        // valid, which a reapply here does not change.
+        await exec(`sudo find /dev/shm -maxdepth 1 -name 'dhcpcd.*.${this.name}' ! -name 'dhcpcd.*_deprecated.${this.name}' -delete`).catch((err) => {});
       }
         
       if (this.isWAN() || this.isLAN()) {
@@ -231,7 +265,8 @@ class InterfaceBasePlugin extends Plugin {
             continue;
           const networkAddr = addr.startAddress();
           const cidr = `${networkAddr.correctForm()}/${addr.subnetMask}`;
-          await routing.removeRouteFromTable(cidr, null, this.name, routing.RT_LAN_ROUTABLE, null, 6).catch((err) => {});
+          await routing.removeRouteFromTable(cidr, null, this.name, routing.RT_WAN_ROUTABLE, 6).catch((err) => {});
+          await routing.removeRouteFromTable(cidr, null, this.name, routing.RT_LAN_ROUTABLE, 6).catch((err) => {});
         }
       }
       if (this.networkConfig.ipv6DelegateFrom) {
@@ -241,6 +276,8 @@ class InterfaceBasePlugin extends Plugin {
       if (this.networkConfig.ipv6PassthroughFrom) {
         await execFile("sudo", ["systemctl", "stop", `firerouter_ndppd@${this.name}`]).catch((err) => { });
         await fs.unlinkAsync(`${ndppdConfDir}/${this.name}.conf`).catch((err) => { });
+        await execFile("sudo", ["systemctl", "stop", `firerouter_mcproxy@${this.name}`]).catch((err) => { });
+        await fs.unlinkAsync(`${mcproxyConfDir}/${this.name}.conf`).catch((err) => { });
       }
       if (this.networkConfig.dhcp6) {
         await fs.unlinkAsync(this._getDHCPCD6ConfigPath()).catch((err) => {});
@@ -338,13 +375,12 @@ class InterfaceBasePlugin extends Plugin {
       this.log.error(`Failed to get dhcpcd version`, err.message);
       return null;
     });
-    if (version) {
-      if (version.startsWith("6."))
-        return `/var/lib/dhcpcd5/dhcpcd-${this.name}.lease6`;
-      if (version.startsWith("7."))
-        return `/var/lib/dhcpcd/${this.name}.lease6`;
-    }
-    return null;
+    if (!version)
+      return null;
+    // only the 6.x Debian package differs; 7.x and later (incl. our 9.x build) share one layout
+    if (version.startsWith("6."))
+      return `/var/lib/dhcpcd5/dhcpcd-${this.name}.lease6`;
+    return `/var/lib/dhcpcd/${this.name}.lease6`;
   }
 
   isWAN() {
@@ -395,7 +431,8 @@ class InterfaceBasePlugin extends Plugin {
       return null;
     }
     const prefixAddr6 = new Address6(parentPrefix);
-    const subIdAddr6 = new Address6(`0000:0000:0000:${subId}::/64`);
+    const subIdHex = Number(subId).toString(16);
+    const subIdAddr6 = new Address6(`0000:0000:0000:${subIdHex}::/64`);
     const subPrefix = Address6.fromBigInteger(prefixAddr6.bigInteger().add(subIdAddr6.bigInteger()));
     return `${subPrefix.correctForm()}/64`;
   }
@@ -498,6 +535,8 @@ class InterfaceBasePlugin extends Plugin {
       });
 
     if(disabled) {
+      this._previousIP6s = null;
+      await this._saveOldIPv6Prefixes([]);
       return;
     }
 
@@ -507,12 +546,27 @@ class InterfaceBasePlugin extends Plugin {
       // add link local route to interface local and default routing table
       await routing.addRouteToTable("fe80::/64", null, this.name, `${this.name}_local`, null, 6).catch((err) => {});
       await routing.addRouteToTable("fe80::/64", null, this.name, `${this.name}_default`, null, 6).catch((err) => {});
-      const pdSize = this.networkConfig.dhcp6.pdSize || null;
-      if (pdSize && pdSize > 64)
-        this.fatal(`Prefix delegation size should be no more than 64 on ${this.name}, ${pdSize}`);
+      // pdSize, numOfPDs and pdHints are all written into the dhcpcd.conf below, which is
+      // line-oriented, so a value carrying a control character would add a dhcpcd directive of its
+      // own. numOfPDs also bounds the loop that builds those lines, and "Infinity" is valid json
+      const pdSize = util.toBoundedInt(this.networkConfig.dhcp6.pdSize, 1, 64);
+      if (this.networkConfig.dhcp6.pdSize && !pdSize)
+        this.fatal(`Prefix delegation size should be an integer no more than 64 on ${this.name}, ${this.networkConfig.dhcp6.pdSize}`);
       let content = await fs.readFileAsync(`${r.getFireRouterHome()}/etc/dhcpcd.conf.template`, {encoding: "utf8"});
-      const numOfPDs = this.networkConfig.dhcp6.numOfPDs || 1;
+      // numOfPDs bounds the generation loop below, so it needs a ceiling - but one that still admits
+      // every count a saved config can carry. The app caps at 8 and nothing else bounds it, so the
+      // limit here is dhcpcd's: it builds one message holding every IA and each needs at least 16
+      // bytes, so a count past a few thousand cannot fit an ordinary UDP datagram however it is
+      // framed. Refuse beyond that instead of quietly asking for one prefix in place of the saved
+      // number - an absent or unparseable value is the only case that falls back
+      const numOfPDs = util.toBoundedInt(this.networkConfig.dhcp6.numOfPDs, 1, Number.MAX_VALUE) || 1;
+      if (numOfPDs > 4096)
+        this.fatal(`Prefix delegation count should be no more than 4096 on ${this.name}, ${this.networkConfig.dhcp6.numOfPDs}`);
       const pdHints = this.networkConfig.dhcp6.pdHints || [];
+      // control characters only: pdHints has no producer in the repo, so the value shape is
+      // unverified and a stricter check (an Address6 parse) risks rejecting what the real caller sends
+      if (pdHints.some(hint => util.REGEX_CONTROL_CHARS.test(String(hint))))
+        this.fatal(`Prefix delegation hint contains a control character on ${this.name}`);
       const rapidCommitOpts = this.networkConfig.dhcp6.rapidCommit === false ? "#option rapid_commit" : "option rapid_commit";
       const ianaOpts = this.networkConfig.dhcp6.iana === false ? "" : "ia_na"; // by default ia_na will be specified unless explicitly disabled
       const pdOpts = [];
@@ -524,7 +578,11 @@ class InterfaceBasePlugin extends Plugin {
       }
       content = content.replace(/%RAPID_COMMIT_OPTS%/g, rapidCommitOpts);
       content = content.replace(/%IA_NA_OPTS%/g, ianaOpts);
-      content = content.replace(/%IA_PD_OPTS%/g, pdOpts.join('\n'));
+      // a function replacement, so the pdHint inside pdOpts is inserted literally. a string
+      // replacement would read $& $` $' in it as substitution patterns and splice parts of this
+      // template back in, newlines and all, which is how a hint with no control character in it
+      // still reaches dhcpcd as a directive of its own
+      content = content.replace(/%IA_PD_OPTS%/g, () => pdOpts.join('\n'));
       await fs.writeFileAsync(this._getDHCPCD6ConfigPath(), content);
       // customize duid type
       if (this.networkConfig.dhcp6.duidType) {
@@ -650,12 +708,25 @@ class InterfaceBasePlugin extends Plugin {
           await execFile("sudo", ["systemctl", "restart", `firerouter_ndppd@${this.name}`]).catch((err) => {
             this.log.error(`Failed to start ndppd service for ${this.name}`, err.message);
           });
+
+          // relay downstream MLD group membership to the WAN side, for gear that needs MLD snooping instead of NDP
+          const tableNum = this._mcproxyTableNumber();
+          if (tableNum !== null) {
+            await this._writeMcproxyConfigFile(fromWANPlugin.name, this.name, tableNum);
+            await execFile("sudo", ["systemctl", "restart", `firerouter_mcproxy@${this.name}`]).catch((err) => {
+              this.log.error(`Failed to start mcproxy service for ${this.name}`, err.message);
+            });
+          }
         } while(0);
       } else {
         await execFile("sudo", ["systemctl", "stop", `firerouter_ndppd@${this.name}`]).catch((err) => { });
+        await execFile("sudo", ["systemctl", "stop", `firerouter_mcproxy@${this.name}`]).catch((err) => { });
       }
       // TODO: do not support static dns nameservers for IPv6 currently
     }
+    // the new addresses are in place now, so this can tell which prefixes are really gone
+    await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s);
+    this._previousIP6s = null;
   }
 
   async reapplyIpv6Settings() {
@@ -670,6 +741,123 @@ class InterfaceBasePlugin extends Plugin {
         this.log.error(`Failed to reapply IPv6 settings on ${this.name}`, err.message);
       });
     });
+  }
+
+  _getIPv6PrefixCidr(ip6) {
+    const addr = new Address6(ip6);
+    if (!addr.isValid())
+      return null;
+    return `${addr.startAddress().correctForm()}/${addr.subnetMask}`;
+  }
+
+  async _getGlobalIPv6Addresses() {
+    return exec(`ip -6 -o addr show dev ${this.name} scope global -deprecated`, {encoding: "utf8"})
+      .then((result) => this._parseIPv6AddrShow(result.stdout))
+      .catch((err) => {
+        this.log.debug(`Failed to list ipv6 addresses of ${this.name}`, err.message);
+        return [];
+      });
+  }
+
+  _parseIPv6AddrShow(stdout) {
+    return (stdout || "").trim().split("\n").filter(line => line.length > 0).map((line) => {
+      return {addr: line.trim().split(/\s+/)[3]};
+    }).filter(a => a.addr && a.addr.includes("/"));
+  }
+
+  // Withdrawn prefixes dnsmasq still advertises as deprecated on this LAN, [{prefix, expiresAt}].
+  // Kept in /dev/shm by interface name, so they survive a re-apply but not a reboot.
+  _getOldPrefixFilePath() {
+    return `/dev/shm/firerouter_old_prefix.${this.name}`;
+  }
+
+  async getOldIPv6Prefixes() {
+    const records = await fs.readFileAsync(this._getOldPrefixFilePath(), {encoding: "utf8"}).then(JSON.parse).catch((err) => []);
+    const now = Date.now() / 1000;
+    // a bad line makes dnsmasq refuse to start for every LAN, so only well-formed entries get out of here
+    return (Array.isArray(records) ? records : []).filter(r => r && typeof r.prefix === "string" && new Address6(r.prefix).isValid()
+      && Number.isInteger(r.expiresAt) && r.expiresAt > now);
+  }
+
+  async _saveOldIPv6Prefixes(records) {
+    if (records.length === 0)
+      return fs.unlinkAsync(this._getOldPrefixFilePath()).catch((err) => {});
+    // advertising a withdrawn prefix is best effort, a full /dev/shm must not fail the apply
+    await fs.writeFileAsync(this._getOldPrefixFilePath(), JSON.stringify(records)).catch((err) => {
+      this.log.warn(`Failed to record withdrawn ipv6 prefixes of ${this.name}`, err.message);
+    });
+  }
+
+  _selectPrefixesToDeprecate(previousIP6s, oldPrefixes, currentPrefixes) {
+    const seen = new Set();
+    const result = [];
+    for (const {addr} of previousIP6s || []) {
+      const prefix = this._getIPv6PrefixCidr(addr);
+      if (!prefix || currentPrefixes.has(prefix) || seen.has(prefix))
+        continue;
+      seen.add(prefix);
+      result.push({prefix});
+    }
+    for (const {prefix, expiresAt} of oldPrefixes || []) {
+      if (currentPrefixes.has(prefix) || seen.has(prefix))
+        continue;
+      seen.add(prefix);
+      result.push({prefix, expiresAt});
+    }
+    return result;
+  }
+
+  async _deprecateObsoleteIPv6Prefixes(previousIP6s) {
+    if (!this.isLAN() || !this.isIPv6Enabled())
+      return;
+    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses()).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
+    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, await this.getOldIPv6Prefixes(), currentPrefixes);
+
+    const records = [];
+    for (const {prefix, expiresAt} of toDeprecate) {
+      // a prefix that was already withdrawn keeps its window, it is never renewed by a re-apply
+      const expiry = _.isNumber(expiresAt) ? expiresAt : Date.now() / 1000 + this._clampDeprecationLifetime(await this._getDeprecationLifetime(prefix));
+      this.log.info(`Deprecating previous ipv6 prefix ${prefix} on ${this.name} until ${Math.floor(expiry)}`);
+      records.push({prefix, expiresAt: Math.floor(expiry)});
+    }
+    await this._saveOldIPv6Prefixes(records);
+  }
+
+  _clampDeprecationLifetime(lifetime) {
+    return _.isNumber(lifetime) && lifetime >= MIN_DEPRECATED_PREFIX_LIFETIME ? lifetime : MIN_DEPRECATED_PREFIX_LIFETIME;
+  }
+
+  // Time left to advertise a withdrawn prefix: what's left of the upstream lease (from the
+  // firerouter_dhcpcd_record_lease hook), capped at MAX_DEPRECATED_PREFIX_LIFETIME, 0 if already
+  // gone. A static prefix has no upstream lease and gets the full ceiling.
+  async _getDeprecationLifetime(prefix) {
+    const fromIface = this.networkConfig.ipv6DelegateFrom || this.networkConfig.ipv6PassthroughFrom;
+    if (!fromIface)
+      return MAX_DEPRECATED_PREFIX_LIFETIME;
+    const path = this.networkConfig.ipv6DelegateFrom
+      ? `/dev/shm/dhcpcd.pd_deprecated.${fromIface}`
+      : `/dev/shm/dhcpcd.ra_deprecated.${fromIface}`;
+    const [content, stat] = await Promise.all([
+      fs.readFileAsync(path, {encoding: "utf8"}).catch((err) => null),
+      fs.statAsync(path).catch((err) => null)
+    ]);
+    const addr = new Address6(prefix);
+    if (!content || !addr.isValid())
+      return MAX_DEPRECATED_PREFIX_LIFETIME;
+    const elapsedSinceWrite = stat ? Math.max(0, Math.floor(Date.now() / 1000) - Math.floor(stat.mtimeMs / 1000)) : 0;
+    for (const entry of content.trim().split(",").filter(e => e.length > 0)) {
+      const [upstreamPrefix, remaining] = entry.split("@", 2);
+      const upstream = new Address6(upstreamPrefix);
+      // entries for other, or no longer relevant, prefixes are simply skipped
+      if (!upstream.isValid() || !addr.isInSubnet(upstream))
+        continue;
+      // empty is unknown, not expired - Number("") is 0, which would read as "already gone"
+      const left = remaining && remaining.length > 0 ? Number(remaining) : NaN;
+      if (!Number.isInteger(left))
+        return MAX_DEPRECATED_PREFIX_LIFETIME;
+      return Math.max(0, Math.min(left - elapsedSinceWrite, MAX_DEPRECATED_PREFIX_LIFETIME));
+    }
+    return MAX_DEPRECATED_PREFIX_LIFETIME;
   }
 
   // return e.g."2001:0db8:0000:0001"
@@ -740,6 +928,48 @@ class InterfaceBasePlugin extends Plugin {
       this.log.error(`Failed to write ndppd config ${confPath}`, err.message);
     });
     this.log.debug(`Written ndppd config to ${confPath}`);
+  }
+
+  // Each bridge's mcproxy needs its own MRT6 table (a single global slot per netns), or
+  // concurrent instances conflict. Table numbers are derived from the interface name so
+  // the id is stable across restarts with no persisted state. Bridges, VLANs on a bond
+  // (bondM.N), and plain bonds (bondM) each get their own disjoint offset band so none of
+  // these shapes can ever collide: brN -> N+1 (1-999ish); bondM.N -> 2000000+M*10000+N;
+  // bondM -> M+1000000.
+  //
+  // rely on current bridge naming convention.
+  _mcproxyTableNumber() {
+    let m = this.name.match(/^br(\d+)$/);
+    if (m) {
+      return parseInt(m[1], 10) + 1;
+    }
+    m = this.name.match(/^bond(\d+)\.(\d+)$/);
+    if (m) {
+      return parseInt(m[1], 10) * 10000 + parseInt(m[2], 10) + 2000000;
+    }
+    m = this.name.match(/^bond(\d+)$/);
+    if (m) {
+      return parseInt(m[1], 10) + 1000000;
+    }
+    this.log.error(`Cannot derive an mcproxy routing table number from interface name ${this.name}`);
+    return null;
+  }
+
+  // ndppd only proxies NDP; some WAN-side gear instead relies on MLD snooping to learn an
+  // address is reachable. mcproxy acts as a real MLD querier on the LAN side so those
+  // listeners report properly, and relays that membership onto the WAN interface.
+  async _writeMcproxyConfigFile(wanInterface, lanInterface, tableNum) {
+    const confPath = `${mcproxyConfDir}/${lanInterface}.conf`;
+    const content = [
+      `protocol MLDv2;`,
+      `pinstance "${lanInterface}"(${tableNum}): "${wanInterface}" ==> "${lanInterface}";`,
+      ``
+    ].join('\n');
+
+    await fs.writeFileAsync(confPath, content).catch((err) => {
+      this.log.error(`Failed to write mcproxy config ${confPath}`, err.message);
+    });
+    this.log.debug(`Written mcproxy config to ${confPath}`);
   }
 
   // just for readability
@@ -921,19 +1151,63 @@ class InterfaceBasePlugin extends Plugin {
     return dhclientConf
   }
 
+  // dhclient's own string escapes (\001, \x01) stay as typed, only what would end the string early
+  // is escaped: an unescaped quote, and an odd run of backslashes at the end. Not _quotedPPPDWord,
+  // pppd quotes with ' and has its own escape rules
+  _quotedDHClientString(value) {
+    // one linear pass, a regex over a long backslash run backtracks quadratically
+    let out = "", run = 0;
+    for (const c of String(value)) {
+      if (c === "\\") { run++; out += c; continue; }
+      if (c === '"' && run % 2 === 0) out += "\\";
+      out += c;
+      run = 0;
+    }
+    if (run % 2) out += "\\";
+    return `"${out}"`;
+  }
+
+  _getDHClientSendOptions() {
+    const lines = [];
+    const dhcpOptions = this.networkConfig.dhcpOptions || {};
+    for (const option of Object.keys(dhcpOptions)) {
+      const value = dhcpOptions[option];
+      // the key is written bare into the statement, anything else would start a statement of its own
+      if (!/^[a-z0-9-]+(\.[a-z0-9-]+)?$/i.test(option)) {
+        this.log.warn(`Skip dhcp option with invalid name on ${this.name}: ${option}`);
+        continue;
+      }
+      if (DHCLIENT_SEND_FORMATS[option] === "uint32") {
+        // dhclient wants a bare number here, a quoted one fails parsing and drops every option after it
+        const n = util.toBoundedInt(value, 1, 4294967295);
+        if (n === null) {
+          this.log.warn(`Skip dhcp option ${option} with invalid value on ${this.name}: ${value}`);
+          continue;
+        }
+        lines.push(`send ${option} ${n};`);
+      } else {
+        lines.push(`send ${option} ${this._quotedDHClientString(value)};`);
+      }
+    }
+    return lines;
+  }
+
+  // dhclient statements of this interface besides the options it sends
+  _getDHClientExtraStatements() {
+    return [];
+  }
+
   async applyIpSettings() {
     if (this.networkConfig.dhcp) {
-      const dhcpOptions = [];
-      if (this.networkConfig.dhcpOptions) {
-        for (const option of Object.keys(this.networkConfig.dhcpOptions)) {
-          dhcpOptions.push(`send ${option} "${this.networkConfig.dhcpOptions[option]}";`);
-        }
-      }
+      const dhcpOptions = this._getDHClientSendOptions().concat(this._getDHClientExtraStatements());
       let dhclientConf = await fs.readFileAsync(`${r.getFireRouterHome()}/etc/dhclient.conf.template`, {encoding: "utf8"});
       dhclientConf=this._overrideNTPoverDHCP(dhclientConf);
-      dhclientConf = dhclientConf.replace(/%ADDITIONAL_OPTIONS%/g, dhcpOptions.join("\n"));
+      // a function, so $& or $$ in an option value is written as typed
+      dhclientConf = dhclientConf.replace(/%ADDITIONAL_OPTIONS%/g, () => dhcpOptions.join("\n"));
       await fs.writeFileAsync(this._getDHClientConfigPath(), dhclientConf);
       await fs.writeFileAsync(this._getDHClientEnvPath(), this._getDHClientEnvContent());
+      // a lease announced from now on is the restarted client's
+      this._dhclientRestartTs = Date.now();
       await execFile("sudo", ["systemctl", "restart", `firerouter_dhclient@${this.name}`]).catch((err) => {
         this.fatal(`Failed to enable dhclient on interface ${this.name}: ${err.message}`);
       });
@@ -958,7 +1232,8 @@ class InterfaceBasePlugin extends Plugin {
 
   async applyDnsSettings() {
     if (this.isDHCP() || (this.networkConfig.nameservers && this.networkConfig.nameservers.length > 0) || (this.networkConfig.dns6Servers && this.networkConfig.dns6Servers.length > 0)) {
-      await fs.accessAsync(r.getInterfaceResolvConfPath(this.name), fs.constants.F_OK).then(() => {
+      // lstat, not access: older versions left a symlink into root-owned /run/resolvconf, and writing through it fails with EACCES
+      await fs.lstatAsync(r.getInterfaceResolvConfPath(this.name)).then(() => {
         this.log.info(`Remove old resolv conf for ${this.name}`);
         return fs.unlinkAsync(r.getInterfaceResolvConfPath(this.name));
       }).catch((err) => {});
@@ -1267,15 +1542,17 @@ class InterfaceBasePlugin extends Plugin {
 
   async setSysOpts() {
     if (this.networkConfig.sysOpts) {
+      // sysfs links such as device/ and subsystem/ lead out of the interface's directory, so compare resolved paths
+      const base = await fs.realpathAsync(`/sys/class/net/${this.name}`).catch(() => null);
       for (const key of Object.keys(this.networkConfig.sysOpts)) {
         const value = this.networkConfig.sysOpts[key];
-        // key names a file under /sys/class/net/<intf>/, reject anything that could escape it
-        if (!/^[A-Za-z0-9_.-]+$/.test(key)) {
-          this.log.error(`Invalid sys opt name ${key} of ${this.name}, ignore`);
+        const file = base && await fs.realpathAsync(`/sys/class/net/${this.name}/${key}`).catch(() => null);
+        if (!file || !file.startsWith(`${base}/`)) {
+          this.log.error(`Invalid or missing sys opt ${key} of ${this.name}, ignore`);
           continue;
         }
         // the script text is fixed, value and path are passed as positional args so a shell never parses them
-        await execFile("sudo", ["bash", "-c", 'echo "$1" > "$2"', "bash", String(value), `/sys/class/net/${this.name}/${key}`]).catch((err) => {
+        await execFile("sudo", ["bash", "-c", 'echo "$1" > "$2"', "bash", String(value), file]).catch((err) => {
           this.log.error(`Failed to set sys opt ${key} of ${this.name} to ${value}`, err.message);
         });
       }
@@ -1339,9 +1616,13 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async _getSysFSClassNetValue(key) {
-    const file = `/sys/class/net/${this.name}/${key}`;
+    return this._getSysFSClassNetValueOf(this.name, key);
+  }
+
+  async _getSysFSClassNetValueOf(intf, key) {
+    const file = `/sys/class/net/${intf}/${key}`;
     return fs.readFileAsync(file, "utf8").then(content => content.trim()).catch((err) => {
-      this.log.debug(`Failed to get ${key} of ${this.name}`, err.message);
+      this.log.debug(`Failed to get ${key} of ${intf}`, err.message);
       return null;
     });
   }
@@ -1357,6 +1638,8 @@ class InterfaceBasePlugin extends Plugin {
       if (state){
         result.active = state.active || false;
         result.inUse = state.inUse || false;
+        if (state.backup)
+          result.backup = true;
       }
     }
     return result;
@@ -1525,13 +1808,23 @@ class InterfaceBasePlugin extends Plugin {
     // hostname came from the default while the url came from the override, curl would ignore
     // --resolve and do an ordinary lookup instead of the wan specific one
     const extraConf = this.networkConfig && this.networkConfig.extra;
+    // the hostname is a dig operand in getDNSResult below, and execFile keeps it out of a shell but
+    // does not stop dig reading a value like "-felection" as an option. both candidates are caller
+    // supplied - the connectivity API passes its httpSites through as defaultTestURL - so the
+    // fallback has to clear the same bar as the override, and there is nothing left to test if it
+    // does not
+    const usableURL = (parsed) => parsed && parsed.hostname && util.isValidDNSName(parsed.hostname)
+      && (parsed.protocol === "http:" || parsed.protocol === "https:");
     let testURL = (extraConf && extraConf.httpTestURL) || defaultTestURL;
     let u = url.parse(testURL);
-    // an override is caller supplied, fall back rather than reaching curl with an unchecked url
-    if (!u.hostname || (u.protocol !== "http:" && u.protocol !== "https:")) {
+    if (!usableURL(u)) {
       this.log.error(`invalid http test url on ${this.name}:`, testURL);
       testURL = defaultTestURL;
       u = url.parse(testURL);
+      if (!usableURL(u)) {
+        this.log.error(`invalid default http test url on ${this.name}:`, testURL);
+        return null;
+      }
     }
     const hostname = u.hostname;
     const protocol = u.protocol;
@@ -1598,11 +1891,52 @@ class InterfaceBasePlugin extends Plugin {
 
     // keep bluetooth up if status code is 3xx
     if(result.statusCode >= 300 && result.statusCode < 400) {
+      // whoever checked, a check of this interface that found no portal before no longer holds
+      this.noteStateChange();
       this.log.info(`looks like ${this.name} has captive on, sending bluetooth control message...`);
       await pclient.publishAsync(Message.MSG_FIRERESET_BLUETOOTH_CONTROL, "1").catch((err) => {});
+      await this._onCaptivePortal(true);
+    } else if (result.statusCode >= 200 && result.statusCode < 300) {
+      await this._onCaptivePortal(false);
     }
 
     return result;
+  }
+
+  async _onCaptivePortal(detected) {
+    await this._setOSIException(detected);
+    // until firemain brings the VPN clients up, their dns confs send queries into a tunnel that is
+    // down, so the portal could not be resolved. Leaking that DNS to the WAN is the accepted cost
+    if (detected && !await this._isFireMainStarted()) {
+      const DNSPlugin = require('../dns/dns_plugin.js');
+      await DNSPlugin.removeVPNClientDnsConfs();
+    }
+  }
+
+  async _isFireMainStarted() {
+    return fs.accessAsync(FIREMAIN_TOUCH_FILE).then(() => true).catch(() => false);
+  }
+
+  // OSI drops kill-switch devices at boot, which would keep the one that has to log in to the
+  // captive portal away from it. Let new connections out of this wan, and DNS to the box, skip OSI
+  // while the portal is up. A failure leaves OSI in place, the pre-existing behaviour
+  async _setOSIException(on) {
+    const op = on ? "add" : "del";
+    const entries = [
+      ["osi_exception_set", `0.0.0.0/1,${this.name}`], ["osi_exception_set", `128.0.0.0/1,${this.name}`],
+      ["osi_exception_set6", `::/1,${this.name}`], ["osi_exception_set6", `8000::/1,${this.name}`],
+      // DNS to the box has no outgoing wan, so this knob is shared by all wans. Another wan still behind
+      // a portal adds it back on its next check
+      ["osi_dns_exception_knob", "0.0.0.0/1"], ["osi_dns_exception_knob", "128.0.0.0/1"],
+      ["osi_dns_exception_knob6", "::/1"], ["osi_dns_exception_knob6", "8000::/1"],
+    ];
+    for (const [set, entry] of entries) {
+      // re-adding with an explicit timeout pushes the expiry out while the portal is still detected
+      const args = ["ipset", op, "-!", set, entry].concat(on ? ["timeout", String(OSI_EXCEPTION_TIMEOUT)] : []);
+      await execFile("sudo", args).catch((err) => {
+        this.log.error(`Failed to ${op} OSI exception ${entry} in ${set} on ${this.name}`, err.message);
+      });
+    }
   }
 
   getWanStatus() {
@@ -2061,6 +2395,10 @@ class InterfaceBasePlugin extends Plugin {
     return null;
   }
 
+  async getActiveIntfs() {
+    return null;
+  }
+
   async _getRtId() {
     if (!this.isWAN())
       return null;
@@ -2071,7 +2409,7 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async state() {
-    let [mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, rtid, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, present, subIntfs] = await Promise.all([
+    let [mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, rtid, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, present, subIntfs, activeIntfs] = await Promise.all([
       this._getSysFSClassNetValue("address"),
       this._getSysFSClassNetValue("mtu"),
       this._getSysFSClassNetValue("carrier"),
@@ -2092,7 +2430,8 @@ class InterfaceBasePlugin extends Plugin {
       this.getOrigDNS6Nameservers(),
       this.getPrefixDelegations(),
       this.isInterfacePresent(),
-      this.getSubIntfs()
+      this.getSubIntfs(),
+      this.getActiveIntfs()
     ]);
     const ip4 = _.isEmpty(ip4s) ? null : ip4s[0];
     let wanConnState = null;
@@ -2101,7 +2440,39 @@ class InterfaceBasePlugin extends Plugin {
       wanConnState = this.getWANConnState() || {};
       wanTestResult = this._wanStatus; // use a different name to differentiate from existing wanConnState
     }
-    return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs};
+    return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs, activeIntfs};
+  }
+
+  // counts the events after which a check of this interface, e.g. one that passed seconds ago, no longer holds; a check with
+  // failures is one of them. Those of the interfaces it is set up on, e.g. the link of a pppoe, arrive here too and count as well
+  propagateEvent(e) {
+    const payload = event.getEventPayload(e);
+    const eventType = event.getEventType(e);
+    if (STATE_CHANGE_EVENTS.has(eventType)
+      || eventType === event.EVENT_WAN_CONN_CHECK && !(payload && payload.active && _.isEmpty(payload.failures)))
+      this.noteStateChange();
+    // a check of a WAN taking a new uplink ends the hold of change notifications once the uplink is joined: a passed one once
+    // routing has taken the WAN, which releases it, or a few seconds later if routing has nothing to change; a failed one once
+    // the lease is there
+    if (eventType === event.EVENT_WAN_CONN_CHECK && payload && payload.intf === this.name && pl.isPublishHoldJoined(this.name)) {
+      if (payload.active)
+        pl.releasePublishesLater(this.name, 10000, "check passed, routing unchanged", () => {
+          const routing = pl.getPluginInstance("routing", "global");
+          return Boolean(routing && routing.isDefaultRoutingApplyPending && routing.isDefaultRoutingApplyPending());
+        });
+      else
+        // whether or not another WAN is ready, the WAN has no address yet
+        Promise.resolve(this.isAwaitingNewUplinkLease ? this.isAwaitingNewUplinkLease() : false).then((awaiting) => {
+          if (!awaiting)
+            return pl.releasePublishes(this.name, "check failed");
+        }).catch(() => {});
+    }
+    super.propagateEvent(e);
+  }
+
+  // also when a change is known before its event arrives, e.g. a lease whose event is delayed
+  noteStateChange() {
+    this.stateChangeCount = (this.stateChangeCount || 0) + 1;
   }
 
   onEvent(e) {
@@ -2187,6 +2558,7 @@ class InterfaceBasePlugin extends Plugin {
           await this.applyDnsSettings().then(() => this.updateRouteForDNS()).catch((err) => {
             this.log.error(`Failed to apply DNS settings and update DNS route on ${this.name}`, err.message);
           })
+          this.onIpChangeApplied();
           this.markOutputConnection().catch((err) => {
             this.log.error(`Failed to add outgoing mark on ${this.name}`, err.message);
           })
@@ -2260,6 +2632,11 @@ class InterfaceBasePlugin extends Plugin {
           currentStatus.ready = true;
           changeDesc = { intf, ready: true, failures };
         }
+        if (!active) {
+          this.onWanCheckFailed().catch((err) => {
+            this.log.error(`Failed to handle the failed wan check on ${this.name}`, err.message);
+          });
+        }
         if (wasPendingTest) {
           const duration = this._pendingTestTimestamp ? (Math.floor(Date.now() / 1000) - this._pendingTestTimestamp) : 0;
           this.log.info(`Finished 1st wan status test (took ${duration} seconds) after config change, ${this.name} final status: `, currentStatus);
@@ -2277,6 +2654,14 @@ class InterfaceBasePlugin extends Plugin {
 
   isReady() {
     return this._wanConnState && this._wanConnState.ready || false;
+  }
+
+  // called once the DNS settings and routes of a new address of this WAN are in place
+  onIpChangeApplied() {
+  }
+
+  // called on every failed wan connectivity check of this interface, after its ready state is updated
+  async onWanCheckFailed() {
   }
 
   async publishWANStateChange(changeDesc) {
