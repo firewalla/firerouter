@@ -95,7 +95,7 @@ function fakeInterface(overrides = {}) {
     _publishChangeTo: (plugin) => subscribers.push(plugin),
     isInterfacePresent: async () => true,
     getIPv4Addresses: async () => null,
-    getDeprecatedIPv6Prefixes: async () => [],
+    getOldIPv6Prefixes: async () => [],
   }, overrides);
 }
 
