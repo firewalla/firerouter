@@ -137,10 +137,13 @@ class NetworkSetup {
     return interfaces;
   }
 
-  async getInterface(intf) {
+  // withState: false leaves out the state, which takes many commands
+  async getInterface(intf, withState = true) {
     const plugin = pl.getPluginInstance("interface", intf);
     if (!plugin)
       return null;
+    if (!withState)
+      return {config: plugin.networkConfig};
     const state = await plugin.state();
     return {config: plugin.networkConfig, state: state};
   }

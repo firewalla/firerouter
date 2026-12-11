@@ -94,6 +94,9 @@ class MDNSReflectorPlugin extends Plugin {
     const eventType = event.getEventType(e);
     switch (eventType) {
       case event.EVENT_IP_CHANGE: {
+        // only the address of its own interface matters
+        if (event.isAboutOtherIntf(e, this.name))
+          break;
         this._reapplyNeeded = true;
         pl.scheduleReapply();
         break;

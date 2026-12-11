@@ -22,6 +22,7 @@ const r = require('../util/firerouter')
 const { exec, execFile } = require('child-process-promise');
 const pl = require('../plugins/plugin_loader.js');
 const util = require('../util/util.js');
+const sensorLoader = require('../sensors/sensor_loader.js');
 
 const APSafeFreqs = [
   2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, // NO_IR: 2467, 2472,
@@ -285,9 +286,26 @@ class Platform {
   }
 
   async getModuleSrcVersion(moduleOrPath) {
-    const stdout = await execFile("modinfo", [moduleOrPath]).then((result) => result.stdout.toString()).catch(() => "");
-    const match = stdout.match(/^srcversion:\s*(\S+)/m);
-    return match ? match[1] : "";
+    return this.getModuleInfoField(moduleOrPath, "srcversion");
+  }
+
+  // Reads a field from the .modinfo section ("key=value\0" entries) of a module file.
+  // Unlike modinfo, this also works on files not named *.ko, e.g. <name>.ko.aarch64-none-linux-gnu-gcc
+  async getModuleInfoField(moduleOrPath, field) {
+    const koPath = moduleOrPath.includes('/')
+      ? moduleOrPath
+      : await execFile("modinfo", ["-n", moduleOrPath]).then((result) => result.stdout.trim()).catch(() => "");
+    if (!koPath) return "";
+    const content = await fsp.readFile(koPath).catch(() => null);
+    if (!content) return "";
+    const key = Buffer.from(`${field}=`);
+    let start = content.indexOf(key);
+    // a real entry starts right after the NUL that ends the previous one
+    while (start > 0 && content[start - 1] !== 0)
+      start = content.indexOf(key, start + 1);
+    if (start < 0) return "";
+    const end = content.indexOf(0, start + key.length);
+    return content.toString('utf8', start + key.length, end < 0 ? content.length : end).trim();
   }
 
   async getKernelModulesPath() {
@@ -320,14 +338,20 @@ class Platform {
     });
   }
 
-  async resetHardwareAddress(iface) {
+  async getPermanentMac(iface) {
     const permAddr = await exec(`sudo ethtool -P ${iface} | awk '{print $3}'`, {encoding: "utf8"}).then((result) => result.stdout.trim()).catch((err) => {
       log.error(`Failed to get permanent address of ${iface}`, err.message);
       return null;
     });
 
-    // 00:00:00:00:00:00 is invalid as a device mac addr
-    if (util.isValidMacAddress(permAddr) && permAddr !== "00:00:00:00:00:00") {
+    if (util.isValidMacAddress(permAddr) && permAddr !== "00:00:00:00:00:00")
+      return permAddr;
+    return null;
+  }
+
+  async resetHardwareAddress(iface) {
+    const permAddr = await this.getPermanentMac(iface);
+    if (permAddr) {
       await execFile("sudo", ["ip", "link", "set", iface, "address", permAddr]).catch((err) => {
         log.error(`Failed to revert hardware address of ${iface} to ${permAddr}`, err.message);
       });
@@ -358,7 +382,41 @@ class Platform {
 
   }
 
+  // interfaces whose driver rejects an MTU change while the link is up
+  getIntfsDownForMTU() {
+    return [];
+  }
+
   async setMTU(iface, mtu) {
+    const downIntfs = this.getIntfsDownForMTU();
+    if (downIntfs.length === 0) {
+      await this._setMTU(iface, mtu);
+      return;
+    }
+    // a bond passes its MTU on to its slaves, so those slaves have to be down instead
+    const slaves = await fsp.readFile(`/sys/class/net/${iface}/bonding/slaves`, {encoding: "utf8"})
+      .then(content => content.trim().split(/\s+/).filter(Boolean)).catch((err) => null);
+    const intfs = (slaves || [iface]).filter(intf => downIntfs.includes(intf));
+    const ifplug = intfs.length > 0 && sensorLoader.getSensor("IfPlugSensor");
+    try {
+      for (const intf of intfs) {
+        if (ifplug)
+          await ifplug.stopMonitoringInterface(intf);
+        await execFile("sudo", ["ip", "link", "set", intf, "down"]);
+      }
+      await this._setMTU(iface, mtu);
+    } finally {
+      for (const intf of intfs) {
+        await execFile("sudo", ["ip", "link", "set", intf, "up"]).catch((err) => {
+          log.error(`Failed to bring up ${intf} after setting MTU of ${iface}`, err.message);
+        });
+        if (ifplug)
+          await ifplug.startMonitoringInterface(intf);
+      }
+    }
+  }
+
+  async _setMTU(iface, mtu) {
     await execFile("sudo", ["ip", "link", "set", iface, "mtu", String(mtu)]).catch((err) => {
       log.error(`Failed to set MTU of ${iface} to ${mtu}`, err.message);
     });
@@ -469,6 +527,15 @@ class Platform {
   async prepareSwitchWifi() {
 
   }
+  // called right before the STA selects the uplink, the network id it selects, true if it disconnected the current uplink
+  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+    return false;
+  }
+
+  // called right before wpa_supplicant starts on a WLAN interface, with the networks its new config adds or changes
+  async prepareWpaSupplicantStart(intf, changedNetworks) {
+  }
+
 
   getWpaSupplicantDefaultConfig() {
     return [];
