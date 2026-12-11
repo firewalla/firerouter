@@ -946,6 +946,31 @@ class RoutingPlugin extends Plugin {
     this.propagateEvent(event.buildEvent(event.EVENT_WAN_SWITCHED, {}));
   }
 
+  // the WAN names of a routing config, in every shape apply() reads them from below. A name too many only keeps a WAN in
+  // the published status, one too few hides it, so this errs towards taking a key it does not apply
+  _configWanNames(networkConfig) {
+    const settings = _.get(networkConfig, "default");
+    if (!settings)
+      return [];
+    const names = [settings.viaIntf, settings.viaIntf2];
+    for (const key of ["viaIntfs", "backup.viaIntfs"]) {
+      const viaIntfs = _.get(settings, key);
+      if (_.isArray(viaIntfs))
+        names.push(...viaIntfs);
+    }
+    if (_.isArray(settings.nextHops))
+      names.push(...settings.nextHops.map(n => n && n.viaIntf));
+    return names.filter(name => _.isString(name));
+  }
+
+  // the WANs firewalla has heard of: the ones of the config before this one. On the first config of the process those of
+  // that config itself, a restart makes no WAN new to firewalla, which reloads the whole config on one
+  configure(networkConfig) {
+    if (networkConfig !== this.networkConfig)
+      this._knownWans = this._configWanNames(this.networkConfig || networkConfig);
+    super.configure(networkConfig);
+  }
+
   // a primary inherits ready/active by seq from the last apply's primary, a backup by name from the same backup, so reordering
   // the backups neither creates nor drops the one holding traffic. switchedOnLoss is what a lost interface
   // reports as wanSwitched, and only if it was active when switchedOnlyIfActive is set
@@ -976,12 +1001,14 @@ class RoutingPlugin extends Plugin {
     }
     if (backup)
       wanStatus[viaIntf].backup = true;
-    // a WAN new to this plugin holds a default or another WAN's ready until its first check here, and firewalla has not
-    // heard of it
+    // a WAN the config has just added holds a default or another WAN's ready until its first check here, and firewalla has
+    // not heard of it. Not a WAN that was in the config before, even with no status of it yet, as on the first apply after
+    // a restart: leaving one out of a publish makes firewalla read the WANs that are in it as every WAN there is
+    const added = _.isArray(this._knownWans) && !this._knownWans.includes(viaIntf);
     const lastOfIntf = lastWanStatus[viaIntf];
-    if (!lastOfIntf || lastOfIntf.untested)
+    if (added || (lastOfIntf && lastOfIntf.untested))
       wanStatus[viaIntf].untested = true;
-    if (!lastOfIntf || lastOfIntf.unannounced)
+    if (added || (lastOfIntf && lastOfIntf.unannounced))
       wanStatus[viaIntf].unannounced = true;
     if (await viaIntfPlugin.isInterfacePresent() === false) {
       delete wanStatus[viaIntf].untested;
@@ -1488,6 +1515,9 @@ class RoutingPlugin extends Plugin {
     }
 
     this.log.info(`Going to change global default routing in ${timeoutInterval} seconds...`);
+    // pending until the apply of the latest schedule has run, not one an earlier schedule started
+    const generation = this._defaultRoutingApplyGeneration = (this._defaultRoutingApplyGeneration || 0) + 1;
+    this._defaultRoutingApplyPending = true;
     this.applyActiveGlobalDefaultRoutingTask = setTimeout(() => {
       this.log.info("Apply active global default routing", Object.keys(this._wanStatus).map(i => {
         return {
@@ -1497,14 +1527,34 @@ class RoutingPlugin extends Plugin {
         };
       }));
       // in async context here
-      this._applyActiveGlobalDefaultRoutingAndNotify(true).then(() => {
+      this._applyActiveGlobalDefaultRoutingAndNotify(true).then(async () => {
+        // the LAN has internet through these now, what firewalla sets up for the change can follow. Not while a later schedule is
+        // still to apply
+        if (this._defaultRoutingApplyGeneration === generation)
+          for (const name of this._getActiveWANNames()) {
+            // a WAN still active on its old association or still without the lease of its new uplink, e.g. while another WAN's
+            // change was applied, is not up on the new one
+            const intfPlugin = pl.getPluginInstance("interface", name);
+            if (!pl.isPublishHoldJoined(name) || intfPlugin && intfPlugin.isAwaitingNewUplinkLease
+              && await intfPlugin.isAwaitingNewUplinkLease().catch(() => false))
+              continue;
+            pl.releasePublishes(name, "routing applied").catch(() => {});
+          }
         for (const desc of this._pendingChangeDescs)
           this._publishWANConnChangeWithStatus(desc);
         this._pendingChangeDescs = [];
       }).catch((err) => {
         this.log.error("Failed to apply active global default routing", err.message);
+      }).finally(() => {
+        if (this._defaultRoutingApplyGeneration === generation)
+          this._defaultRoutingApplyPending = false;
       });
     }, timeoutInterval * 1000);
+  }
+
+  // a change of the active default route scheduled, e.g. on a passed WAN check, and not applied yet
+  isDefaultRoutingApplyPending() {
+    return this._defaultRoutingApplyPending === true;
   }
 
   async enrichWanStatus(wanStatus) {
