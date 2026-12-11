@@ -471,6 +471,7 @@ describe('Test bridge interface plugin', function(){
         feed(sync, line("wlan5g_a", "disabled"), line("wlan5g_a", "blocking"));
         await settle();
         expect(stub.matching("mstpctl setportadminedge br0 wlan5g_a yes").length).to.be.equal(1);
+        expect(stub.matching("mstpctl setportbpdufilter br0 wlan5g_a yes").length).to.be.equal(1);
       });
 
       it('should set it again once, after the monitor restarted with a recreated bridge', async()=> {
@@ -501,6 +502,7 @@ describe('Test bridge interface plugin', function(){
         feed(sync, line("eth2", "blocking"), line("wlan5g_a.sta1", "blocking"), line("wlan5g_a", "forwarding"), line("wlan5g_a", "learning"));
         await settle();
         expect(stub.matching("setportadminedge").length).to.be.equal(0);
+        expect(stub.matching("setportbpdufilter").length).to.be.equal(0);
       });
     });
 
@@ -1129,6 +1131,22 @@ describe('Test bridge interface plugin', function(){
         // a port that is not blocked going down is no block event
         feed(sync, line("eth2", "disabled"));
         expect(events.length).to.be.equal(2);
+      });
+
+      it('should set an AP port already in the bridge as an edge port, and leave wired ones', async()=> {
+        const origAccess = fsp.access;
+        fsp.access = async (p) => { if (!p.includes("/wlan5g_a/phy80211")) throw new Error("ENOENT"); };
+        try {
+          stub.reset();
+          fsp.readFile = async () => "3\n";
+          await sync.startMonitor(["eth2", "wlan5g_a"]);
+          await settle();
+          expect(stub.matching("mstpctl setportadminedge br0 wlan5g_a yes").length).to.be.equal(1);
+          expect(stub.matching("mstpctl setportbpdufilter br0 wlan5g_a yes").length).to.be.equal(1);
+          expect(stub.matching("setportadminedge").length).to.be.equal(1);
+        } finally {
+          fsp.access = origAccess;
+        }
       });
 
       it('should not seed a member whose state cannot be read', async()=> {
