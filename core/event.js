@@ -26,6 +26,12 @@ function getEventPayload(event) {
   return event && event.payload;
 }
 
+// an event about another interface, e.g. a WAN's address change that reached a plugin on a VPN interface through routing
+function isAboutOtherIntf(event, intf) {
+  const payload = getEventPayload(event);
+  return Boolean(payload && payload.intf && payload.intf !== intf);
+}
+
 function suppressLogging(event) {
   event.logging = false;
 }
@@ -38,6 +44,7 @@ module.exports = {
   buildEvent: buildEvent,
   getEventType: getEventType,
   getEventPayload: getEventPayload,
+  isAboutOtherIntf: isAboutOtherIntf,
   suppressLogging: suppressLogging,
   isLoggingSuppressed: isLoggingSuppressed,
   EVENT_IF_UP: "ifup",
