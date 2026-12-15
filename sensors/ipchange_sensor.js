@@ -24,7 +24,9 @@ const fwpclient = require('../util/redis_manager.js').getPublishClient();
 class IPChangeSensor extends Sensor {
 
   async run() {
-    sclient.on("message", (channel, message) => {
+    sclient.on("message", async (channel, message) => {
+      // when it was announced, taken before anything below yields: a client restarted meanwhile is not the one that announced it
+      const receivedTs = Date.now();
       let eventType = event.EVENT_IP_CHANGE;
       switch (channel) {
         case "pppoe.ip_change":
@@ -51,6 +53,9 @@ class IPChangeSensor extends Sensor {
       const iface = message;
       const intfPlugin = pl.getPluginInstance("interface", iface);
       if (intfPlugin) {
+        // a check that passed before no longer holds from now on, not only once the delayed event arrives
+        if (typeof intfPlugin.noteStateChange === "function")
+          intfPlugin.noteStateChange();
         if (channel === "dhclient.ip_change" && intfPlugin.isWAN()) {
           // the lease's nameservers are known now, the event below waits for the delay and the apply lock before writing them,
           // while LAN dnsmasq reads the WAN's resolv.conf as soon as it changes
@@ -59,15 +64,21 @@ class IPChangeSensor extends Sensor {
           });
         }
         const e = event.buildEvent(eventType, { intf: iface });
-        if (this.config.delay) {
+        // the lease of an uplink a Wi-Fi WAN just joined is what it waits for, nothing to debounce: taken at once
+        const awaitingLease = eventType === event.EVENT_IP_CHANGE && typeof intfPlugin.isAwaitingLease === "function"
+          && await intfPlugin.isAwaitingLease().catch(() => false);
+        // false for one the old client announced before it was restarted for the new uplink, which waits for the delay
+        const newLease = !(eventType === event.EVENT_IP_CHANGE && typeof intfPlugin.onLeaseChanged === "function")
+          || intfPlugin.onLeaseChanged(receivedTs) !== false;
+        if (this.config.delay && !(awaitingLease && newLease)) {
           setTimeout(() => {
             intfPlugin.propagateEvent(e);
           }, this.config.delay * 1000);
         } else {
+          if (awaitingLease && newLease)
+            this.log.info(`Applying the lease ${iface} awaits after joining its uplink without delay`);
           intfPlugin.propagateEvent(e);
         }
-        if (eventType === event.EVENT_IP_CHANGE && typeof intfPlugin.onLeaseChanged === "function")
-          intfPlugin.onLeaseChanged();
         const uuid = intfPlugin.networkConfig && intfPlugin.networkConfig.meta && intfPlugin.networkConfig.meta.uuid;
         if (uuid) {
           // publish to redis db used by Firewalla

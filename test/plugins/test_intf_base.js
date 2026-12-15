@@ -49,7 +49,7 @@ describe('Test ipv6 prefix renumbering', function(){
     });
 
     afterEach(() => {
-      for (const f of [pdRecord, raRecord])
+      for (const f of [pdRecord, raRecord, this.plugin._getOldPrefixFilePath()])
         try { fs.unlinkSync(f); } catch (err) {}
     });
 
@@ -66,8 +66,8 @@ describe('Test ipv6 prefix renumbering', function(){
       ].join('\n');
 
       expect(this.plugin._parseIPv6AddrShow(stdout)).to.be.eql([
-        {addr: '2001:db8:aa::1/64', validLft: null},
-        {addr: '2001:db8:bb::1/64', validLft: 7195}
+        {addr: '2001:db8:aa::1/64'},
+        {addr: '2001:db8:bb::1/64'}
       ]);
       expect(this.plugin._parseIPv6AddrShow('')).to.be.eql([]);
     });
@@ -81,35 +81,117 @@ describe('Test ipv6 prefix renumbering', function(){
       expect(picked[0].expiresAt).to.be.equal(undefined);
     });
 
-    it('should carry an already deprecated prefix over a reapply that is not a renumbering', async() => {
+    it('should carry an already withdrawn prefix over a reapply that is not a renumbering', async() => {
       const live = new Set(['2001:db8:9:1::/64']);
       const picked = this.plugin._selectPrefixesToDeprecate(
         [{addr: '2001:db8:9:1::1/64'}],                       // nothing went away
-        [{addr: '2001:db8:7:1::1/64', expiresAt: 2400}], live);
-      expect(picked).to.be.eql([{addr: '2001:db8:7:1::1/64', prefix: '2001:db8:7:1::/64', expiresAt: 2400}]);
+        [{prefix: '2001:db8:7:1::/64', expiresAt: 2400}], live);
+      expect(picked).to.be.eql([{prefix: '2001:db8:7:1::/64', expiresAt: 2400}]);
     });
 
     it('should keep the carried-over prefix alongside a new renumbering', async() => {
       const live = new Set(['2001:db8:a:1::/64']);
       const picked = this.plugin._selectPrefixesToDeprecate(
         [{addr: '2001:db8:9:1::1/64'}],                       // 9 just went away
-        [{addr: '2001:db8:7:1::1/64', expiresAt: 2400}], live);  // 7 was already deprecated
+        [{prefix: '2001:db8:7:1::/64', expiresAt: 2400}], live);  // 7 was already withdrawn
       expect(picked).to.be.eql([
-        {addr: '2001:db8:9:1::1/64', prefix: '2001:db8:9:1::/64'},
-        {addr: '2001:db8:7:1::1/64', prefix: '2001:db8:7:1::/64', expiresAt: 2400}
+        {prefix: '2001:db8:9:1::/64'},
+        {prefix: '2001:db8:7:1::/64', expiresAt: 2400}
       ]);
     });
 
     it('should drop a carried-over prefix that is live again', async() => {
       const live = new Set(['2001:db8:7:1::/64']);
       const picked = this.plugin._selectPrefixesToDeprecate(
-        [{addr: '2001:db8:7:1::1/64'}], [{addr: '2001:db8:7:1::1/64', expiresAt: 2400}], live);
+        [{addr: '2001:db8:7:1::1/64'}], [{prefix: '2001:db8:7:1::/64', expiresAt: 2400}], live);
       expect(picked).to.be.eql([]);
     });
 
     it('should pick nothing when there is nothing to deprecate', async() => {
       expect(this.plugin._selectPrefixesToDeprecate([], [], new Set())).to.be.eql([]);
       expect(this.plugin._selectPrefixesToDeprecate(null, null, new Set())).to.be.eql([]);
+    });
+
+    describe('withdrawn prefix record', () => {
+      const now = () => Math.floor(Date.now() / 1000);
+
+      beforeEach(() => {
+        this.plugin.isLAN = () => true;
+        this.plugin.isIPv6Enabled = () => true;
+        this.plugin.configure({ipv6DelegateFrom: 'eth9'});
+        this.live = [];
+        this.plugin._getGlobalIPv6Addresses = async () => this.live;
+      });
+
+      it('should record a prefix that went away, bounded by the upstream lease', async() => {
+        const before = now();
+        await this.plugin._deprecateObsoleteIPv6Prefixes([{addr: '2001:db8:1:2::1/64'}]);
+        const records = await this.plugin.getOldIPv6Prefixes();
+        expect(records.map(r => r.prefix)).to.be.eql(['2001:db8:1:2::/64']);
+        expect(records[0].expiresAt).to.be.within(before + 3000, now() + 3000);   // pdRecord says 3000s left
+      });
+
+      it('should not renew a withdrawn prefix on the next apply', async() => {
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), JSON.stringify([{prefix: '2001:db8:1:2::/64', expiresAt: now() + 100}]));
+        const before = (await this.plugin.getOldIPv6Prefixes())[0].expiresAt;
+        await this.plugin._deprecateObsoleteIPv6Prefixes([]);
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([{prefix: '2001:db8:1:2::/64', expiresAt: before}]);
+      });
+
+      it('should forget a prefix once it is live again', async() => {
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), JSON.stringify([{prefix: '2001:db8:1:2::/64', expiresAt: now() + 100}]));
+        this.live = [{addr: '2001:db8:1:2::1/64'}];
+        await this.plugin._deprecateObsoleteIPv6Prefixes([]);
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+        expect(fs.existsSync(this.plugin._getOldPrefixFilePath())).to.be.equal(false);
+      });
+
+      it('should not report an expired prefix', async() => {
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), JSON.stringify([{prefix: '2001:db8:1:2::/64', expiresAt: now() - 1}]));
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+      });
+
+      it('should report nothing when there is no record', async() => {
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+      });
+
+      it('should not report an entry dnsmasq would refuse to start on', async() => {
+        const good = {prefix: '2001:db8:1:2::/64', expiresAt: now() + 100};
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), JSON.stringify([
+          good, null, {prefix: 5, expiresAt: now() + 100}, {prefix: 'nonsense', expiresAt: now() + 100},
+          {prefix: '2001:db8:1:3::/64', expiresAt: 'soon'}, {prefix: '2001:db8:1:4::/64', expiresAt: now() + 100.5}
+        ]));
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([good]);
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), '{"prefix": "2001:db8:1:2::/64"}');
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+      });
+
+      it('should forget the record when ipv6 is turned off', async() => {
+        fs.writeFileSync(this.plugin._getOldPrefixFilePath(), JSON.stringify([{prefix: '2001:db8:1:2::/64', expiresAt: now() + 100}]));
+        const stubbed = stub.build(StubbedInterfaceBasePlugin, "eth9", {enabled: true});
+        stubbed.isIPv6Enabled = () => false;
+        await stubbed.applyIpv6Settings();
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+      });
+
+      it('should record a renumbering through a reapply without putting the old address back', async() => {
+        const stubbed = stub.build(StubbedInterfaceBasePlugin, "eth9", {enabled: true, ipv6DelegateFrom: "eth9"});
+        stubbed.isLAN = () => true;
+        stubbed.isIPv6Enabled = () => true;
+        const lists = [[{addr: '2001:db8:1:2::1/64'}], [{addr: '2001:db8:1:7::1/64'}]];   // before the flush, after it
+        stubbed._getGlobalIPv6Addresses = async () => lists.shift();
+        stub.reset();
+        await stubbed.flushIP(6);
+        await stubbed._deprecateObsoleteIPv6Prefixes(stubbed._previousIP6s);
+        expect((await stubbed.getOldIPv6Prefixes()).map(r => r.prefix)).to.be.eql(['2001:db8:1:2::/64']);
+        expect(stub.matching("addr add")).to.be.eql([]);
+      });
+
+      it('should record nothing for a WAN', async() => {
+        this.plugin.isLAN = () => false;
+        await this.plugin._deprecateObsoleteIPv6Prefixes([{addr: '2001:db8:1:2::1/64'}]);
+        expect(await this.plugin.getOldIPv6Prefixes()).to.be.eql([]);
+      });
     });
 
     it('should give a statically configured prefix the full ceiling', async() => {
@@ -647,6 +729,19 @@ describe('Test interface base dhcp6', function(){
         await check("204,", "wlan0", false);
         expect(removals).to.equal(0);
       });
+    });
+
+    it('should count a portal it found as a change of the interface, no portal not', async() => {
+      for (const [output, counted] of [["302,http://portal.example.com/", 1], ["204,", 0]]) {
+        stub.reset();
+        stub.outputFor("curl ", output);
+        const plugin = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true});
+        plugin.isWAN = () => true;
+        plugin._isFireMainStarted = async () => true;
+        plugin.getDNSResult = async () => "192.0.2.10";
+        await plugin.checkHttpStatus("http://captive.example.com");
+        expect(plugin.stateChangeCount || 0, output).to.equal(counted);
+      }
     });
 
     it('should still return the result and try every entry when ipset fails', async() => {

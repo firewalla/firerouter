@@ -16,6 +16,7 @@
 'use strict';
 
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
+const Plugin = require('../plugin.js');
 
 const { exec, execFile } = require('child-process-promise');
 const pl = require('../plugin_loader.js');
@@ -281,11 +282,146 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   async apply() {
+    // a config that adds, changes or removes networks of a Wi-Fi WAN: what firewalla reloads for it waits until the WAN is up on
+    // the uplink it joins, held before wpa_supplicant starts or takes the new networks and before this reapply publishes
+    if (this.isWAN() && this._uplinkChangeTs && Date.now() - this._uplinkChangeTs < UPLINK_CHANGE_MAX_AGE)
+      pl.holdPublishes(this.name, "networks changed");
+    if (this._liveNetworks) {
+      const prevNetworks = this._liveNetworks;
+      delete this._liveNetworks;
+      if (await this._updateNetworksLive(prevNetworks)) {
+        // no routing apply follows to take it, a later one would take the network added here for an uplink switched to
+        delete this._uplinkChangeTs;
+        return;
+      }
+      // rebuilt in this reapply as for any other change of its own: the switch the app sends once the config is saved needs
+      // wpa_supplicant running on the new list
+      await this.flush();
+    }
     if (platform.wifiSD && await this.isInterfacePresent() && !await r.verifyPermanentMAC(this.name)) {
       this.log.error(`Permanent MAC address of ${this.name} is not valid, ignore it`);
       return;
     }
     await super.apply();
+  }
+
+  // the current list of networks, if the list is all newConfig changes on this Wi-Fi WAN: networks added, removed, edited or
+  // reordered. wpa_supplicant takes the new list as it runs, so the address of the WAN and everything set up on top of it stay,
+  // e.g. while the app adds an SSID to switch to
+  _networksOnlyChange(newConfig) {
+    if (!this.networkConfig || !newConfig || !this.isWAN() || this.networkConfig.enabled !== true)
+      return null;
+    if (!_.isEqual(_.omit(this.networkConfig, ["wpaSupplicant"]), _.omit(newConfig, ["wpaSupplicant"])))
+      return null;
+    const prev = this.networkConfig.wpaSupplicant;
+    const next = newConfig.wpaSupplicant;
+    if (!_.isObject(prev) || !_.isObject(next) || !_.isEqual(_.omit(prev, ["networks"]), _.omit(next, ["networks"])))
+      return null;
+    const prevNetworks = prev.networks || [];
+    const networks = next.networks || [];
+    if (!Array.isArray(prevNetworks) || !Array.isArray(networks) || _.isEqual(prevNetworks, networks))
+      return null;
+    return prevNetworks;
+  }
+
+  getConfigChangeType(newConfig) {
+    if (this._networksOnlyChange(newConfig))
+      return Plugin.CHANGE_SELF;
+    return super.getConfigChangeType(newConfig);
+  }
+
+  // a change of its own only while no other one is pending, e.g. a full one from an event
+  onConfigChanged(changeType) {
+    const pendingOther = this._reapplyNeeded === true && !this._selfOnlyChange;
+    super.onConfigChanged(changeType);
+    this._selfOnlyChange = changeType === Plugin.CHANGE_SELF && !pendingOther;
+  }
+
+  isFlushNeeded(newConfig) {
+    this._liveNetworks = (this._selfOnlyChange && this._networksOnlyChange(newConfig)) || null;
+    return !this._liveNetworks && super.isFlushNeeded(newConfig);
+  }
+
+  // puts the current list of networks into the running wpa_supplicant, the config file is rewritten first. Networks appended
+  // while its ids follow the list are added to it, so the uplink it is connected to stays. Any other change has it read the
+  // file again (reconfigure): it then leaves the uplink and joins by the new list, its ids follow the list again, which the
+  // Orange hold of a first join relies on. False on any failure, the interface is then rebuilt
+  async _updateNetworksLive(prevNetworks) {
+    const ctrlDir = `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}`;
+    const cli = async (...args) => (await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args)).stdout.trim();
+    const cliOK = async (...args) => util.expectWpaCliOK(await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args), args);
+    const networks = this.networkConfig.wpaSupplicant.networks || [];
+    const changedNetworks = this._changedNetworks || [];
+    this._changedNetworks = [];
+    try {
+      const status = await this.getWpaStatus();
+      if (!status.wpa_state)
+        throw new Error("wpa_supplicant is not running");
+      const ids = (await cli("list_networks")).split("\n").slice(1).filter(line => line.trim()).map(line => line.split("\t")[0]);
+      const appendOnly = networks.length > prevNetworks.length && _.isEqual(networks.slice(0, prevNetworks.length), prevNetworks)
+        && ids.length === prevNetworks.length && ids.every((id, i) => id === String(i));
+      await this.writeConfigFile();
+      if (appendOnly) {
+        // not connected, it joins a new network as soon as it has it, which the platform prepares as for a start
+        if (status.wpa_state !== "COMPLETED")
+          await this._prepareLiveStart(changedNetworks);
+        const blocks = await this._readNetworkBlocks();
+        for (let i = prevNetworks.length; i < networks.length; i++) {
+          const id = await cli("add_network");
+          if (id !== String(i))
+            throw new Error(`add_network gave id ${id} to network ${i}`);
+          for (const [key, value] of blocks[i] || [])
+            await cliOK("set_network", id, key, value).catch((err) => {
+              throw new Error(util.wpaCliFailureMessage(err, `set ${key} of network ${id} on ${this.name}`));
+            });
+          await cliOK("enable_network", id);
+        }
+        this.log.info(`Added ${networks.length - prevNetworks.length} network(s) to the running wpa_supplicant on ${this.name}, wpa_state ${status.wpa_state}`);
+      } else {
+        // it joins by the new list right away, as at a start
+        await this._prepareLiveStart(changedNetworks);
+        await cliOK("reconfigure");
+        this.log.info(`Had the running wpa_supplicant on ${this.name} read its ${networks.length} network(s) again, wpa_state was ${status.wpa_state}, network ids were ${ids}`);
+      }
+      return true;
+    } catch (err) {
+      this.log.error(`Failed to update the networks of the running wpa_supplicant on ${this.name}, falling back to a full reapply`, err.message);
+      this._changedNetworks = changedNetworks;
+      // what is set up on top of it is rebuilt by the next reapply: marked during this one, the loader would apply it later in
+      // this one without its flush
+      pl.acquireApplyLock(async () => {
+        for (const instance of this.changeSubscribers)
+          instance.propagateConfigChanged(Plugin.CHANGE_FULL);
+        pl.scheduleReapply();
+      });
+      return false;
+    }
+  }
+
+  async _prepareLiveStart(changedNetworks) {
+    await platform.prepareWpaSupplicantStart(this.name, changedNetworks).catch((err) => {
+      this.log.error(`Failed to prepare wpa_supplicant for the new networks on ${this.name}`, err.message);
+    });
+  }
+
+  // [key, value] pairs of each network block in the config file, in its order
+  async _readNetworkBlocks() {
+    const content = await fs.readFileAsync(this._getWpaSupplicantConfigPath(), {encoding: "utf8"});
+    const blocks = [];
+    let block = null;
+    for (const line of content.split("\n")) {
+      if (line === "network={") {
+        block = [];
+        blocks.push(block);
+      } else if (block && line.trim() === "}") {
+        block = null;
+      } else if (block) {
+        const idx = line.indexOf("=");
+        if (idx > 0)
+          block.push([line.substring(0, idx).trim(), line.substring(idx + 1)]);
+      }
+    }
+    return blocks;
   }
 
   async flush() {
@@ -342,19 +478,35 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   // the STA connected and the lease of its uplink has not arrived yet: a WAN check now would fail on the missing address and
   // take a new uplink for a failed one. Up to LEASE_WAIT_MAX, then a missing address counts as before. Only while no other WAN
   // is ready, with one the check goes on so that traffic fails over to it
+  // the last lease is often from another uplink, whose address the new one does not answer for: dhclient would request it
+  // for several seconds (INIT-REBOOT) before it asks for a lease. An uplink that knows the WAN offers the same address anyway
+  _getDHClientExtraStatements() {
+    return this.isWAN() ? ["reboot 0;"] : [];
+  }
+
   async isAwaitingLease() {
-    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
-      return false;
     if (this._readyWANs().some(wan => wan.name !== this.name))
+      return false;
+    return this.isAwaitingNewUplinkLease();
+  }
+
+  // the STA connected and the lease of its uplink has not arrived yet, whether or not another WAN is ready: a check of this WAN
+  // itself, e.g. the one the app asks for after a switch, waits for it in any case
+  async isAwaitingNewUplinkLease() {
+    if (!this.isWAN() || !this._awaitingLeaseSince || Date.now() - this._awaitingLeaseSince > LEASE_WAIT_MAX)
       return false;
     // the address of the old uplink may still be there until the flush below the connection, the wait ends on a new lease
     return await this.carrierState().catch(() => null) === "1";
   }
 
   // a new IPv4 lease, noted as dhclient reports it: its ip change event is delivered after a delay, one of the old uplink could
-  // arrive after the switch
-  onLeaseChanged() {
+  // arrive after the switch. While a lease is awaited after a join, only one of the client restarted for it counts: the old
+  // client may announce one before it is stopped. receivedTs: when it was announced. False for a lease that does not count
+  onLeaseChanged(receivedTs = Date.now()) {
+    if (this._awaitingLeaseSince && !((this._dhclientRestartTs || 0) >= this._awaitingLeaseSince && receivedTs >= this._dhclientRestartTs))
+      return false;
     this._leaseTs = Date.now();
+    return true;
   }
 
   // the DNS settings and routes of the lease are in place once its delayed ip change event is applied, a check before would fail
@@ -627,6 +779,8 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       this._awaitingLeaseSince = Date.now();
     if (eventType === event.EVENT_WPA_CONNECTED) {
       this.wpaConnectedTs = Date.now();
+      if (this.isWAN())
+        pl.holdPublishes(this.name, "uplink joined", true);
       // need to re-check connectivity status after wifi is switched
       this.setPendingTest(true);
       if (this.isDHCP()) {

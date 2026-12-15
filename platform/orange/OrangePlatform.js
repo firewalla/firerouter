@@ -235,73 +235,6 @@ class OrangePlatform extends Platform {
     }
   }
 
-  // Verifies src sha256, copies src→dst if different, verifies dst after copy, and on
-  // failure restores from file.restore (or removes dst if file.restore is '').
-  // Returns true if at least one file was changed and all integrity checks passed.
-  async _copyFilesWithIntegrity(fileList) {
-    for (const file of fileList) {
-      try {
-        const expectedHash = (await fsp.readFile(`${file.src}.sha256`, 'utf8')).trim();
-        const { stdout } = await execFile("sha256sum", [file.src]);
-        const actualHash = stdout.split(/\s+/)[0];
-        if (actualHash !== expectedHash) {
-          log.error(`Source file ${file.src} failed integrity check`);
-          return false;
-        }
-      } catch (err) {
-        log.error(`Failed to verify source file ${file.src}:`, err);
-        return false;
-      }
-    }
-    const copiedFiles = [];
-    for (const file of fileList) {
-      try {
-        await execFile("cmp", ["-s", file.src, file.dst]);
-      } catch (err) {
-        try {
-          await execFile("sudo", ["cp", "-f", file.src, file.dst]);
-          log.info(`Copied ${file.src} to ${file.dst}`);
-          copiedFiles.push(file);
-        } catch (copyErr) {
-          log.error(`Failed to copy ${file.src}:`, copyErr);
-          return false;
-        }
-      }
-    }
-    if (copiedFiles.length === 0) return false;
-    let integrityOk = true;
-    for (const file of copiedFiles) {
-      try {
-        const { stdout } = await execFile("sha256sum", [file.src, file.dst]);
-        const hashes = stdout.trim().split('\n').map(l => l.split(/\s+/)[0]);
-        if (hashes[0] !== hashes[1]) {
-          log.error(`Integrity check failed for ${file.dst}`);
-          integrityOk = false;
-          break;
-        }
-      } catch (err) {
-        log.error(`Failed to verify integrity of ${file.dst}:`, err);
-        integrityOk = false;
-        break;
-      }
-    }
-    if (!integrityOk) {
-      for (const file of copiedFiles) {
-        if (file.restore) {
-          await execFile("sudo", ["cp", "-f", file.restore, file.dst]).catch(err =>
-            log.error(`Failed to restore ${file.dst}:`, err)
-          );
-        } else {
-          await execFile("sudo", ["rm", "-f", file.dst]).catch(err =>
-            log.error(`Failed to remove ${file.dst}:`, err)
-          );
-        }
-      }
-      return false;
-    }
-    return copiedFiles;
-  }
-
   async _updateWifiKernelModule(includeCfg80211 = false) {
     const firerouter = r.getFireRouterHome();
     const kernelVersion = '6.6.104';
@@ -918,7 +851,7 @@ class OrangePlatform extends Platform {
       const b = prev[header] || {};
       for (const key of _.union(Object.keys(a), Object.keys(b)))
         if (a[key] !== b[key])
-          diffs.push(`${header} ${key}: ${/pass|psk|key/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
+          diffs.push(`${header} ${key}: ${/pass|psk|key|secret/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
     }
     return diffs.join("; ") || "unknown";
   }
@@ -1671,11 +1604,14 @@ class OrangePlatform extends Platform {
       return;
     // registered first, so a failure half way is released like the hold itself
     this._uplinkPin = {intf, id, ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
-    // wpa_cli exits 0 when wpa_supplicant replies FAIL
     const set = async (key, value) => {
-      const reply = (await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, key, value])).stdout.trim();
-      if (reply !== "OK")
-        throw new Error(`set_network ${id} ${key}: ${reply || "no reply"}`);
+      const args = ["set_network", id, key, value];
+      const result = await execFile(wpaCli[0], [...wpaCli.slice(1), ...args]);
+      try {
+        util.expectWpaCliOK(result, args);
+      } catch (err) {
+        throw new Error(`set_network ${id} ${key}: ${err.message}`);
+      }
     };
     try {
       await set("bssid", bss.bssid.toLowerCase());

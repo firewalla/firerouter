@@ -120,6 +120,11 @@ const ndppdConfDir = `${r.getUserConfigFolder()}/ndppd`;
 const mcproxyConfDir = `${r.getUserConfigFolder()}/mcproxy`;
 const dhcpcd6ConfDir = `${r.getUserConfigFolder()}/dhcpcd6`;
 
+// what a WAN check of the interface finds may differ after these: its link, uplink, address, DNS or presence changed
+const STATE_CHANGE_EVENTS = new Set([event.EVENT_IF_UP, event.EVENT_IF_DOWN, event.EVENT_WLAN_UP, event.EVENT_WLAN_DOWN,
+  event.EVENT_IP_CHANGE, event.EVENT_IP6_CHANGE, event.EVENT_DNS6_CHANGE, event.EVENT_IF_PRESENT, event.EVENT_IF_DISAPPEAR,
+  event.EVENT_WPA_CONNECTED, event.EVENT_WPA_DISCONNECTED]);
+
 class InterfaceBasePlugin extends Plugin {
 
   static async preparePlugin() {
@@ -144,14 +149,9 @@ class InterfaceBasePlugin extends Plugin {
     }
     if (!af || af == 6) {
       // Snapshot before the flush below wipes it, see _deprecateObsoleteIPv6Prefixes: a prefix that
-      // does not come back is a renumbering, and already deprecated ones have to be carried over.
-      if (this.isLAN()) {
-        this._previousIP6s = await this._getGlobalIPv6Addresses(false);
-        const snapshotTs = Date.now() / 1000;
-        this._previousDeprecatedIP6s = (await this._getGlobalIPv6Addresses(true)).map(({addr, validLft}) => ({
-          addr, expiresAt: _.isNumber(validLft) ? snapshotTs + validLft : null
-        }));
-      }
+      // does not come back is a renumbering.
+      if (this.isLAN())
+        this._previousIP6s = await this._getGlobalIPv6Addresses();
       // make sure to stop dhcpv6 client no matter if dhcp6 is enabled
       if (this.networkConfig.dhcp6) {
         await execFile("sudo", ["systemctl", "stop", `firerouter_dhcpcd6@${this.name}`]).catch((err) => {});
@@ -536,6 +536,7 @@ class InterfaceBasePlugin extends Plugin {
 
     if(disabled) {
       this._previousIP6s = null;
+      await this._saveOldIPv6Prefixes([]);
       return;
     }
 
@@ -724,9 +725,8 @@ class InterfaceBasePlugin extends Plugin {
       // TODO: do not support static dns nameservers for IPv6 currently
     }
     // the new addresses are in place now, so this can tell which prefixes are really gone
-    await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s, this._previousDeprecatedIP6s);
+    await this._deprecateObsoleteIPv6Prefixes(this._previousIP6s);
     this._previousIP6s = null;
-    this._previousDeprecatedIP6s = null;
   }
 
   async reapplyIpv6Settings() {
@@ -750,8 +750,8 @@ class InterfaceBasePlugin extends Plugin {
     return `${addr.startAddress().correctForm()}/${addr.subnetMask}`;
   }
 
-  async _getGlobalIPv6Addresses(deprecated) {
-    return exec(`ip -6 -o addr show dev ${this.name} scope global ${deprecated ? "deprecated" : "-deprecated"}`, {encoding: "utf8"})
+  async _getGlobalIPv6Addresses() {
+    return exec(`ip -6 -o addr show dev ${this.name} scope global -deprecated`, {encoding: "utf8"})
       .then((result) => this._parseIPv6AddrShow(result.stdout))
       .catch((err) => {
         this.log.debug(`Failed to list ipv6 addresses of ${this.name}`, err.message);
@@ -761,36 +761,34 @@ class InterfaceBasePlugin extends Plugin {
 
   _parseIPv6AddrShow(stdout) {
     return (stdout || "").trim().split("\n").filter(line => line.length > 0).map((line) => {
-      const validLft = line.match(/valid_lft (\d+)sec/);
-      return {addr: line.trim().split(/\s+/)[3], validLft: validLft && Number(validLft[1])};
+      return {addr: line.trim().split(/\s+/)[3]};
     }).filter(a => a.addr && a.addr.includes("/"));
   }
 
-  async getDeprecatedIPv6Prefixes() {
-    const deprecated = await this._getGlobalIPv6Addresses(true);
-    if (_.isEmpty(deprecated))
-      return [];
-    const livePrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
-    const prefixes = [];
-    for (const {addr, validLft} of deprecated) {
-      const prefix = this._getIPv6PrefixCidr(addr);
-      // a prefix that is live again is not being renumbered away from after all
-      if (!prefix || !validLft || validLft <= 0 || livePrefixes.has(prefix) || prefixes.some(p => p.prefix === prefix))
-        continue;
-      prefixes.push({prefix, validLft});
-    }
-    return prefixes;
+  // Withdrawn prefixes dnsmasq still advertises as deprecated on this LAN, [{prefix, expiresAt}].
+  // Kept in /dev/shm by interface name, so they survive a re-apply but not a reboot.
+  _getOldPrefixFilePath() {
+    return `/dev/shm/firerouter_old_prefix.${this.name}`;
   }
 
-  async _flushDeprecatedIPv6Addresses() {
-    for (const {addr} of await this._getGlobalIPv6Addresses(true)) {
-      await exec(`sudo ip -6 addr del ${addr} dev ${this.name}`).catch((err) => {
-        this.log.debug(`Failed to remove deprecated ipv6 addr ${addr} from ${this.name}`, err.message);
-      });
-    }
+  async getOldIPv6Prefixes() {
+    const records = await fs.readFileAsync(this._getOldPrefixFilePath(), {encoding: "utf8"}).then(JSON.parse).catch((err) => []);
+    const now = Date.now() / 1000;
+    // a bad line makes dnsmasq refuse to start for every LAN, so only well-formed entries get out of here
+    return (Array.isArray(records) ? records : []).filter(r => r && typeof r.prefix === "string" && new Address6(r.prefix).isValid()
+      && Number.isInteger(r.expiresAt) && r.expiresAt > now);
   }
 
-  _selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes) {
+  async _saveOldIPv6Prefixes(records) {
+    if (records.length === 0)
+      return fs.unlinkAsync(this._getOldPrefixFilePath()).catch((err) => {});
+    // advertising a withdrawn prefix is best effort, a full /dev/shm must not fail the apply
+    await fs.writeFileAsync(this._getOldPrefixFilePath(), JSON.stringify(records)).catch((err) => {
+      this.log.warn(`Failed to record withdrawn ipv6 prefixes of ${this.name}`, err.message);
+    });
+  }
+
+  _selectPrefixesToDeprecate(previousIP6s, oldPrefixes, currentPrefixes) {
     const seen = new Set();
     const result = [];
     for (const {addr} of previousIP6s || []) {
@@ -798,42 +796,31 @@ class InterfaceBasePlugin extends Plugin {
       if (!prefix || currentPrefixes.has(prefix) || seen.has(prefix))
         continue;
       seen.add(prefix);
-      result.push({addr, prefix});
+      result.push({prefix});
     }
-    for (const {addr, expiresAt} of previousDeprecatedIP6s || []) {
-      const prefix = this._getIPv6PrefixCidr(addr);
-      if (!prefix || currentPrefixes.has(prefix) || seen.has(prefix))
+    for (const {prefix, expiresAt} of oldPrefixes || []) {
+      if (currentPrefixes.has(prefix) || seen.has(prefix))
         continue;
       seen.add(prefix);
-      result.push({addr, prefix, expiresAt});
+      result.push({prefix, expiresAt});
     }
     return result;
   }
 
-  async _deprecateObsoleteIPv6Prefixes(previousIP6s, previousDeprecatedIP6s) {
-    if (!this.isLAN() || !this.isIPv6Enabled() || (_.isEmpty(previousIP6s) && _.isEmpty(previousDeprecatedIP6s)))
+  async _deprecateObsoleteIPv6Prefixes(previousIP6s) {
+    if (!this.isLAN() || !this.isIPv6Enabled())
       return;
-    await this._flushDeprecatedIPv6Addresses();
-    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses(false)).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
-    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, previousDeprecatedIP6s, currentPrefixes);
+    const currentPrefixes = new Set((await this._getGlobalIPv6Addresses()).map(a => this._getIPv6PrefixCidr(a.addr)).filter(Boolean));
+    const toDeprecate = this._selectPrefixesToDeprecate(previousIP6s, await this.getOldIPv6Prefixes(), currentPrefixes);
 
-    for (const {addr, prefix, expiresAt} of toDeprecate) {
-      let lifetime;
-      if (_.isNumber(expiresAt)) {
-        const remaining = Math.round(expiresAt - Date.now() / 1000);
-        if (remaining <= 0) {
-          this.log.info(`Previous deprecation window for ${prefix} on ${this.name} has run out, not renewing it`);
-          continue;
-        }
-        lifetime = remaining;
-      } else {
-        lifetime = this._clampDeprecationLifetime(await this._getDeprecationLifetime(prefix));
-      }
-      this.log.info(`Deprecating previous ipv6 prefix ${prefix} on ${this.name} for ${lifetime} seconds`);
-      await exec(`sudo ip -6 addr add ${addr} dev ${this.name} preferred_lft 0 valid_lft ${lifetime}`).catch((err) => {
-        this.log.warn(`Failed to deprecate ipv6 addr ${addr} on ${this.name}`, err.message);
-      });
+    const records = [];
+    for (const {prefix, expiresAt} of toDeprecate) {
+      // a prefix that was already withdrawn keeps its window, it is never renewed by a re-apply
+      const expiry = _.isNumber(expiresAt) ? expiresAt : Date.now() / 1000 + this._clampDeprecationLifetime(await this._getDeprecationLifetime(prefix));
+      this.log.info(`Deprecating previous ipv6 prefix ${prefix} on ${this.name} until ${Math.floor(expiry)}`);
+      records.push({prefix, expiresAt: Math.floor(expiry)});
     }
+    await this._saveOldIPv6Prefixes(records);
   }
 
   _clampDeprecationLifetime(lifetime) {
@@ -1205,15 +1192,22 @@ class InterfaceBasePlugin extends Plugin {
     return lines;
   }
 
+  // dhclient statements of this interface besides the options it sends
+  _getDHClientExtraStatements() {
+    return [];
+  }
+
   async applyIpSettings() {
     if (this.networkConfig.dhcp) {
-      const dhcpOptions = this._getDHClientSendOptions();
+      const dhcpOptions = this._getDHClientSendOptions().concat(this._getDHClientExtraStatements());
       let dhclientConf = await fs.readFileAsync(`${r.getFireRouterHome()}/etc/dhclient.conf.template`, {encoding: "utf8"});
       dhclientConf=this._overrideNTPoverDHCP(dhclientConf);
       // a function, so $& or $$ in an option value is written as typed
       dhclientConf = dhclientConf.replace(/%ADDITIONAL_OPTIONS%/g, () => dhcpOptions.join("\n"));
       await fs.writeFileAsync(this._getDHClientConfigPath(), dhclientConf);
       await fs.writeFileAsync(this._getDHClientEnvPath(), this._getDHClientEnvContent());
+      // a lease announced from now on is the restarted client's
+      this._dhclientRestartTs = Date.now();
       await execFile("sudo", ["systemctl", "restart", `firerouter_dhclient@${this.name}`]).catch((err) => {
         this.fatal(`Failed to enable dhclient on interface ${this.name}: ${err.message}`);
       });
@@ -1897,6 +1891,8 @@ class InterfaceBasePlugin extends Plugin {
 
     // keep bluetooth up if status code is 3xx
     if(result.statusCode >= 300 && result.statusCode < 400) {
+      // whoever checked, a check of this interface that found no portal before no longer holds
+      this.noteStateChange();
       this.log.info(`looks like ${this.name} has captive on, sending bluetooth control message...`);
       await pclient.publishAsync(Message.MSG_FIRERESET_BLUETOOTH_CONTROL, "1").catch((err) => {});
       await this._onCaptivePortal(true);
@@ -2445,6 +2441,38 @@ class InterfaceBasePlugin extends Plugin {
       wanTestResult = this._wanStatus; // use a different name to differentiate from existing wanConnState
     }
     return {mac, mtu, carrier, duplex, speed, operstate, txBytes, rxBytes, ip4, ip4s, routableSubnets, ip6, gateway, gateway6, dns, origDns, dns6, origDns6, pds, rtid, wanConnState, wanTestResult, present, subIntfs, activeIntfs};
+  }
+
+  // counts the events after which a check of this interface, e.g. one that passed seconds ago, no longer holds; a check with
+  // failures is one of them. Those of the interfaces it is set up on, e.g. the link of a pppoe, arrive here too and count as well
+  propagateEvent(e) {
+    const payload = event.getEventPayload(e);
+    const eventType = event.getEventType(e);
+    if (STATE_CHANGE_EVENTS.has(eventType)
+      || eventType === event.EVENT_WAN_CONN_CHECK && !(payload && payload.active && _.isEmpty(payload.failures)))
+      this.noteStateChange();
+    // a check of a WAN taking a new uplink ends the hold of change notifications once the uplink is joined: a passed one once
+    // routing has taken the WAN, which releases it, or a few seconds later if routing has nothing to change; a failed one once
+    // the lease is there
+    if (eventType === event.EVENT_WAN_CONN_CHECK && payload && payload.intf === this.name && pl.isPublishHoldJoined(this.name)) {
+      if (payload.active)
+        pl.releasePublishesLater(this.name, 10000, "check passed, routing unchanged", () => {
+          const routing = pl.getPluginInstance("routing", "global");
+          return Boolean(routing && routing.isDefaultRoutingApplyPending && routing.isDefaultRoutingApplyPending());
+        });
+      else
+        // whether or not another WAN is ready, the WAN has no address yet
+        Promise.resolve(this.isAwaitingNewUplinkLease ? this.isAwaitingNewUplinkLease() : false).then((awaiting) => {
+          if (!awaiting)
+            return pl.releasePublishes(this.name, "check failed");
+        }).catch(() => {});
+    }
+    super.propagateEvent(e);
+  }
+
+  // also when a change is known before its event arrives, e.g. a lease whose event is delayed
+  noteStateChange() {
+    this.stateChangeCount = (this.stateChangeCount || 0) + 1;
   }
 
   onEvent(e) {

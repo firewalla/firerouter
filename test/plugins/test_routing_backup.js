@@ -88,6 +88,8 @@ function setup(def, wans, pluginConfig = {smooth_failover: true}) {
   plugin.scheduleApplyActiveGlobalDefaultRouting = (desc) => { plugin.scheduled.push(desc); };
   // seed ready/active as the last apply left them: apply() inherits them by seq, or by name for a backup
   const backups = (def.backup && def.backup.viaIntfs) || [];
+  // the config before this one, as configure() records it: the same WANs unless a test says otherwise
+  plugin._knownWans = wans.map(w => w.name);
   plugin._wanStatus = {};
   wans.forEach((w, seq) => {
     plugin._wanStatus[w.name] = {seq, ready: w.ready !== false, active: w.active === true, backup: backups.includes(w.name)};
@@ -287,6 +289,7 @@ describe('Test global routing plugin', function() {
     // wlan0 is what the app just added: the last apply has no status of it
     async function addWlan(wans) {
       const ctx = setup(PS, wans);
+      ctx.plugin._knownWans = wans.map(w => w.name).filter(name => name !== 'wlan0');
       delete ctx.plugin._wanStatus.wlan0;
       await ctx.plugin.apply();
       return ctx;
@@ -342,6 +345,43 @@ describe('Test global routing plugin', function() {
       expect(plugin.published).to.have.lengthOf(1);
     });
 
+    it('carries every WAN of the first apply of the process, none of them is new to firewalla', async() => {
+      // a restarted firerouter has no status of its own yet, every WAN looks new to the plugin
+      const {plugin, intfs} = setup(PS, [{name: 'eth0', pendingTest: true}, {name: 'wlan0', pendingTest: true}]);
+      plugin._wanStatus = {};
+      await plugin.apply();
+      expect(plugin._wanStatus.eth0.untested).to.be.undefined;
+      expect(plugin._wanStatus.wlan0.untested).to.be.undefined;
+      intfs.wlan0.o.pendingTest = false;
+      intfs.wlan0.o.ready = false;
+      connCheck(plugin, 'wlan0');
+      await settle();
+      expect(plugin.published).to.have.lengthOf(1);
+      expect(Object.keys(plugin.published[0].currentStatus)).to.deep.equal(['eth0', 'wlan0']);
+    });
+
+    it('still holds back a WAN the config adds on the first apply of the process, and announces it', async() => {
+      // firerouter's own start applies nothing, so the config that adds a WAN can be the first apply of the process
+      const {plugin, intfs} = setup({type: 'primary_standby', viaIntfs: ['eth0', 'eth1', 'wlan0'], failback: true},
+        [{name: 'eth0'}, {name: 'eth1'}, {name: 'wlan0', pendingTest: true}]);
+      plugin._wanStatus = {};
+      plugin._knownWans = ['eth0', 'eth1'];
+      await plugin.apply();
+      expect(plugin._wanStatus.wlan0.untested).to.be.true;
+      expect(plugin._wanStatus.wlan0.unannounced).to.be.true;
+      expect(plugin._wanStatus.eth0.untested).to.be.undefined;
+      expect(plugin._wanStatus.eth1.unannounced).to.be.undefined;
+      // a WAN that is not new fails its first check while the added one is still in its own
+      intfs.eth1.o.ready = false;
+      connCheck(plugin, 'eth1');
+      await settle();
+      expect(summary(plugin)).to.deep.equal([['eth1', false, false, false, ['eth0', 'eth1']]]);
+      intfs.wlan0.o.pendingTest = false;
+      connCheck(plugin, 'wlan0');
+      await settle();
+      expect(summary(plugin)[1]).to.deep.equal(['wlan0', true, false, true, ['eth0', 'eth1', 'wlan0']]);
+    });
+
     it('keeps the announcement across an apply before the first check', async() => {
       const {plugin} = await addWlan([{name: 'eth0'}, {name: 'wlan0'}]);
       await plugin.apply();
@@ -354,6 +394,7 @@ describe('Test global routing plugin', function() {
     it('leaves a new WAN on its first check out of another WAN\'s publish', async() => {
       const {plugin, intfs} = setup({type: 'primary_standby', viaIntfs: ['eth0', 'eth1', 'wlan0'], failback: true},
         [{name: 'eth0'}, {name: 'eth1'}, {name: 'wlan0', pendingTest: true}]);
+      plugin._knownWans = ['eth0', 'eth1'];
       delete plugin._wanStatus.wlan0;
       await plugin.apply();
       intfs.eth1.o.ready = false;
