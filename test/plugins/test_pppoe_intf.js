@@ -212,3 +212,296 @@ describe('Test pppoe interface dhcpcd lease6 removal', function(){
     expect(stub.matching("rm -f /var/lib/dhcpcd/pppoe0.lease6")).to.have.lengthOf(1);
   });
 });
+
+// preparePlugin replaces the in-tree pppoe.ko with the platform's own build, so a PPPoE WAN does
+// not forward UDP with broken checksums. A box keeps its WAN across an ordinary firerouter
+// restart, so the module may only be touched on the upgrade that actually changes it.
+describe('Test pppoe kernel module install', function(){
+  this.timeout(30000);
+
+  const r = require('../../util/firerouter.js');
+  const Platform = stub.load(require.resolve('../../platform/Platform.js'));
+  const KERNEL = "6.6.104";
+  const SRC = `${r.getFireRouterHome()}/platform/orange/files/kernel_modules/${KERNEL}/pppoe.ko`;
+  const DST = `/lib/modules/${KERNEL}/kernel/drivers/net/ppp/pppoe.ko`;
+  const UNIT = "firerouter_pppd@pppoe0.service";
+  const OTHER_ID = "0".repeat(40);
+
+  // the build-id the kernel would report for a box running the module this platform ships, read
+  // out of the real .ko by the code under test
+  let shippedId;
+  before(async() => {
+    shippedId = await new Platform()._gnuBuildId(SRC);
+  });
+
+  // loaded: what /sys/module/pppoe says the kernel is running - a build-id, null when the module
+  // cannot be identified, or "none" for a boot where pppd has yet to load it.
+  // onDisk: what sits at DST, which modprobe is the one that loads - "shipped" for the module this
+  // platform ships, i.e. an install that went through. DST is not a real file on a developer
+  // machine, so the read of it is stood in for here.
+  const platformWith = (loaded, onDisk = "shipped") => {
+    const platform = new Platform();
+    platform.getName = () => "orange";
+    platform._isPPPoEKernelModuleLoaded = async () => loaded !== "none";
+    platform._loadedPPPoEBuildId = async () => (loaded === "none" ? null : loaded);
+    const realGnuBuildId = platform._gnuBuildId.bind(platform);
+    platform._gnuBuildId = async (path) =>
+      path === DST ? (onDisk === "shipped" ? shippedId : onDisk) : realGnuBuildId(path);
+    return platform;
+  };
+
+  const arrange = () => {
+    stub.reset();
+    const hash = fs.readFileSync(`${SRC}.sha256`, "utf8").trim();
+    stub.outputFor("uname -r", `${KERNEL}\n`);
+    // sha256sum is asked for the source alone, then for source and destination together
+    stub.outputFor("sha256sum", (cmd) =>
+      cmd.trim().split(/\s+/).slice(1).map(f => `${hash}  ${f}`).join("\n") + "\n");
+  };
+
+  const moduleCalls = () => stub.calls.filter(c =>
+    /cp -f|depmod|rmmod|modprobe|systemctl (stop|start) firerouter_pppd/.test(c));
+
+  after(() => {
+    // the stub is baked into the module's captured execFile, drop it so other suites get the real one
+    delete require.cache[require.resolve('../../platform/Platform.js')];
+  });
+
+  it('should read the build-id out of the shipped module', () => {
+    expect(shippedId).to.match(/^[0-9a-f]{40}$/);
+  });
+
+  it('should touch nothing when the module on disk is already the shipped one', async() => {
+    arrange();
+    // cmp resolving is cmp(1) reporting the two files identical
+    await platformWith(shippedId).installPPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should install the module without touching the running one or any pppd', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    // the whole point of #11887: installing the file redials nothing. Swapping the loaded module
+    // here would take a PPPoE WAN down in a window where only a later, separate apply - which the
+    // caller may never reach - puts its routes back
+    await platformWith(OTHER_ID).installPPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+    ]);
+  });
+
+  it('should not install a module that fails its integrity check', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("sha256sum");
+    await platformWith(OTHER_ID).installPPPoEKernelModule();
+    expect(stub.matching(`cp -f ${SRC}`)).to.be.empty;
+    expect(stub.matching("depmod")).to.be.empty;
+  });
+
+  it('should check a newly installed module loads, on a boot, and leave it unloaded for pppd', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith("none").installPPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      "sudo rmmod pppoe",
+    ]);
+    // nothing is running yet, so no WAN is interrupted
+    expect(stub.matching("systemctl")).to.be.empty;
+  });
+
+  it('should put the image module back on a boot when the new one will not load', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("modprobe pppoe");
+    // without this the box would come up on a module pppd cannot load, and the next boot would
+    // install the same one again
+    await platformWith("none").installPPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      `sudo cp -f /media/root-ro${DST} ${DST}`,
+      "sudo depmod -a",
+    ]);
+  });
+
+  it('should touch nothing on a boot when the module was already installed', async() => {
+    arrange();
+    await platformWith("none").installPPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should install the module before the rest of preparePlugin', async() => {
+    stub.reset();
+    const loader = require('../../platform/PlatformLoader.js');
+    const callsBeforeInstall = [];
+    const orig = loader.platform;
+    // the plugin resolves the platform when it is required, so hand it the fake before loading it
+    loader.platform = {installPPPoEKernelModule: async () => callsBeforeInstall.push(stub.calls.length)};
+    const resolved = require.resolve('../../plugins/interface/pppoe_intf_plugin.js');
+    try {
+      await stub.load(resolved).preparePlugin();
+    } finally {
+      loader.platform = orig;
+      delete require.cache[resolved];
+    }
+    // the file is in place first, so a boot cannot start pppd on the old one
+    expect(callsBeforeInstall).to.deep.equal([0]);
+    expect(stub.matching("ip-up.d")).to.not.be.empty;
+  });
+
+  describe('reloading it from the interface apply', function(){
+
+    it('should do nothing when the kernel already runs the shipped module', async() => {
+      arrange();
+      await platformWith(shippedId).reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.be.empty;
+    });
+
+    it('should swap the module without stopping or starting any pppd', async() => {
+      arrange();
+      // the flush has already stopped this interface's pppd and the apply restarts it right after,
+      // so the module is swapped inside a redial that was going to happen either way
+      await platformWith(OTHER_ID).reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.deep.equal([
+        "sudo rmmod pppoe",
+        "sudo modprobe pppoe",
+      ]);
+      expect(stub.matching("systemctl")).to.be.empty;
+    });
+
+    it('should keep trying to unload while the session is still being torn down', async() => {
+      arrange();
+      // the stopped pppd has not released the module yet on the first attempt
+      stub.failOn("rmmod pppoe", 2);
+      await platformWith(OTHER_ID).reloadPPPoEKernelModuleIfIdle();
+      // the upgrade this runs in is the one that has to end with the fixed module loaded, so a
+      // module that is busy for a moment must not cost the whole swap
+      expect(stub.matching("rmmod pppoe")).to.have.lengthOf(3);
+      expect(stub.matching("modprobe pppoe")).to.have.lengthOf(1);
+      expect(stub.matching("systemctl")).to.be.empty;
+    });
+
+    it('should check the module once and not again on every later apply', async() => {
+      arrange();
+      const platform = platformWith(OTHER_ID);
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.have.lengthOf(2);  // rmmod, modprobe
+      const after = stub.calls.length;
+      // a config change applies the interface again, and nothing can have changed the module
+      // since: installPPPoEKernelModule() runs once per process
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      expect(stub.calls.length, "a later apply still ran commands").to.equal(after);
+    });
+
+    it('should keep checking while a session still holds the module', async() => {
+      arrange();
+      const platform = platformWith(OTHER_ID);
+      stub.failOn("rmmod pppoe");
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      stub.reset();
+      arrange();
+      // the swap never happened, so it is the one outcome that has to be retried
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      expect(stub.matching("rmmod pppoe")).to.not.be.empty;
+    });
+
+    it('should leave a module another PPPoE session still holds alone', async() => {
+      arrange();
+      stub.failOn("rmmod pppoe");
+      await platformWith(OTHER_ID).reloadPPPoEKernelModuleIfIdle();
+      // taking that WAN down here would leave it without the routes only its own apply restores,
+      // so the swap waits for an apply that covers it, or for the next boot
+      expect(stub.matching("rmmod pppoe")).to.have.lengthOf(5);
+      expect(stub.matching("modprobe")).to.be.empty;
+      expect(stub.matching(`cp -f /media/root-ro${DST}`)).to.be.empty;
+      expect(stub.matching("systemctl")).to.be.empty;
+    });
+
+    it('should not swap for a module the install never put on disk', async() => {
+      arrange();
+      // the integrity check rejected the shipped file, so DST still holds the module the kernel is
+      // already running: reloading would unload a working module to load the same one back
+      await platformWith(OTHER_ID, OTHER_ID).reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.be.empty;
+    });
+
+    it('should leave the loaded module alone when it cannot be identified', async() => {
+      arrange();
+      await platformWith(null).reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.be.empty;
+    });
+
+    it('should leave the module to pppd when nothing is loaded', async() => {
+      arrange();
+      const platform = platformWith("none");
+      // reading an id here would be reading it off a module that is not there: the two ids would
+      // come back unequal-and-unreadable and the boot path would log a failure to identify a
+      // module nobody has loaded yet
+      let idsRead = 0;
+      const gnuBuildId = platform._gnuBuildId.bind(platform);
+      platform._gnuBuildId = (...args) => { idsRead++; return gnuBuildId(...args); };
+      await platform.reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.be.empty;
+      expect(idsRead).to.equal(0);
+    });
+
+    it('should put the image module back when the shipped one will not load', async() => {
+      arrange();
+      // only the load of the shipped module fails, so the fallback has to be seen loading the image's
+      stub.failOn("modprobe pppoe", 1);
+      await platformWith(OTHER_ID).reloadPPPoEKernelModuleIfIdle();
+      expect(moduleCalls()).to.deep.equal([
+        "sudo rmmod pppoe",
+        "sudo modprobe pppoe",
+        `sudo cp -f /media/root-ro${DST} ${DST}`,
+        "sudo depmod -a",
+        "sudo modprobe pppoe",
+      ]);
+    });
+
+    it('should reload the module before the apply restarts pppd', async() => {
+      stub.reset();
+      const loader = require('../../platform/PlatformLoader.js');
+      const orig = loader.platform;
+      // how many commands had already been issued when the reload was asked for
+      const callsAtReload = [];
+      loader.platform = {reloadPPPoEKernelModuleIfIdle: async () => callsAtReload.push(stub.calls.length)};
+      const resolved = require.resolve('../../plugins/interface/pppoe_intf_plugin.js');
+      try {
+        const Plugin = stub.load(resolved);
+        const plugin = stub.build(Plugin, "pppoe0", {enabled: true});
+        await plugin.interfaceUpDown();
+      } finally {
+        loader.platform = orig;
+        delete require.cache[resolved];
+      }
+      // the other way round would start pppd on the old module and need a second redial
+      expect(callsAtReload).to.deep.equal([0]);
+      expect(stub.matching("systemctl restart firerouter_pppd@pppoe0")).to.have.lengthOf(1);
+    });
+
+    it('should not reload for an interface the config has disabled', async() => {
+      stub.reset();
+      const loader = require('../../platform/PlatformLoader.js');
+      const orig = loader.platform;
+      let reloads = 0;
+      loader.platform = {reloadPPPoEKernelModuleIfIdle: async () => reloads++};
+      const resolved = require.resolve('../../plugins/interface/pppoe_intf_plugin.js');
+      try {
+        const Plugin = stub.load(resolved);
+        await stub.build(Plugin, "pppoe0", {enabled: false}).interfaceUpDown();
+      } finally {
+        loader.platform = orig;
+        delete require.cache[resolved];
+      }
+      expect(reloads).to.equal(0);
+    });
+  });
+});
