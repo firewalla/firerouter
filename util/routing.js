@@ -190,6 +190,23 @@ async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, a
   });
 }
 
+// the WAN names of a routing config, in every shape routing_plugin apply() reads, unfiltered. Shared so validateConfig
+// and the plugin agree on which fields name a WAN
+function wanNamesOfRoutingConfig(routingConfig) {
+  const settings = _.get(routingConfig, "default");
+  if (!settings)
+    return [];
+  const names = [settings.viaIntf, settings.viaIntf2];
+  for (const key of ["viaIntfs", "backup.viaIntfs"]) {
+    const viaIntfs = _.get(settings, key);
+    if (_.isArray(viaIntfs))
+      names.push(...viaIntfs);
+  }
+  if (_.isArray(settings.nextHops))
+    names.push(...settings.nextHops.map(n => n && n.viaIntf));
+  return names;
+}
+
 async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 4, replace = false, type = "unicast") {
   dest = dest || "default";
   // pass argv explicitly, dest/gateway/intf/tableName come from network config and must not reach a shell
@@ -410,6 +427,7 @@ module.exports = {
   searchRouteRules: searchRouteRules,
   formatGetRouteCommand: formatGetRouteCommand, // only for testing
   removeDeviceRouteRule: removeDeviceRouteRule,
+  wanNamesOfRoutingConfig,
   RT_GLOBAL_LOCAL: RT_GLOBAL_LOCAL,
   RT_GLOBAL_DEFAULT: RT_GLOBAL_DEFAULT,
   RT_WAN_ROUTABLE: RT_WAN_ROUTABLE,
