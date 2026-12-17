@@ -25,12 +25,14 @@ const Promise = require('bluebird');
 const pl = require('../plugin_loader.js');
 Promise.promisifyAll(fs);
 const event = require('../../core/event.js');
+const platform = require('../../platform/PlatformLoader.js').getPlatform();
 
 const pppoeTemplateFilePath = `${r.getFireRouterHome()}/etc/ppp.conf.template`
 
 class PPPoEInterfacePlugin extends InterfaceBasePlugin {
 
   static async preparePlugin() {
+    await platform.overridePPPoEKernelModule();
     // copy pppd hook script
     await exec(`sudo rm /etc/ppp/ip-up.d/firerouter_*`).catch((err) => {});
     await execFile("sudo", ["cp", `${r.getFireRouterHome()}/scripts/firerouter_ppp_ip_up`, "/etc/ppp/ip-up.d/"]).catch((err) => {});
