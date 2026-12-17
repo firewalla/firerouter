@@ -22,6 +22,7 @@ const r = require('../util/firerouter')
 const { exec, execFile } = require('child-process-promise');
 const pl = require('../plugins/plugin_loader.js');
 const util = require('../util/util.js');
+const sensorLoader = require('../sensors/sensor_loader.js');
 
 const APSafeFreqs = [
   2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, // NO_IR: 2467, 2472,
@@ -285,9 +286,26 @@ class Platform {
   }
 
   async getModuleSrcVersion(moduleOrPath) {
-    const stdout = await execFile("modinfo", [moduleOrPath]).then((result) => result.stdout.toString()).catch(() => "");
-    const match = stdout.match(/^srcversion:\s*(\S+)/m);
-    return match ? match[1] : "";
+    return this.getModuleInfoField(moduleOrPath, "srcversion");
+  }
+
+  // Reads a field from the .modinfo section ("key=value\0" entries) of a module file.
+  // Unlike modinfo, this also works on files not named *.ko, e.g. <name>.ko.aarch64-none-linux-gnu-gcc
+  async getModuleInfoField(moduleOrPath, field) {
+    const koPath = moduleOrPath.includes('/')
+      ? moduleOrPath
+      : await execFile("modinfo", ["-n", moduleOrPath]).then((result) => result.stdout.trim()).catch(() => "");
+    if (!koPath) return "";
+    const content = await fsp.readFile(koPath).catch(() => null);
+    if (!content) return "";
+    const key = Buffer.from(`${field}=`);
+    let start = content.indexOf(key);
+    // a real entry starts right after the NUL that ends the previous one
+    while (start > 0 && content[start - 1] !== 0)
+      start = content.indexOf(key, start + 1);
+    if (start < 0) return "";
+    const end = content.indexOf(0, start + key.length);
+    return content.toString('utf8', start + key.length, end < 0 ? content.length : end).trim();
   }
 
   async getKernelModulesPath() {
@@ -297,6 +315,195 @@ class Platform {
 
   async getKoPath(module_name) {
     return `${await this.getKernelModulesPath()}/${module_name}.ko`;
+  }
+
+  // Verifies src sha256, copies src→dst if different, verifies dst after copy, and on
+  // failure restores from file.restore (or removes dst if file.restore is '').
+  // Returns true if at least one file was changed and all integrity checks passed.
+  async _copyFilesWithIntegrity(fileList) {
+    for (const file of fileList) {
+      try {
+        const expectedHash = (await fsp.readFile(`${file.src}.sha256`, 'utf8')).trim();
+        const { stdout } = await execFile("sha256sum", [file.src]);
+        const actualHash = stdout.split(/\s+/)[0];
+        if (actualHash !== expectedHash) {
+          log.error(`Source file ${file.src} failed integrity check`);
+          return false;
+        }
+      } catch (err) {
+        log.error(`Failed to verify source file ${file.src}:`, err);
+        return false;
+      }
+    }
+    const copiedFiles = [];
+    for (const file of fileList) {
+      try {
+        await execFile("cmp", ["-s", file.src, file.dst]);
+      } catch (err) {
+        try {
+          await execFile("sudo", ["cp", "-f", file.src, file.dst]);
+          log.info(`Copied ${file.src} to ${file.dst}`);
+          copiedFiles.push(file);
+        } catch (copyErr) {
+          log.error(`Failed to copy ${file.src}:`, copyErr);
+          return false;
+        }
+      }
+    }
+    if (copiedFiles.length === 0) return false;
+    let integrityOk = true;
+    for (const file of copiedFiles) {
+      try {
+        const { stdout } = await execFile("sha256sum", [file.src, file.dst]);
+        const hashes = stdout.trim().split('\n').map(l => l.split(/\s+/)[0]);
+        if (hashes[0] !== hashes[1]) {
+          log.error(`Integrity check failed for ${file.dst}`);
+          integrityOk = false;
+          break;
+        }
+      } catch (err) {
+        log.error(`Failed to verify integrity of ${file.dst}:`, err);
+        integrityOk = false;
+        break;
+      }
+    }
+    if (!integrityOk) {
+      for (const file of copiedFiles) {
+        if (file.restore) {
+          await execFile("sudo", ["cp", "-f", file.restore, file.dst]).catch(err =>
+            log.error(`Failed to restore ${file.dst}:`, err)
+          );
+        } else {
+          await execFile("sudo", ["rm", "-f", file.dst]).catch(err =>
+            log.error(`Failed to remove ${file.dst}:`, err)
+          );
+        }
+      }
+      return false;
+    }
+    return copiedFiles;
+  }
+
+  // Replaces the in-tree pppoe.ko with this platform's build, when one ships under
+  // files/kernel_modules/<release>.
+  async overridePPPoEKernelModule() {
+    const src = await this.getKoPath("pppoe");
+    const shipped = await fsp.access(src, fs.constants.F_OK).then(() => true).catch(() => false);
+    if (!shipped)
+      return;
+    const kernelRelease = await execFile("uname", ["-r"]).then(result => result.stdout.trim());
+    const dst = `/lib/modules/${kernelRelease}/kernel/drivers/net/ppp/pppoe.ko`;
+    // asked here rather than left to _copyFilesWithIntegrity, which answers "nothing to do" and
+    // "the file was rejected" with the same false: a rejected source leaves dst as it was, and
+    // reloading for it would bounce the WAN on every start without ever installing anything
+    const installed = await execFile("cmp", ["-s", src, dst]).then(() => true).catch(() => false);
+    if (!installed) {
+      if (!await this._copyFilesWithIntegrity([{src, dst, restore: `/media/root-ro${dst}`}])) {
+        log.error(`Failed to install ${dst} from ${src}, not reloading the pppoe kernel module`);
+        return;
+      }
+      await execFile("sudo", ["depmod", "-a"]).catch((err) => log.error(`Failed to depmod after updating ${dst}:`, err));
+      log.info(`Updated ${dst} from ${src}`);
+    }
+    await this._reloadPPPoEKernelModule(src, dst, `/media/root-ro${dst}`, !installed);
+  }
+
+  // A GNU build-id note is namesz=4 descsz=20 type=3 then "GNU\0" and the 20 byte id. The kernel
+  // puts the loaded module's note in /sys/module/<m>/notes and the same note sits in the .ko, so
+  // both sides identify without anything being recorded when the module is loaded. firewalla's
+  // scripts/tls_module_id.sh identifies its own modules this way.
+  async _gnuBuildId(path) {
+    const NOTE_HEADER = Buffer.from("040000001400000003000000474e5500", "hex");
+    const content = await fsp.readFile(path).catch(() => null);
+    if (!content)
+      return null;
+    const at = content.indexOf(NOTE_HEADER);
+    if (at < 0 || at + NOTE_HEADER.length + 20 > content.length)
+      return null;
+    return content.subarray(at + NOTE_HEADER.length, at + NOTE_HEADER.length + 20).toString("hex");
+  }
+
+  async _loadedPPPoEBuildId() {
+    return this._gnuBuildId("/sys/module/pppoe/notes/.note.gnu.build-id");
+  }
+
+  async _isPPPoEKernelModuleLoaded() {
+    return fsp.access("/sys/module/pppoe", fs.constants.F_OK).then(() => true).catch(() => false);
+  }
+
+  // The running module keeps the old code until it is unloaded, and it cannot be unloaded while a
+  // session holds it, so each PPPoE WAN is bounced. Driven by what the kernel is running rather
+  // than by what was just copied: a reload that could not happen, because the module was busy at
+  // the time, is retried the next time firerouter starts instead of waiting for a reboot.
+  // Puts the image's own module back, for a shipped one the kernel will not take.
+  async _restorePPPoEKernelModule(dst, restore) {
+    return execFile("sudo", ["cp", "-f", restore, dst])
+      .then(() => execFile("sudo", ["depmod", "-a"]))
+      .catch((err) => log.error(`Failed to roll back pppoe kernel module:`, err));
+  }
+
+  // On a boot pppd is what loads the module, and a module it cannot load would show up as a WAN
+  // that never comes up, with the next boot installing the same module again. So load it here and
+  // unload it again, leaving the kernel as pppd expects to find it, and put the image's module
+  // back when it will not load.
+  async _preflightPPPoEKernelModule(dst, restore) {
+    try {
+      await execFile("sudo", ["modprobe", "pppoe"]);
+    } catch (err) {
+      log.error(`Shipped pppoe kernel module failed to load, rolling back to ${restore}:`, err);
+      await this._restorePPPoEKernelModule(dst, restore);
+      return;
+    }
+    await execFile("sudo", ["rmmod", "pppoe"]).catch((err) => log.error(`Failed to unload the pppoe kernel module after checking it:`, err));
+  }
+
+  async _reloadPPPoEKernelModule(src, dst, restore, replaced) {
+    if (!await this._isPPPoEKernelModuleLoaded()) {
+      if (replaced)
+        await this._preflightPPPoEKernelModule(dst, restore);
+      return;  // pppd loads the module from dst itself
+    }
+    const loadedId = await this._loadedPPPoEBuildId();
+    const shippedId = await this._gnuBuildId(src);
+    if (!loadedId || !shippedId) {
+      // an id of a corrupt file could differ from the loaded module and buy a reload that then
+      // fails to load anything, so leave a module that is working alone
+      log.error(`Cannot identify the pppoe kernel module, not reloading it`);
+      return;
+    }
+    if (loadedId === shippedId)
+      return;  // the kernel is already running the module we ship
+    const units = await execFile("systemctl", ["list-units", "--state=active", "--no-legend", "--plain", "firerouter_pppd@*"])
+      .then(result => result.stdout.split("\n").map(line => line.trim().split(/\s+/)[0]).filter(unit => unit.startsWith("firerouter_pppd@")))
+      .catch((err) => {
+        log.error(`Failed to list pppd instances, pppoe kernel module is not reloaded:`, err);
+        return null;
+      });
+    if (!units)
+      return;
+    for (const unit of units)
+      await execFile("sudo", ["systemctl", "stop", unit]).catch((err) => log.error(`Failed to stop ${unit}:`, err));
+    let unloaded = false;
+    try {
+      await execFile("sudo", ["rmmod", "pppoe"]);
+      unloaded = true;
+      await execFile("sudo", ["modprobe", "pppoe"]);
+      log.info(`Reloaded pppoe kernel module`);
+    } catch (err) {
+      if (!unloaded) {
+        // the old module is still loaded and still works, the new one takes effect on the next boot
+        log.error(`Failed to unload pppoe kernel module:`, err);
+      } else {
+        // the kernel has no pppoe module left and the shipped one will not load, so put the image's
+        // own module back: without it the PPPoE WANs never come up again, not even after a reboot
+        log.error(`Shipped pppoe kernel module failed to load, rolling back to ${restore}:`, err);
+        await this._restorePPPoEKernelModule(dst, restore);
+        await execFile("sudo", ["modprobe", "pppoe"]).catch((modErr) => log.error(`Failed to load the rolled back pppoe kernel module:`, modErr));
+      }
+    } finally {
+      for (const unit of units)
+        await execFile("sudo", ["systemctl", "start", unit]).catch((err) => log.error(`Failed to start ${unit}:`, err));
+    }
   }
 
   getModelName() {
@@ -320,14 +527,20 @@ class Platform {
     });
   }
 
-  async resetHardwareAddress(iface) {
+  async getPermanentMac(iface) {
     const permAddr = await exec(`sudo ethtool -P ${iface} | awk '{print $3}'`, {encoding: "utf8"}).then((result) => result.stdout.trim()).catch((err) => {
       log.error(`Failed to get permanent address of ${iface}`, err.message);
       return null;
     });
 
-    // 00:00:00:00:00:00 is invalid as a device mac addr
-    if (util.isValidMacAddress(permAddr) && permAddr !== "00:00:00:00:00:00") {
+    if (util.isValidMacAddress(permAddr) && permAddr !== "00:00:00:00:00:00")
+      return permAddr;
+    return null;
+  }
+
+  async resetHardwareAddress(iface) {
+    const permAddr = await this.getPermanentMac(iface);
+    if (permAddr) {
       await execFile("sudo", ["ip", "link", "set", iface, "address", permAddr]).catch((err) => {
         log.error(`Failed to revert hardware address of ${iface} to ${permAddr}`, err.message);
       });
@@ -358,7 +571,41 @@ class Platform {
 
   }
 
+  // interfaces whose driver rejects an MTU change while the link is up
+  getIntfsDownForMTU() {
+    return [];
+  }
+
   async setMTU(iface, mtu) {
+    const downIntfs = this.getIntfsDownForMTU();
+    if (downIntfs.length === 0) {
+      await this._setMTU(iface, mtu);
+      return;
+    }
+    // a bond passes its MTU on to its slaves, so those slaves have to be down instead
+    const slaves = await fsp.readFile(`/sys/class/net/${iface}/bonding/slaves`, {encoding: "utf8"})
+      .then(content => content.trim().split(/\s+/).filter(Boolean)).catch((err) => null);
+    const intfs = (slaves || [iface]).filter(intf => downIntfs.includes(intf));
+    const ifplug = intfs.length > 0 && sensorLoader.getSensor("IfPlugSensor");
+    try {
+      for (const intf of intfs) {
+        if (ifplug)
+          await ifplug.stopMonitoringInterface(intf);
+        await execFile("sudo", ["ip", "link", "set", intf, "down"]);
+      }
+      await this._setMTU(iface, mtu);
+    } finally {
+      for (const intf of intfs) {
+        await execFile("sudo", ["ip", "link", "set", intf, "up"]).catch((err) => {
+          log.error(`Failed to bring up ${intf} after setting MTU of ${iface}`, err.message);
+        });
+        if (ifplug)
+          await ifplug.startMonitoringInterface(intf);
+      }
+    }
+  }
+
+  async _setMTU(iface, mtu) {
     await execFile("sudo", ["ip", "link", "set", iface, "mtu", String(mtu)]).catch((err) => {
       log.error(`Failed to set MTU of ${iface} to ${mtu}`, err.message);
     });
@@ -469,6 +716,15 @@ class Platform {
   async prepareSwitchWifi() {
 
   }
+  // called right before the STA selects the uplink, the network id it selects, true if it disconnected the current uplink
+  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+    return false;
+  }
+
+  // called right before wpa_supplicant starts on a WLAN interface, with the networks its new config adds or changes
+  async prepareWpaSupplicantStart(intf, changedNetworks) {
+  }
+
 
   getWpaSupplicantDefaultConfig() {
     return [];
