@@ -79,6 +79,11 @@ class WanConnCheckSensor extends Sensor {
     const defaultPingSuccessRate = this.config.ping_success_rate || 0.5;
     const defaultDnsTestDomain = this.config.dns_test_domain || "github.com";
     await Promise.all(wanIntfPlugins.map(async (wanIntfPlugin) => {
+      // a Wi-Fi WAN that just connected has no address until its lease arrives, which is no failure of its uplink
+      if (wanIntfPlugin.isAwaitingLease && await wanIntfPlugin.isAwaitingLease()) {
+        this.log.info(`${wanIntfPlugin.name} is waiting for its DHCP lease, skip its WAN connectivity check this round`);
+        return;
+      }
       const wasPendingTest = wanIntfPlugin.isPendingTest();
       const result = await wanIntfPlugin.checkWanConnectivity(defaultPingTestIP, defaultPingTestCount, defaultPingSuccessRate, defaultDnsTestDomain, null, true);
       this._checkHttpConnectivity(wanIntfPlugin).catch((err) => {
@@ -118,7 +123,7 @@ class WanConnCheckSensor extends Sensor {
       const forceState = result.forceState;
       const failures = result.failures;
       const carrier = result.carrier;
-      const e = event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: wanIntfPlugin.name, active: active, forceState: forceState, failures: failures, carrier: carrier});
+      const e = event.buildEvent(event.EVENT_WAN_CONN_CHECK, {intf: wanIntfPlugin.name, active: active, forceState: forceState, failures: failures, carrier: carrier, pingReplied: result.pingReplied});
       event.suppressLogging(e);
       if (!active)
         this.log.warn(`Wan connectivity test failed on ${wanIntfPlugin.name}, failures: ${JSON.stringify(failures)}`);

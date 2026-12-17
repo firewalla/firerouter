@@ -47,7 +47,7 @@ class AmneziawgInterfacePlugin extends WireguardInterfacePlugin {
   }
 
   isFlushNeeded(newConfig) {
-    return true;
+    return !this._isRebindOnly(newConfig);
   }
 
   async flush() {

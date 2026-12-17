@@ -31,6 +31,25 @@ process.env.FIREROUTER_HOME = process.env.FIREROUTER_HOME || path.resolve(__dirn
 const cpp = require('child-process-promise');
 
 const calls = [];
+// commands containing one of these reject instead of resolving, for the failure paths; times is how
+// many matching commands still fail
+const failing = [];
+// stdout to return for commands containing the needle, for code that reads a command's output;
+// a function is called with the command line and returns the stdout
+const outputs = {};
+
+function record(cmd) {
+  calls.push(cmd);
+  const fail = failing.find(f => cmd.includes(f.needle));
+  if (fail) {
+    if (--fail.times <= 0)
+      failing.splice(failing.indexOf(fail), 1);
+    return Promise.reject(new Error(`stubbed failure: ${cmd}`));
+  }
+  const needle = Object.keys(outputs).find(n => cmd.includes(n));
+  const out = needle ? outputs[needle] : "";
+  return Promise.resolve({stdout: typeof out === "function" ? out(cmd) : out, stderr: ""});
+}
 
 const SHARED = [
   '../../plugins/plugin.js',
@@ -47,16 +66,10 @@ function evict(resolvedPaths) {
 function load(resolvedPath) {
   const origExec = cpp.exec;
   const origExecFile = cpp.execFile;
-  cpp.exec = (cmd) => {
-    calls.push(cmd);
-    return Promise.resolve({stdout: "", stderr: ""});
-  };
+  cpp.exec = (cmd) => record(cmd);
   // execFile takes argv rather than a command line, record it joined so the assertions, which are
   // about the command a plugin builds, read the same either way
-  cpp.execFile = (file, args) => {
-    calls.push([file].concat(args || []).join(" "));
-    return Promise.resolve({stdout: "", stderr: ""});
-  };
+  cpp.execFile = (file, args) => record([file].concat(args || []).join(" "));
   const shared = SHARED.map(p => require.resolve(p));
   evict([resolvedPath, ...shared]);
   const mod = require(resolvedPath);
@@ -73,10 +86,26 @@ function build(Klass, name, config) {
   return plugin;
 }
 
+// the interface plugin as the dhcp plugins see it through plugin_loader, with the change
+// subscribers it collects exposed for assertions
+function fakeInterface(overrides = {}) {
+  const subscribers = [];
+  return Object.assign({
+    subscribers,
+    _publishChangeTo: (plugin) => subscribers.push(plugin),
+    isInterfacePresent: async () => true,
+    getIPv4Addresses: async () => null,
+    getOldIPv6Prefixes: async () => [],
+  }, overrides);
+}
+
 module.exports = {
   load,
   build,
+  fakeInterface,
   calls,
-  reset: () => { calls.length = 0; },
+  reset: () => { calls.length = 0; failing.length = 0; Object.keys(outputs).forEach(k => delete outputs[k]); },
+  failOn: (needle, times = Infinity) => { failing.push({needle, times}); },
+  outputFor: (needle, stdout) => { outputs[needle] = stdout; },
   matching: (needle) => calls.filter(c => c.includes(needle)),
 };

@@ -123,7 +123,7 @@ class Plugin {
    */
   propagateConfigChanged(changeType) {
     this.onConfigChanged(changeType);
-    if (changeType) {
+    if (changeType && changeType !== Plugin.CHANGE_SELF) {
       for (let instance of this.changeSubscribers) {
         instance.propagateConfigChanged(changeType);
       }
@@ -174,5 +174,7 @@ class Plugin {
 Plugin.CHANGE_NONE = false;
 Plugin.CHANGE_FULL = 'full';
 Plugin.CHANGE_IP_ONLY = 'ip_only';
+// the instance takes the change itself, nothing set up on top of it changes
+Plugin.CHANGE_SELF = 'self';
 
 module.exports = Plugin;

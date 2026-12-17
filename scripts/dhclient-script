@@ -236,6 +236,22 @@ exit_with_hooks() {
     exit $exit_status
 }
 
+# network of an address with an optional mask, e.g. 172.27.4.0/22
+subnet_of() {
+    ipcalc -nb ${1}${2:+/$2} | grep Network | awk '{print $2}'
+}
+
+# a router outside the leased subnet (e.g. a /32 lease) needs an on-link host route,
+# otherwise the kernel rejects "default via" it
+add_router_host_route() {
+    # ipcalc prints no Network line for a /32
+    if [ "$new_subnet_mask" = "255.255.255.255" ] || [ "$(subnet_of ${1} ${new_subnet_mask})" != "$new_network" ]; then
+        for rt_table in $rt_tables; do
+            ip -4 route add ${1} dev ${interface} table $rt_table >/dev/null 2>&1
+        done
+    fi
+}
+
 
 # The 576 MTU is only used for X.25 and dialup connections
 # where the admin wants low latency.  Such a low MTU can cause
@@ -322,7 +338,7 @@ case "$reason" in
                 dev ${interface} label ${interface}
 	    new_network=$new_ip_address
             if [ -n $new_subnet_mask ]; then
-                new_network=`ipcalc -nb ${new_ip_address}${new_subnet_mask:+/$new_subnet_mask} | grep Network | awk '{print $2}'`
+                new_network=`subnet_of ${new_ip_address} ${new_subnet_mask}`
             fi
 
 	    for rt_table in $rt_tables; do
@@ -344,12 +360,7 @@ case "$reason" in
 		    fi
 
 		    for router in $new_routers; do
-			if [ "$new_subnet_mask" = "255.255.255.255" ]; then
-			    # point-to-point connection => set explicit route
-			    for rt_table in $rt_tables; do
-			        ip -4 route add ${router} dev $interface table $rt_table >/dev/null 2>&1
-			    done
-			fi
+			add_router_host_route ${router}
 
 			# set default route
 			for rt_table in $default_rt_tables; do
@@ -373,7 +384,7 @@ case "$reason" in
                 dev ${interface} label ${interface}:0
             alias_network=$alias_ip_address
             if [ -n $alias_subnet_mask ]; then
-                alias_network=`ipcalc -nb ${alias_ip_address}${alias_subnet_mask:+/$alias_subnet_mask} | grep Network | awk '{print $2}'`
+                alias_network=`subnet_of ${alias_ip_address} ${alias_subnet_mask}`
             fi
 	    for rt_table in $rt_tables; do
                 ip -4 route add ${alias_network} dev ${interface} src ${alias_ip_address} table $rt_table > /dev/null 2>&1
@@ -403,7 +414,7 @@ case "$reason" in
                 dev ${interface} label ${interface}:0
 	    alias_network=$alias_ip_address
             if [ -n $alias_subnet_mask ]; then
-                alias_network=`ipcalc -nb ${alias_ip_address}${alias_subnet_mask:+/$alias_subnet_mask} | grep Network | awk '{print $2}'`
+                alias_network=`subnet_of ${alias_ip_address} ${alias_subnet_mask}`
             fi
 	    for rt_table in $rt_tables; do
                 ip -4 route add ${alias_network} dev ${interface} src ${alias_ip_address} table $rt_table > /dev/null 2>&1
@@ -425,7 +436,7 @@ case "$reason" in
             dev ${interface} label ${interface}
         new_network=$new_ip_address
         if [ -n $new_subnet_mask ]; then
-            new_network=`ipcalc -nb ${new_ip_address}${new_subnet_mask:+/$new_subnet_mask} | grep Network | awk '{print $2}'`
+            new_network=`subnet_of ${new_ip_address} ${new_subnet_mask}`
         fi
 	for rt_table in $rt_tables; do
             ip -4 route add ${new_network} dev ${interface} src ${new_ip_address} table $rt_table > /dev/null 2>&1
@@ -434,6 +445,13 @@ case "$reason" in
         if [ -n "$new_interface_mtu" ]; then
             # set MTU
             ip link set dev ${interface} mtu ${new_interface_mtu}
+        fi
+
+        # classless routes ignore $new_routers below, so don't make them pass the ping
+        if [ ! "$new_rfc3442_classless_static_routes" ]; then
+            for router in $new_routers; do
+                add_router_host_route ${router}
+            done
         fi
 
         # if there is no router recorded in the lease or the 1st router answers pings
@@ -448,7 +466,7 @@ case "$reason" in
 			    dev ${interface} label ${interface}:0
                         alias_network=$alias_ip_address
                         if [ -n $alias_subnet_mask ]; then
-                            alias_network=`ipcalc -nb ${alias_ip_address}${alias_subnet_mask:+/$alias_subnet_mask} | grep Network | awk '{print $2}'`
+                            alias_network=`subnet_of ${alias_ip_address} ${alias_subnet_mask}`
                         fi
 			for rt_table in $rt_tables; do
                             ip -4 route add ${alias_network} dev ${interface} src ${alias_ip_address} table $rt_table > /dev/null 2>&1
