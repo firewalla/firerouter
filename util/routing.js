@@ -142,6 +142,7 @@ async function createCustomizedRoutingTable(tableName, type = RT_TYPE_REG) {
   });
 }
 
+// argv, never a shell string: table names are built from interface names in the network config
 function _policyRuleArgs(from, iif, tableName, priority, fwmark) {
   const args = ["from", String(from || "all")];
   if (fwmark) {
@@ -163,10 +164,10 @@ function _policyRuleArgs(from, iif, tableName, priority, fwmark) {
 }
 
 async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  const rule = _policyRuleArgs(from, iif, tableName, priority, fwmark).join(" ");
-  const cmd = `sudo ip -${af} rule add ${rule}`;
-  log.info("Create new policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Create new policy routing rule: ", `sudo ip -${af} rule add ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "add", ...args]).catch((err) => {
     if (err.message.includes("File exists")) {
       log.debug("Same policy routing rule already exists: ", rule);
       return;
@@ -177,10 +178,10 @@ async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  const rule = _policyRuleArgs(from, iif, tableName, priority, fwmark).join(" ");
-  const cmd = `sudo ip -${af} rule del ${rule}`;
-  log.info("Remove policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Remove policy routing rule: ", `sudo ip -${af} rule del ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "del", ...args]).catch((err) => {
     if (err.message.includes("No such file or directory")) {
       log.debug("Policy routing rule does not exist: ", rule);
       return;
