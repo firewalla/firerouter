@@ -139,6 +139,32 @@ describe('Test network config validation', function(){
       const errors = await ncm.validateConfig(config);
       expect(errors).to.not.be.empty;
     });
+
+    it('should accept normal vlan, bond and pppoe lower interfaces', async()=> {
+      const config = baseConfig();
+      config.interface.vlan = { "eth0.100": { intf: "eth0", vid: 100, enabled: true } };
+      config.interface.bond = { "bond0": { intf: ["eth1", "eth2"], enabled: true } };
+      config.interface.pppoe = { "ppp0": { intf: "eth0", username: "u", password: "p", enabled: true } };
+      const errors = await ncm.validateConfig(config);
+      expect(errors).to.be.empty;
+    });
+
+    it('should reject a non-string or injected lower interface on vlan, bond and pppoe', async()=> {
+      const cases = [
+        ["vlan", "eth0.100", { intf: "eth0;id", vid: 100, enabled: true }, "eth0;id"],
+        ["pppoe", "ppp0", { intf: "eth0;id", username: "u", password: "p", enabled: true }, "eth0;id"],
+        ["bond", "bond0", { intf: ["eth1", "eth0;id"], enabled: true }, "eth0;id"],
+        // an array member was coerced to a string by test() before, so ['eth2'] passed as "eth2"
+        ["bond", "bond0", { intf: ["eth1", ["eth2"]], enabled: true }, "eth2"],
+        ["bond", "bond0", { intf: ["eth1", 2], enabled: true }, "2"],
+      ];
+      for (const [type, name, iface, shown] of cases) {
+        const config = baseConfig();
+        config.interface[type] = { [name]: iface };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `${type} ${JSON.stringify(iface.intf)}`).to.eql([`intf of ${name} is not valid ${shown}`]);
+      }
+    });
   });
 
   describe('meta.uuid', function(){
@@ -342,6 +368,24 @@ describe('Test network config validation', function(){
       config.nat = { "x": { out: "eth0 -j ACCEPT; sudo id; #", srcSubnets: ["10.0.0.0/8"] } };
       const errors = await ncm.validateConfig(config);
       expect(errors).to.not.be.empty;
+    });
+
+    it('should accept a null or absent egress interface as before', async()=> {
+      for (const out of [null, undefined]) {
+        const config = baseConfig();
+        config.nat = { "x": Object.assign({ srcSubnets: ["10.0.0.0/8"] }, out === undefined ? {} : { out }) };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `out ${JSON.stringify(out)}`).to.be.empty;
+      }
+    });
+
+    it('should reject a non-string or injected egress interface', async()=> {
+      for (const out of [["eth0"], "eth0;id", 1]) {
+        const config = baseConfig();
+        config.nat = { "x": { out, srcSubnets: ["10.0.0.0/8"] } };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `out ${JSON.stringify(out)}`).to.eql([`out of nat x is not valid ${out}`]);
+      }
     });
   });
 
