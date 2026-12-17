@@ -345,6 +345,71 @@ describe('Test network config validation', function(){
     });
   });
 
+  describe('wan references', function(){
+    // bindIntf and the routing viaIntf keys name a WAN that ends up in an ip rule table name
+    const WG = { listenPort: 51820, privateKey: "k", ipv4: "10.11.12.1/24", enabled: true };
+    const withBind = (type, name, bindIntf) => {
+      const config = baseConfig();
+      config.interface[type] = { [name]: Object.assign(clone(WG), bindIntf === undefined ? {} : { bindIntf }) };
+      return config;
+    };
+
+    it('should accept a real WAN, an empty or an absent bindIntf', async()=> {
+      for (const bindIntf of ["eth0", "", null, undefined]) {
+        const errors = await ncm.validateConfig(withBind("wireguard", "wg0", bindIntf));
+        expect(errors, `bindIntf ${JSON.stringify(bindIntf)}`).to.be.empty;
+      }
+    });
+
+    it('should reject an injected bindIntf on wireguard and amneziawg', async()=> {
+      for (const [type, name] of [["wireguard", "wg0"], ["amneziawg", "awg0"]]) {
+        for (const bindIntf of [...INJECTION_NAMES, "x;touch /tmp/pwn;#", ["eth0;id"], 1]) {
+          const errors = await ncm.validateConfig(withBind(type, name, bindIntf));
+          expect(errors, `${type} bindIntf ${JSON.stringify(bindIntf)}`).to.eql([`bindIntf of ${name} is not valid ${bindIntf}`]);
+        }
+      }
+    });
+
+    it('should accept real WANs in every viaIntf shape, and an empty viaIntf2', async()=> {
+      const config = baseConfig();
+      config.routing = {
+        global: { default: { viaIntf: "eth0", viaIntf2: "", viaIntfs: ["eth0", "eth1"], backup: { viaIntfs: ["eth2"] },
+          nextHops: [{ viaIntf: "eth0", weight: 50 }, { viaIntf: "eth1", weight: 50 }] } },
+        "br0": { default: { viaIntf: "eth1" } },
+      };
+      const errors = await ncm.validateConfig(config);
+      expect(errors).to.be.empty;
+    });
+
+    it('should reject an injected WAN in any viaIntf shape', async()=> {
+      const PAYLOAD = "x;touch /tmp/pwn;#";
+      const shapes = [
+        { viaIntf: PAYLOAD },
+        { viaIntf: "eth0", viaIntf2: PAYLOAD },
+        { viaIntfs: ["eth0", PAYLOAD] },
+        { viaIntf: "eth0", backup: { viaIntfs: [PAYLOAD] } },
+        { nextHops: [{ viaIntf: "eth0" }, { viaIntf: PAYLOAD }] },
+        { viaIntf: ["eth0;id"] },
+      ];
+      for (const settings of shapes) {
+        const config = baseConfig();
+        config.routing = { global: { default: settings } };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, JSON.stringify(settings)).to.have.length(1);
+        expect(errors[0]).to.match(/^viaIntf of routing global is not valid /);
+      }
+    });
+
+    it('should accept the shipped configs with a bindIntf added', async()=> {
+      for (const file of ['../../network/default_setup.json', '../../network/default_4ports.json']) {
+        const config = clone(require(file));
+        config.interface.wireguard = { wg0: Object.assign(clone(WG), { bindIntf: "eth0" }) };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, file).to.be.empty;
+      }
+    });
+  });
+
   describe('dhcp range', function(){
     const LOCAL_RANGE = { from: "10.10.0.10", to: "10.10.0.250" };
 
