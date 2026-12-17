@@ -1104,7 +1104,8 @@ class NetworkConfigManager {
         // without ever resolving it through the plugin registry
         if (configPath === "nat") {
           const oif = section[name] && section[name].out;
-          if (oif !== undefined && !isValidIntfName(oif))
+          // a null out was accepted before and nat_plugin skips a falsy oif, so only check set values
+          if (oif != null && !isValidIntfName(oif))
             return [`out of nat ${name} is not valid ${oif}`];
         }
         // routing names its WANs in values, and they reach ip rule as <wan>_default table names
