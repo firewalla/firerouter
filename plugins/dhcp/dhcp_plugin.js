@@ -20,9 +20,10 @@ const Plugin = require('../plugin.js');
 const dhcpServiceFileTemplate = __dirname + "/firerouter_dhcp.template.service";
 const dhcpScriptTemplate = __dirname + "/dhcp.template.sh";
 
-const exec = require('child-process-promise').exec;
+const { exec, execFile } = require('child-process-promise');
 
 const r = require('../../util/firerouter.js');
+const util = require('../../util/util.js');
 const fs = require('fs');
 const Promise = require('bluebird');
 Promise.promisifyAll(fs);
@@ -45,10 +46,10 @@ class DHCPPlugin extends Plugin {
   }
 
   static async createDirectories() {
-    await exec(`mkdir -p ${dhcpConfDir}`);
-    await exec(`mkdir -p ${dhcpHostsDir}`);
-    await exec(`mkdir -p ${dhcpRuntimeDir}`);
-    await exec(`mkdir -p ${r.getTempFolder()}`)
+    await execFile("mkdir", ["-p", dhcpConfDir]);
+    await execFile("mkdir", ["-p", dhcpHostsDir]);
+    await execFile("mkdir", ["-p", dhcpRuntimeDir]);
+    await execFile("mkdir", ["-p", r.getTempFolder()])
   }
 
   static async installSystemService() {
@@ -57,7 +58,7 @@ class DHCPPlugin extends Plugin {
     content = content.replace("%DHCP_DIRECTORY%", r.getTempFolder());
     const targetFile = r.getTempFolder() + "/firerouter_dhcp.service";
     await fs.writeFileAsync(targetFile, content);
-    await exec(`sudo cp ${targetFile} /etc/systemd/system`);
+    await execFile("sudo", ["cp", targetFile, "/etc/systemd/system"]);
   }
 
   static async installDHCPScript() {
@@ -76,6 +77,7 @@ class DHCPPlugin extends Plugin {
     this.log.info("Flushing dhcp", this.name);
     const confPath = this._getConfFilePath();
     await fs.unlinkAsync(confPath).catch((err) => {});
+    await this._removeRelayReplyRules();
     this._restartService();
   }
 
@@ -119,6 +121,50 @@ class DHCPPlugin extends Plugin {
     await fs.writeFileAsync(this._getConfFilePath(), content);
   }
 
+  // one dhcp-relay line per remote server, giaddr is the address of this network on the box
+  async writeDHCPRelayConfFile(giaddr, servers) {
+    const content = servers.map(server => `dhcp-relay=${giaddr},${server}`).join("\n");
+    await fs.writeFileAsync(this._getConfFilePath(), content);
+  }
+
+  _relayRuleComment() {
+    return `dhcp-relay-${this.name}`;
+  }
+
+  // the server answers the relay agent address (server:67 -> giaddr:67), conntrack sees that as a new
+  // connection and the wan input drop would catch it when the server is reached through a wan
+  async _addRelayReplyRules(giaddr, servers) {
+    await this._removeRelayReplyRules();
+    for (const server of servers) {
+      // a missing rule only breaks this relay, don't fail the apply of the whole config
+      await exec(util.wrapIptables(`sudo iptables -w -A FR_DHCP_RELAY -s ${server} -d ${giaddr} -p udp --sport 67 --dport 67 -m comment --comment ${this._relayRuleComment()} -j ACCEPT`)).catch((err) => {
+        this.log.warn(`Failed to allow dhcp relay replies from ${server} on ${this.name}`, err.message);
+      });
+    }
+  }
+
+  // the rules of this network as the argument lists that delete them. They are read back from the chain,
+  // not kept in memory, so a restarted firerouter still finds what the previous process added
+  async _listRelayReplyRules() {
+    // no chain yet means no rules
+    const {stdout} = await execFile("sudo", ["iptables", "-w", "-S", "FR_DHCP_RELAY"]).catch(() => ({stdout: ""}));
+    return stdout.split("\n").map(line => line.split(" ").map(arg => arg.replace(/^"(.*)"$/, "$1")))
+      .filter(args => args[0] === "-A" && args[args.indexOf("--comment") + 1] === this._relayRuleComment())
+      .map(args => ["iptables", "-w", "-D", ...args.slice(1)]);
+  }
+
+  async _removeRelayReplyRules() {
+    const rules = await this._listRelayReplyRules();
+    // the common case, no relay anywhere: one listing is all it costs
+    if (rules.length === 0)
+      return;
+    for (const args of rules)
+      await execFile("sudo", args).catch((err) => {});
+    const left = await this._listRelayReplyRules();
+    if (left.length > 0)
+      this.log.warn(`${left.length} dhcp relay reply rule(s) of ${this.name} could not be removed`);
+  }
+
   _restartService() {
     if (!_restartTask) {
       _restartTask = setTimeout(() => {
@@ -130,7 +176,8 @@ class DHCPPlugin extends Plugin {
     }
   }
 
-  async apply() {
+  // null while the interface is not present yet
+  async _resolveInterface() {
     let iface = this.name;
     if (iface.includes(":")) {
       // virtual interface, need to strip suffix
@@ -140,13 +187,36 @@ class DHCPPlugin extends Plugin {
     if (!ifacePlugin) {
       this.fatal(`Interface plugin ${this.name} is not found`);
     }
+    // in case prefix delegation is used, address may be changed dynamically
     this.subscribeChangeFrom(ifacePlugin);
     if (await ifacePlugin.isInterfacePresent() === false) {
       this.log.warn(`Interface ${this.name} is not present yet`);
-      return;
+      return null;
     }
-    await this.writeDHCPConfFile(iface, this.networkConfig.tags, this.networkConfig.range.from, this.networkConfig.range.to, this.networkConfig.subnetMask,
-      this.networkConfig.lease, this.networkConfig.gateway, this.networkConfig.nameservers, this.networkConfig.searchDomain, this.networkConfig.extraOptions);
+    return {iface, ifacePlugin};
+  }
+
+  async apply() {
+    const resolved = await this._resolveInterface();
+    if (!resolved)
+      return;
+    const {iface, ifacePlugin} = resolved;
+    // a relay entry may still carry local server fields, they are not used
+    if (this.networkConfig.relay) {
+      const ip4s = await ifacePlugin.getIPv4Addresses();
+      // skip rather than throw: an apply error makes the whole previous config be applied again
+      if (_.isEmpty(ip4s)) {
+        this.log.warn(`Interface ${this.name} has no ipv4 address to relay dhcp from`);
+        return;
+      }
+      const giaddr = ip4s[0].split("/")[0];
+      await this.writeDHCPRelayConfFile(giaddr, this.networkConfig.relay.servers);
+      await this._addRelayReplyRules(giaddr, this.networkConfig.relay.servers);
+    } else {
+      await this._removeRelayReplyRules();
+      await this.writeDHCPConfFile(iface, this.networkConfig.tags, this.networkConfig.range.from, this.networkConfig.range.to, this.networkConfig.subnetMask,
+        this.networkConfig.lease, this.networkConfig.gateway, this.networkConfig.nameservers, this.networkConfig.searchDomain, this.networkConfig.extraOptions);
+    }
     this._restartService();
   }
 }
