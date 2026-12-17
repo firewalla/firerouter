@@ -142,24 +142,28 @@ async function createCustomizedRoutingTable(tableName, type = RT_TYPE_REG) {
   });
 }
 
-async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
+function _policyRuleArgs(from, iif, tableName, priority, fwmark) {
+  const args = ["from", String(from || "all")];
   if (fwmark) {
     if (_.isString(fwmark) && fwmark.includes("/")) {
       const mark = Number(fwmark.split("/")[0]).toString(16);
       const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
+      args.push("fwmark", `0x${mark}/0x${mask}`);
     } else {
       const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
+      args.push("fwmark", `0x${mark}`);
     }
   }
   if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
+    args.push("iif", String(iif));
+  args.push("lookup", String(tableName));
   if (priority)
-    rule = `${rule} priority ${priority}`;
+    args.push("priority", String(priority));
+  return args;
+}
+
+async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
+  const rule = _policyRuleArgs(from, iif, tableName, priority, fwmark).join(" ");
   const cmd = `sudo ip -${af} rule add ${rule}`;
   log.info("Create new policy routing rule: ", cmd);
   await exec(cmd).catch((err) => {
@@ -173,23 +177,7 @@ async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
-  if (fwmark) {
-    if (_.isString(fwmark) && fwmark.includes("/")) {
-      const mark = Number(fwmark.split("/")[0]).toString(16);
-      const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
-    } else {
-      const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
-    }
-  }
-  if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
-  if (priority)
-    rule = `${rule} priority ${priority}`;
+  const rule = _policyRuleArgs(from, iif, tableName, priority, fwmark).join(" ");
   const cmd = `sudo ip -${af} rule del ${rule}`;
   log.info("Remove policy routing rule: ", cmd);
   await exec(cmd).catch((err) => {
