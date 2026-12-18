@@ -21,6 +21,15 @@ if [[ $NEED_FIRERESET == "false" ]]; then
   sudo rm -f /home/pi/.forever/firereset.log /home/pi/.forever/firereset_last.log
 fi
 
+# the root overlay is reset at every boot, so systemd starts the image's firereset unit;
+# replace it here, as the network steps below can wait forever
+if [[ $NEED_FIRERESET != "false" ]] && ! diff -q /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/firereset.service > /dev/null; then
+  echo "Replacing firereset service..."
+  sudo cp /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/.
+  sudo systemctl daemon-reload
+  sudo systemctl restart firereset
+fi
+
 NODE_MODULES_PATH=$(get_node_modules_dir)
 if [[ -h ${FIREROUTER_HOME}/node_modules ]]; then
   if [[ $(readlink ${FIREROUTER_HOME}/node_modules) != $NODE_MODULES_PATH ]]; then
