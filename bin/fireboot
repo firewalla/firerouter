@@ -1,10 +1,5 @@
 #!/bin/bash
 
-sleep 3
-
-redis-cli del "fireboot:status"
-redis-cli del "fireboot:network_down:code"
-
 : ${FIREROUTER_HOME:=/home/pi/firerouter}
 
 source ${FIREROUTER_HOME}/bin/common
@@ -29,6 +24,11 @@ if [[ $NEED_FIRERESET != "false" ]] && ! diff -q /home/pi/firerouter/scripts/fir
   sudo systemctl daemon-reload
   sudo systemctl restart firereset
 fi
+
+sleep 3
+
+redis-cli del "fireboot:status"
+redis-cli del "fireboot:network_down:code"
 
 NODE_MODULES_PATH=$(get_node_modules_dir)
 if [[ -h ${FIREROUTER_HOME}/node_modules ]]; then
