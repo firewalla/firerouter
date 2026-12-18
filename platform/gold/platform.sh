@@ -88,3 +88,20 @@ function get_smcrouted_path {
     ;;
   esac
 }
+
+# measured on one box of each model; Gold v1 and v2 report the same product name, so the BIOS tells them apart
+function get_default_eth_layout {
+  local p=/sys/devices/pci0000:00/0000:00
+  case "$(cat /sys/class/dmi/id/bios_version 2>/dev/null)" in
+    FWGOLDA*)
+      printf '%s\n' "eth0 $p:1c.0/0000:01:00.0 0" "eth1 $p:1c.1/0000:02:00.0 1" "eth2 $p:1c.2/0000:03:00.0 2" "eth3 $p:1c.3/0000:04:00.0 3"
+      ;;
+    FWGOLDB*)
+      printf '%s\n' "eth0 $p:13.0/0000:01:00.0 0" "eth1 $p:13.1/0000:02:00.0 1" "eth2 $p:13.2/0000:03:00.0 2" "eth3 $p:13.3/0000:04:00.0 3"
+      ;;
+    FWGOLDC*)
+      # Gold Plus: same slots as Gold v2, MACs counting down
+      printf '%s\n' "eth0 $p:13.0/0000:01:00.0 3" "eth1 $p:13.1/0000:02:00.0 2" "eth2 $p:13.2/0000:03:00.0 1" "eth3 $p:13.3/0000:04:00.0 0"
+      ;;
+  esac
+}

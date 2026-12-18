@@ -97,3 +97,12 @@ function get_smcrouted_path {
     ;;
   esac
 }
+
+function get_default_eth_layout {
+  local p=/sys/devices/pci0000:00/0000:00
+  case "$(cat /sys/class/dmi/id/bios_version 2>/dev/null)" in
+    FWGOLDD*)
+      printf '%s\n' "eth0 $p:1d.0/0000:03:00.0 2" "eth1 $p:1c.0/0000:01:00.0 0" "eth2 $p:1c.6/0000:02:00.0 1" "eth3 $p:1d.2/0000:04:00.0 3"
+      ;;
+  esac
+}

@@ -34,9 +34,10 @@ class PhyInterfacePlugin extends InterfaceBasePlugin {
     // override ethernet kernel module
     await platform.overrideEthernetKernelModule();
     // after the driver reload above, which drops the ports for a moment, and before anything reads
-    // port names, a port that failed to probe gets its saved name back
-    await execFile("bash", ["-c", `source ${r.getFireRouterHome()}/platform/platform.sh && remap_eth_interfaces`]).catch((err) => {
-      log.error("Failed to remap ethernet interfaces", err.message);
+    // port names, a port that failed to probe gets its saved name back. Then the mapping is recorded,
+    // as fireboot records it only at boot, before an upgrade, and a box can run weeks before rebooting
+    await execFile("bash", ["-c", `source ${r.getFireRouterHome()}/platform/platform.sh && { remap_eth_interfaces; record_eth_interfaces; }`]).catch((err) => {
+      log.error("Failed to remap or record ethernet interfaces", err.message);
     });
     // configure ethernet
     await platform.configEthernet();
