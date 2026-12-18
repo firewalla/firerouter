@@ -96,7 +96,12 @@ function get_pci_path {
   eth=$1
   path=$(readlink -f /sys/class/net/$eth)
   pci_path=${path%"/net/$eth"}
-  echo $pci_path
+  echo "${pci_path}$(get_eth_dev_suffix $eth)"
+}
+
+# lets a platform tell apart ports that share one device
+function get_eth_dev_suffix {
+  return
 }
 
 function record_eth_interfaces {
