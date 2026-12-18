@@ -21,6 +21,7 @@ const log = require('../util/logger.js')('util');
 const uuid = require('uuid');
 const validator = require('validator');
 const crypto = require('crypto');
+const { Address4, Address6 } = require('ip-address');
 
 const _ = require('lodash')
 
@@ -38,6 +39,19 @@ function delay(t) {
   return new Promise(function (resolve) {
     setTimeout(resolve, t);
   });
+}
+
+// an address or CIDR safe to put on a command line. ip-address takes anything after '%' as an IPv6 zone id
+// (e.g. "ff0e::/16%$(id)"), so a zone is rejected here. af limits the family to 4 or 6
+function isValidIPCidr(value, af) {
+  if (!_.isString(value))
+    return false;
+  if (af !== 6 && new Address4(value).isValid())
+    return true;
+  if (af === 4)
+    return false;
+  const addr6 = new Address6(value);
+  return addr6.isValid() && !addr6.zone;
 }
 
 function wrapIptables(rule) {
@@ -415,6 +429,7 @@ module.exports = {
   extend: extend,
   delay: delay,
   wrapIptables: wrapIptables,
+  isValidIPCidr,
   getHexStrArray: getHexStrArray,
   generatePSK: generatePSK,
   generateWpaSupplicantConfig: generateWpaSupplicantConfig,

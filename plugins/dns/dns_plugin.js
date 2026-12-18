@@ -301,7 +301,7 @@ class DNSPlugin extends Plugin {
       let dnsservers = this.networkConfig.nameservers || [];
       dnsservers = dnsservers.filter(i => new Address4(i).isValid());
       if (this.networkConfig.dns6Servers && _.isArray(this.networkConfig.dns6Servers))
-        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(i => new Address6(i).isValid()));
+        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(i => util.isValidIPCidr(i, 6)));
       if (dnsservers.length == 0) {
         this.fatal("Cannot find valid dns options for", this.name);
         return false;

@@ -300,9 +300,9 @@ class RoutingPlugin extends Plugin {
               if (rule.includes('default') || !rule.includes('via')) { // skip default
                 continue
               }
-              const cmd = `sudo ip -${af} route del ${rule} dev ${intf} table main`;
-              this.log.debug(`[routing] remove route from table main: ${cmd}`);
-              await exec(cmd).catch((err) => { this.log.warn(`fail to delete route ${cmd}`, err.message) });
+              const args = ["ip", `-${af}`, "route", "del", ...rule.split(/\s+/), "dev", intf, "table", "main"];
+              this.log.debug(`[routing] remove route from table main: ${args.join(' ')}`);
+              await execFile("sudo", args).catch((err) => { this.log.warn(`fail to delete route ${args.join(' ')}`, err.message) });
             }
           }
 
@@ -364,9 +364,10 @@ class RoutingPlugin extends Plugin {
         if ( ((!metric && !rulemetric) || rulemetric == metric) && ((!rulegateway && !gateway) || rulegateway == gateway) ){
           continue;
         }
-        const cmd = `sudo ip -${af} route del ${rule} dev ${intf} table ${tableName}`;
-        this.log.debug(`[upsertRoute] remove route from table ${tableName}: ${cmd}`);
-        await exec(cmd).catch((err) => {this.log.warn(`fail to delete route`, err.message)});
+        // rule is a line of ip route show output, split as the shell used to
+        const args = ["ip", `-${af}`, "route", "del", ...rule.split(/\s+/), "dev", intf, "table", tableName];
+        this.log.debug(`[upsertRoute] remove route from table ${tableName}: ${args.join(' ')}`);
+        await execFile("sudo", args).catch((err) => {this.log.warn(`fail to delete route`, err.message)});
       }
     }
   }
