@@ -1,4 +1,6 @@
 NETWORK_SETUP=yes
+NEED_ETH_REMAP=true
+ETH_PORT_COUNT=5
 NEED_FIRESTATUS=true
 
 function get_pppoe_rps_cpus {
@@ -51,4 +53,12 @@ function get_ndppd_path {
 
 function get_dhcpcd_path {
   echo "dhcpcd"
+}
+
+function get_eth_dev_suffix {
+  # eth0 and eth4 share one SoC ethernet device; only their device tree mac node tells them apart
+  of_node=$(readlink -e /sys/class/net/$1/of_node)
+  if [[ -n "$of_node" ]]; then
+    echo "/${of_node##*/}"
+  fi
 }

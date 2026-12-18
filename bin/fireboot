@@ -32,7 +32,6 @@ fi
 rc=0
 
 if [[ $NETWORK_SETUP == "yes" ]]; then
-  remap_eth_interfaces
   init_network_config; rc=$?
 else
   wait_until_any_wan_carrier_connected
