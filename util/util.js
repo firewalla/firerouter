@@ -111,6 +111,8 @@ function _getCLangHexString(str) {
 }
 
 function getHexStrArray(str) {
+  if (typeof str !== 'string')
+    throw new TypeError(`Expected a string, got ${typeof str}`);
   const result = [];
   const buf = Buffer.from(str, 'utf8');
   for (let i = 0; i < buf.length; i++) {

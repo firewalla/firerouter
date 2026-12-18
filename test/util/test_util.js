@@ -63,6 +63,10 @@ describe('Test util', function(){
       // 0x0a used to render as "a", shifting the decoding of everything after it
       expect(util.getHexStrArray("a\nb").join("")).to.be.equal("610a62");
     });
+
+    it('should reject a number without putting its value in the error', async()=> {
+      expect(() => util.getHexStrArray(12345678)).to.throw(TypeError).that.satisfies(err => !err.message.includes("12345678"));
+    });
   });
 
   describe('isValidUUID', function(){
