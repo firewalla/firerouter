@@ -1245,8 +1245,9 @@ class InterfaceBasePlugin extends Plugin {
         dnsservers = await this.getOrigDNSNameservers();
       }
 
-      if (this.networkConfig.dns6Servers && this.networkConfig.dns6Servers.some(s => new Address6(s).isValid())) {
-        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(s => new Address6(s).isValid()));
+      // a zone id would ride along into the DNS route commands, only an interface name is let through
+      if (this.networkConfig.dns6Servers && this.networkConfig.dns6Servers.some(s => util.isValidIPCidr(s, 6, true))) {
+        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(s => util.isValidIPCidr(s, 6, true)));
       } else {
         dnsservers = dnsservers.concat(await this.getOrigDNS6Nameservers());
       }
