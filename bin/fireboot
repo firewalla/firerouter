@@ -1,10 +1,5 @@
 #!/bin/bash
 
-sleep 3
-
-redis-cli del "fireboot:status"
-redis-cli del "fireboot:network_down:code"
-
 : ${FIREROUTER_HOME:=/home/pi/firerouter}
 
 source ${FIREROUTER_HOME}/bin/common
@@ -20,6 +15,21 @@ fi
 if [[ $NEED_FIRERESET == "false" ]]; then
   sudo rm -f /home/pi/.forever/firereset.log /home/pi/.forever/firereset_last.log
 fi
+
+# the root overlay is reset at every boot, so systemd starts the image's firereset unit;
+# replace it here, as the network steps below can wait forever.
+# a firerouter upgrade installs the unit itself (firerouter_upgrade.sh), and step 3 restarts firereset
+if [[ $NEED_FIRERESET != "false" ]] && ! diff -q /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/firereset.service > /dev/null; then
+  echo "Replacing firereset service..."
+  sudo cp /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/.
+  sudo systemctl daemon-reload
+  sudo systemctl restart firereset
+fi
+
+sleep 3
+
+redis-cli del "fireboot:status"
+redis-cli del "fireboot:network_down:code"
 
 NODE_MODULES_PATH=$(get_node_modules_dir)
 if [[ -h ${FIREROUTER_HOME}/node_modules ]]; then
@@ -100,12 +110,6 @@ logger "Uptime after firerouter_upgrade: $(awk '{print $1}' /proc/uptime)"
 
 if [[ $NETWORK_SETUP == "yes" ]]; then
   service_updated="0"
-  firereset_restart_needed="0"
-  if [[ $NEED_FIRERESET != "false" ]] && ! diff -q /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/firereset.service > /dev/null; then
-    sudo cp /home/pi/firerouter/scripts/firereset.service /etc/systemd/system/.
-    service_updated="1"
-    firereset_restart_needed="1"
-  fi
   if ! diff -q /home/pi/firerouter/scripts/firerouter.service /etc/systemd/system/firerouter.service > /dev/null; then
     sudo cp /home/pi/firerouter/scripts/firerouter.service /etc/systemd/system/.
     service_updated="1"
@@ -116,12 +120,6 @@ if [[ $NETWORK_SETUP == "yes" ]]; then
   fi
   if [[ $service_updated == "1" ]]; then
     sudo systemctl daemon-reload
-  fi
-  if [[ $firereset_restart_needed == "1" ]]; then
-    if systemctl is-active firereset &>/dev/null; then
-      echo "Firereset is active, lazy-restarting FireReset with SIGINT..."
-      sudo pkill -x -SIGINT firereset
-    fi
   fi
 fi
 
