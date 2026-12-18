@@ -41,9 +41,16 @@ function delay(t) {
   });
 }
 
+// linux caps interface names at IFNAMSIZ-1 and forbids '/' and whitespace, this is that set
+// minus every shell metacharacter
+const INTF_NAME_REGEX = /^[A-Za-z0-9._:@-]{1,15}$/;
+// a string only: test() would coerce a non-string such as ['eth0'] or 1 and accept it
+const isValidIntfName = (v) => _.isString(v) && INTF_NAME_REGEX.test(v);
+
 // an address or CIDR safe to put on a command line. ip-address takes anything after '%' as an IPv6 zone id
-// (e.g. "ff0e::/16%$(id)"), so a zone is rejected here. af limits the family to 4 or 6
-function isValidIPCidr(value, af) {
+// (e.g. "ff0e::/16%$(id)"), so a zone is rejected, or with allowIntfZone held to an interface name as in
+// a link-local DNS server "fe80::1%eth0". af limits the family to 4 or 6
+function isValidIPCidr(value, af, allowIntfZone = false) {
   if (!_.isString(value))
     return false;
   if (af !== 6 && new Address4(value).isValid())
@@ -51,7 +58,9 @@ function isValidIPCidr(value, af) {
   if (af === 4)
     return false;
   const addr6 = new Address6(value);
-  return addr6.isValid() && !addr6.zone;
+  if (!addr6.isValid())
+    return false;
+  return !addr6.zone || allowIntfZone && isValidIntfName(addr6.zone.slice(1));
 }
 
 function wrapIptables(rule) {
@@ -430,6 +439,8 @@ module.exports = {
   delay: delay,
   wrapIptables: wrapIptables,
   isValidIPCidr,
+  INTF_NAME_REGEX,
+  isValidIntfName,
   getHexStrArray: getHexStrArray,
   generatePSK: generatePSK,
   generateWpaSupplicantConfig: generateWpaSupplicantConfig,

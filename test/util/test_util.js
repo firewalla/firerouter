@@ -132,6 +132,13 @@ describe('Test util', function(){
         expect(util.isValidIPCidr(input), `input ${JSON.stringify(input)}`).to.be.false;
     });
 
+    it('should take an interface name as zone only when allowed', async()=> {
+      expect(util.isValidIPCidr('fe80::1%eth0', 6, true)).to.be.true;
+      expect(util.isValidIPCidr('fe80::1%eth0.204', 6, true)).to.be.true;
+      for (const input of ['fe80::1%$(id)', 'fe80::1%eth0;id', 'fe80::1%a b', 'fe80::1%', 'fe80::1%verylonginterface0'])
+        expect(util.isValidIPCidr(input, 6, true), `input ${input}`).to.be.false;
+    });
+
     it('should limit the family when af is given', async()=> {
       expect(util.isValidIPCidr('10.0.0.1', 4)).to.be.true;
       expect(util.isValidIPCidr('10.0.0.1', 6)).to.be.false;

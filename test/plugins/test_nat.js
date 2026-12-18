@@ -37,6 +37,13 @@ describe('Test nat plugin', function(){
       expect(stub.calls[0]).to.contain("-s 10.0.0.0/8");
     });
 
+    // ip-address takes anything after '%' as an IPv6 zone id
+    it('should skip an IPv6 subnet with a zone id', async()=> {
+      const plugin = stub.build(NatPlugin, "x", {out: "eth0"});
+      await plugin._updateSNATRules(["2001:db8::/64%$(touch /tmp/pwn)"], "eth0", "add", 6);
+      expect(stub.calls.length).to.be.equal(0);
+    });
+
     it('should build a rule for every valid subnet', async()=> {
       const plugin = stub.build(NatPlugin, "x", {out: "eth0"});
       await plugin._updateSNATRules(["10.0.0.0/8", "192.168.0.0/16"], "eth0", "add");

@@ -72,11 +72,7 @@ const WPA_ALLOWED_KEYS = new Set([
   'ieee80211w', 'sae_password',
 ]);
 
-// linux caps interface names at IFNAMSIZ-1 and forbids '/' and whitespace, this is that set
-// minus every shell metacharacter
-const INTF_NAME_REGEX = /^[A-Za-z0-9._:@-]{1,15}$/;
-// a string only: test() would coerce a non-string such as ['eth0'] or 1 and accept it
-const isValidIntfName = (v) => _.isString(v) && INTF_NAME_REGEX.test(v);
+const { INTF_NAME_REGEX, isValidIntfName } = util;
 // keys of the non-interface plugin sections are free form labels rather than kernel interface
 // names, so keep the same charset but do not impose IFNAMSIZ on them
 const PLUGIN_NAME_REGEX = /^[A-Za-z0-9._:@-]{1,64}$/;
