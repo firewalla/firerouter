@@ -232,30 +232,30 @@ async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 
   }
 }
 
+// argv, not a shell line: dest/gateway/intf come from network config
+function _getRouteArgs(dest, gateway, intf, tableName, metric, af=4) {
+  const args = ["ip", `-${af}`, "route", "show"];
+  if (tableName)
+    args.push("table", String(tableName));
+  if (dest)
+    args.push(String(dest));
+  if (intf)
+    args.push("dev", String(intf));
+  if (gateway)
+    args.push("via", String(gateway));
+  if (metric)
+    args.push("metric", String(metric));
+  return args;
+}
+
 function formatGetRouteCommand(dest, gateway, intf, tableName, metric, af=4) {
-  let cmd=`ip -${af} route show`;
-  if (tableName) {
-    cmd += ` table ${tableName}`
-  }
-  if (dest) {
-    cmd += ` ${dest}`
-  }
-  if (intf) {
-    cmd += ` dev ${intf}`
-  }
-  if (gateway) {
-    cmd += ` via ${gateway}`
-  }
-  if (metric) {
-    cmd += ` metric ${metric}`
-  }
-  return cmd;
+  return _getRouteArgs(dest, gateway, intf, tableName, metric, af).join(' ');
 }
 
 async function searchRouteRules(dest, gateway, intf, tableName, metric=null, af=4) {
   tableName = tableName || "main";
-  const cmd = formatGetRouteCommand(dest, gateway, intf, tableName, metric, af);
-  const result = await exec(cmd).then(r => r.stdout.trim()).catch((err) => {log.info(`Failed to get route using command '${cmd}'`, err.stderr); return "";});
+  const args = _getRouteArgs(dest, gateway, intf, tableName, metric, af);
+  const result = await execFile(args[0], args.slice(1)).then(r => r.stdout.trim()).catch((err) => {log.info(`Failed to get route using command '${args.join(' ')}'`, err.stderr); return "";});
 
   return result.split("\n").filter(r => r.length > 0).map(r => r.trim());
 }
@@ -301,20 +301,17 @@ async function addMultiPathRouteToTable(dest, tableName, af = 4, metric, ...mult
 async function removeRouteFromTable(dest, gateway, intf, tableName, af = 4, type = "unicast", metric = null) {
   dest = dest || "default";
   tableName = tableName || "main";
-  let cmd = `sudo ip -${af} route del ${type} ${dest}`;
-  if (gateway) {
-    cmd = `${cmd} via ${gateway}`;
-  }
-  if (intf) {
-    cmd = `${cmd} dev ${intf}`;
-  }
-  if (metric) {
-    cmd = `${cmd} metric ${metric}`;
-  }
-  cmd = `${cmd} table ${tableName}`;
+  const args = ["ip", `-${af}`, "route", "del", type, String(dest)];
+  if (gateway)
+    args.push("via", String(gateway));
+  if (intf)
+    args.push("dev", String(intf));
+  if (metric)
+    args.push("metric", String(metric));
+  args.push("table", String(tableName));
 
-  log.debug(`[routing] remove route from table: ${cmd}`);
-  let result = await exec(cmd);
+  log.debug(`[routing] remove route from table: ${args.join(' ')}`);
+  let result = await execFile("sudo", args);
   if (result.stderr !== "") {
     log.error("Failed to remove route from table.", result.stderr);
     throw result.stderr;
