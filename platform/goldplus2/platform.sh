@@ -62,3 +62,10 @@ function get_eth_dev_suffix {
     echo "/${of_node##*/}"
   fi
 }
+
+function get_default_eth_layout {
+  local p=/sys/devices/platform/soc
+  printf '%s\n' "eth0 $p/15100000.ethernet/mac@2 0" "eth1 $p/11290000.pcie/pci0002:00/0002:00:00.0/0002:01:00.0 1" \
+    "eth2 $p/11310000.pcie/pci0001:00/0001:00:00.0/0001:01:00.0 2" "eth3 $p/11300000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0 3" \
+    "eth4 $p/15100000.ethernet/mac@1 4"
+}

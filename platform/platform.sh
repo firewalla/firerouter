@@ -106,6 +106,14 @@ function get_eth_dev_suffix {
   return
 }
 
+# the factory MAC, as a bond or a MAC clone in the network config changes the current one
+function get_perm_mac {
+  local mac=$(sudo ethtool -P $1 2>/dev/null | awk '{print tolower($NF)}')
+  if [[ $mac =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ && $mac != "00:00:00:00:00:00" ]]; then
+    echo $mac
+  fi
+}
+
 function record_eth_interfaces {
   [[ $NEED_ETH_REMAP == "true" ]] || return 0
   local last=$((ETH_PORT_COUNT - 1))
@@ -114,7 +122,8 @@ function record_eth_interfaces {
     local all=""
     for (( i = 0; i <= last; i++ )); do
       pci_path=$(get_pci_path eth${i})
-      mac=$(cat /sys/class/net/eth${i}/address)
+      mac=$(get_perm_mac eth${i})
+      [[ -n "$mac" ]] || mac=$(cat /sys/class/net/eth${i}/address)
       info="{\"mac\":\"$mac\",\"pci_path\":\"$pci_path\"}"
       redis-cli -n 1 hset ethInfo eth${i} "$info"
       all="${all:+$all,}\"eth${i}\":$info"
@@ -145,6 +154,66 @@ function get_saved_eth_info {
   echo "$info"
 }
 
+# the model's port layout, one "ethN <path> <mac offset>" line per port, for a box with no saved mapping, e.g. after a reflash
+function get_default_eth_layout {
+  return
+}
+
+# the mapping derived from the layout and the ports that did come up, as the saved ethInfo json; a port's MAC is
+# left out unless at least two live ports agree on the base the offsets count from
+function get_layout_eth_info {
+  local layout=$(get_default_eth_layout)
+  [[ -n "$layout" ]] || return 0
+  local -A offset_of
+  local name path offset perm base="" oui="" usable=0 bases=""
+  while read -r name path offset; do
+    offset_of[$path]=$offset
+  done <<< "$layout"
+  for dev in /sys/class/net/eth*; do
+    name=${dev##*/}
+    [[ $name =~ ^eth[0-9]+$ && $(readlink -e $dev) != */virtual/* ]] || continue
+    path=$(get_pci_path $name)
+    offset=${offset_of[$path]}
+    # a port the layout doesn't know means the layout doesn't fit this box
+    [[ -n "$offset" ]] || return 0
+    perm=$(get_perm_mac $name)
+    [[ -n "$perm" ]] || continue
+    perm=$((16#${perm//:/}))
+    bases="$bases ${path##*/devices/}=$(printf '%012x' $((perm - offset)))"
+    if [[ -z "$base" ]]; then
+      base=$((perm - offset))
+      oui=$((perm >> 24))
+    elif [[ $((perm - offset)) != "$base" ]]; then
+      base="mismatch"
+    fi
+    usable=$((usable + 1))
+  done
+  if [[ $usable -lt 2 || $base == "mismatch" ]]; then
+    # otherwise a missing port without a dummy leaves no trace of why
+    logger "eth layout: no MAC for missing ports, $usable usable live ports, bases:${bases:- none}"
+    base=""
+  fi
+  local all="" mac
+  while read -r name path offset; do
+    mac=""
+    if [[ -n "$base" && $(((base + offset) >> 24)) == "$oui" ]]; then
+      mac=$(printf '%012x' $((base + offset)) | sed 's/../&:/g; s/:$//')
+    fi
+    all="${all:+$all,}\"$name\":{${mac:+\"mac\":\"$mac\",}\"pci_path\":\"$path\"}"
+  done <<< "$layout"
+  echo "{$all}"
+}
+
+function count_saved_eth_mac {
+  local n=0
+  for (( k = 0; k < ETH_PORT_COUNT; k++ )); do
+    if [[ $(get_saved_eth_info eth${k} | jq -r '.mac // empty' 2>/dev/null) == "$1" ]]; then
+      n=$((n + 1))
+    fi
+  done
+  echo $n
+}
+
 function remap_eth_interfaces {
   [[ $NEED_ETH_REMAP == "true" ]] || return 0
   local last=$((ETH_PORT_COUNT - 1))
@@ -155,15 +224,33 @@ function remap_eth_interfaces {
   if [[ -z "$missing" ]]; then
     return
   fi
+  # computed before any rename below moves a port
+  local layout_info=$(get_layout_eth_info)
+  local saved="1"
   if [[ ! -s $ETH_INFO_FILE && $(redis-cli -n 1 type ethInfo) == "none" ]]; then
-    return
+    saved=""
+    if [[ -z "$layout_info" ]]; then
+      return
+    fi
   fi
   dummy_module_loaded=""
   for (( i = last; i >= 0; i-- )); do
     if [[ ! -e /sys/class/net/eth${i} ]]; then
-      read -r mac pci_path <<< $(get_saved_eth_info eth${i} | jq -jrc '.mac," ",.pci_path')
-      if [[ -z "$mac" || -z "$pci_path" ]]; then
+      if [[ -n "$saved" ]]; then
+        info=$(get_saved_eth_info eth${i})
+      else
+        info=$(jq -c --arg eth "eth${i}" '.[$eth] // empty' <<< "$layout_info")
+      fi
+      # "|" rather than a space, as read would fold an empty MAC into the path
+      IFS='|' read -r mac pci_path <<< "$(jq -r '"\(.mac // "")|\(.pci_path // "")"' <<< "$info" 2>/dev/null)"
+      if [[ -z "$pci_path" ]]; then
         return
+      fi
+      # older releases saved the current MAC, which bond members share; the layout's factory MAC is
+      # used instead where it can be derived
+      if [[ -n "$saved" && -n "$mac" && $(count_saved_eth_mac $mac) -gt 1 ]]; then
+        layout_mac=$(jq -r --arg eth "eth${i}" '.[$eth].mac // empty' <<< "$layout_info" 2>/dev/null)
+        mac=${layout_mac:-$mac}
       fi
       for (( j = i - 1; j >= 0; j-- )); do
         pci_path2=$(get_pci_path eth${j})
@@ -175,7 +262,8 @@ function remap_eth_interfaces {
           break;
         fi
       done;
-      if [[ ! -e /sys/class/net/eth${i} ]]; then
+      # without a MAC a dummy would give the box a made-up identity, so the port is left missing
+      if [[ ! -e /sys/class/net/eth${i} && -n "$mac" ]]; then
         # create a dummy interface
         if [[ -z "$dummy_module_loaded" ]]; then
           sudo modprobe dummy
