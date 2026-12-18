@@ -9,6 +9,8 @@ NEED_FIRERESET=true
 # record ethN MAC/PCI path and, when a port fails to probe at boot, rename/dummy it back in place
 NEED_ETH_REMAP=false
 ETH_PORT_COUNT=4
+# a box reset flushes redis but keeps /data, so the mapping must survive there for a box with a dead port
+ETH_INFO_FILE=/data/ethInfo.json
 
 function run_horse_light {
   return
@@ -109,12 +111,38 @@ function record_eth_interfaces {
   local last=$((ETH_PORT_COUNT - 1))
   # only record when every port is detected; a dummy stand-in links to /sys/devices/virtual
   if [[ $(readlink -e $(seq -f "/sys/class/net/eth%g" 0 $last) | grep -v virtual | wc -l) == "$ETH_PORT_COUNT" ]]; then
+    local all=""
     for (( i = 0; i <= last; i++ )); do
       pci_path=$(get_pci_path eth${i})
       mac=$(cat /sys/class/net/eth${i}/address)
-      redis-cli -n 1 hset ethInfo eth${i} "{\"mac\":\"$mac\",\"pci_path\":\"$pci_path\"}"
+      info="{\"mac\":\"$mac\",\"pci_path\":\"$pci_path\"}"
+      redis-cli -n 1 hset ethInfo eth${i} "$info"
+      all="${all:+$all,}\"eth${i}\":$info"
     done
+    save_eth_info_file "{$all}"
+  elif [[ ! -s $ETH_INFO_FILE ]]; then
+    # a box that upgraded with a port already dead has its mapping only in redis, which a reset flushes
+    local saved=$(redis-cli -n 1 --raw hgetall ethInfo | jq -Rnc '[inputs] | [range(0; length; 2) as $i | {key: .[$i], value: (.[$i + 1] | fromjson)}] | from_entries' 2>/dev/null)
+    if [[ $(jq length <<< "$saved" 2>/dev/null) == "$ETH_PORT_COUNT" ]]; then
+      save_eth_info_file "$saved"
+    fi
   fi
+}
+
+# rewrite only on change, and atomically, so neither flash wear nor a power cut costs the copy
+function save_eth_info_file {
+  if [[ "$(cat $ETH_INFO_FILE 2>/dev/null)" != "$1" ]]; then
+    echo "$1" | sudo tee $ETH_INFO_FILE.tmp >/dev/null && sudo mv $ETH_INFO_FILE.tmp $ETH_INFO_FILE
+  fi
+}
+
+# the saved info of one port, from /data first, then from redis, where boxes recorded before kept it
+function get_saved_eth_info {
+  local info=$(jq -c --arg eth "$1" '.[$eth] // empty' $ETH_INFO_FILE 2>/dev/null)
+  if [[ -z "$info" ]]; then
+    info=$(redis-cli -n 1 hget ethInfo $1)
+  fi
+  echo "$info"
 }
 
 function remap_eth_interfaces {
@@ -127,20 +155,20 @@ function remap_eth_interfaces {
   if [[ -z "$missing" ]]; then
     return
   fi
-  if [[ $(redis-cli -n 1 type ethInfo) == "none" ]]; then
+  if [[ ! -s $ETH_INFO_FILE && $(redis-cli -n 1 type ethInfo) == "none" ]]; then
     return
   fi
   dummy_module_loaded=""
   for (( i = last; i >= 0; i-- )); do
     if [[ ! -e /sys/class/net/eth${i} ]]; then
-      read -r mac pci_path <<< $(redis-cli -n 1 hget ethInfo eth${i} | jq -jrc '.mac," ",.pci_path')
+      read -r mac pci_path <<< $(get_saved_eth_info eth${i} | jq -jrc '.mac," ",.pci_path')
       if [[ -z "$mac" || -z "$pci_path" ]]; then
         return
       fi
       for (( j = i - 1; j >= 0; j-- )); do
         pci_path2=$(get_pci_path eth${j})
         if [[ -n "$pci_path2" && $pci_path == $pci_path2 ]]; then
-          # a latter eth interface may substitute for a previous eth's name, need to restore its original name from redis eth info
+          # a latter eth interface may substitute for a previous eth's name, need to restore its original name from the saved eth info
           sudo ip link set eth${j} down
           sudo ip link set eth${j} name eth${i}
           sudo ip link set eth${i} up
