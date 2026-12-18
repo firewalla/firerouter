@@ -1,4 +1,6 @@
 NETWORK_SETUP=yes
+NEED_ETH_REMAP=true
+ETH_PORT_COUNT=5
 NEED_FIRESTATUS=true
 
 function get_pppoe_rps_cpus {
