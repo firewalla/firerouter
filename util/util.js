@@ -137,8 +137,10 @@ async function generateWpaSupplicantConfig(key, values) {
   return value;
 }
 
-function parseEscapedString(escaped) {
-  if (!escaped) return ''
+// the inverse of wpa_supplicant's printf_encode, which wpa_cli and hostapd_cli print ssids with,
+// returns the raw bytes as an ssid need not be valid utf8
+function parseEscapedBytes(escaped) {
+  if (!escaped) return Buffer.alloc(0)
   if (!_.isString(escaped)) throw new Error('Invalid Input', escaped)
 
   const chArray = []
@@ -150,6 +152,18 @@ function parseEscapedString(escaped) {
         case 't':
           i ++
           chArray.push('\t')
+          continue
+        case 'n':
+          i ++
+          chArray.push('\n')
+          continue
+        case 'r':
+          i ++
+          chArray.push('\r')
+          continue
+        case 'e':
+          i ++
+          chArray.push('\x1b')
           continue
         case 'v':
           i ++
@@ -165,7 +179,12 @@ function parseEscapedString(escaped) {
     // \' \" \\ are pushed here
     chArray.push(escaped[i++])
   }
-  return Buffer.from(chArray.join(''), 'latin1').toString()
+  return Buffer.from(chArray.join(''), 'latin1')
+}
+
+function parseEscapedString(escaped) {
+  if (!escaped) return ''
+  return parseEscapedBytes(escaped).toString()
 }
 
 function parseHexString(str) {
@@ -428,6 +447,7 @@ module.exports = {
   REGEX_CONTROL_CHARS,
   REGEX_CONTROL_CHARS_MULTILINE,
   findControlChar,
+  parseEscapedBytes,
   parseEscapedString,
   parseHexString,
   lastLine,

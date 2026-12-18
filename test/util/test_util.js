@@ -65,6 +65,24 @@ describe('Test util', function(){
     });
   });
 
+  describe('parseEscapedString', function(){
+    // the inverse of wpa_supplicant's printf_encode, which wpa_cli and hostapd_cli print ssids with
+    it('should decode every escape printf_encode emits', async()=> {
+      expect(util.parseEscapedString('a\\"b\\\\c')).to.be.equal('a"b\\c');
+      expect(util.parseEscapedString('a\\tb\\nc\\rd\\ee')).to.be.equal('a\tb\nc\rd\x1be');
+      expect(util.parseEscapedString('caf\\xc3\\xa9')).to.be.equal('café');
+    });
+
+    it('should not read an escaped backslash followed by x as a hex byte', async()=> {
+      expect(util.parseEscapedString('a\\\\x41')).to.be.equal('a\\x41');
+    });
+
+    it('should keep bytes that are not valid utf8', async()=> {
+      expect(util.parseEscapedBytes('\\xff\\xfeA').toString('hex')).to.be.equal('fffe41');
+      expect(util.parseEscapedBytes('').length).to.be.equal(0);
+    });
+  });
+
   describe('isValidUUID', function(){
     it('should accept canonical uuids', async()=> {
       expect(util.isValidUUID(uuid.v4())).to.be.true;
