@@ -6,6 +6,9 @@ UNAME=$(uname -m)
 NETWORK_SETUP=yes
 BLUETOOTH_TIMEOUT=3600
 NEED_FIRERESET=true
+# record ethN MAC/PCI path and, when a port fails to probe at boot, rename/dummy it back in place
+NEED_ETH_REMAP=false
+ETH_PORT_COUNT=4
 
 function run_horse_light {
   return
@@ -89,12 +92,68 @@ function get_mstpctl_path {
   echo "${FW_PLATFORM_CUR_DIR}/bin/mstpctl"
 }
 
+function get_pci_path {
+  eth=$1
+  path=$(readlink -f /sys/class/net/$eth)
+  pci_path=${path%"/net/$eth"}
+  echo $pci_path
+}
+
 function record_eth_interfaces {
-  return
+  [[ $NEED_ETH_REMAP == "true" ]] || return 0
+  local last=$((ETH_PORT_COUNT - 1))
+  # only record when every port is detected; a dummy stand-in links to /sys/devices/virtual
+  if [[ $(readlink -e $(seq -f "/sys/class/net/eth%g" 0 $last) | grep -v virtual | wc -l) == "$ETH_PORT_COUNT" ]]; then
+    for (( i = 0; i <= last; i++ )); do
+      pci_path=$(get_pci_path eth${i})
+      mac=$(cat /sys/class/net/eth${i}/address)
+      redis-cli -n 1 hset ethInfo eth${i} "{\"mac\":\"$mac\",\"pci_path\":\"$pci_path\"}"
+    done
+  fi
 }
 
 function remap_eth_interfaces {
-  return
+  [[ $NEED_ETH_REMAP == "true" ]] || return 0
+  local last=$((ETH_PORT_COUNT - 1))
+  local missing=""
+  for (( i = 0; i <= last; i++ )); do
+    [[ -e /sys/class/net/eth${i} ]] || missing="1"
+  done
+  if [[ -z "$missing" ]]; then
+    return
+  fi
+  if [[ $(redis-cli -n 1 type ethInfo) == "none" ]]; then
+    return
+  fi
+  dummy_module_loaded=""
+  for (( i = last; i >= 0; i-- )); do
+    if [[ ! -e /sys/class/net/eth${i} ]]; then
+      read -r mac pci_path <<< $(redis-cli -n 1 hget ethInfo eth${i} | jq -jrc '.mac," ",.pci_path')
+      if [[ -z "$mac" || -z "$pci_path" ]]; then
+        return
+      fi
+      for (( j = i - 1; j >= 0; j-- )); do
+        pci_path2=$(get_pci_path eth${j})
+        if [[ -n "$pci_path2" && $pci_path == $pci_path2 ]]; then
+          # a latter eth interface may substitute for a previous eth's name, need to restore its original name from redis eth info
+          sudo ip link set eth${j} down
+          sudo ip link set eth${j} name eth${i}
+          sudo ip link set eth${i} up
+          break;
+        fi
+      done;
+      if [[ ! -e /sys/class/net/eth${i} ]]; then
+        # create a dummy interface
+        if [[ -z "$dummy_module_loaded" ]]; then
+          sudo modprobe dummy
+          dummy_module_loaded="1"
+        fi
+        sudo ip link add eth${i} type dummy
+        sudo ip link set eth${i} address ${mac}
+        sudo ip link set eth${i} up
+      fi
+    fi
+  done;
 }
 
 function before_firereset {
