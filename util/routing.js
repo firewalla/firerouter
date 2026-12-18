@@ -142,27 +142,32 @@ async function createCustomizedRoutingTable(tableName, type = RT_TYPE_REG) {
   });
 }
 
-async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
+// argv, never a shell string: table names are built from interface names in the network config
+function _policyRuleArgs(from, iif, tableName, priority, fwmark) {
+  const args = ["from", String(from || "all")];
   if (fwmark) {
     if (_.isString(fwmark) && fwmark.includes("/")) {
       const mark = Number(fwmark.split("/")[0]).toString(16);
       const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
+      args.push("fwmark", `0x${mark}/0x${mask}`);
     } else {
       const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
+      args.push("fwmark", `0x${mark}`);
     }
   }
   if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
+    args.push("iif", String(iif));
+  args.push("lookup", String(tableName));
   if (priority)
-    rule = `${rule} priority ${priority}`;
-  const cmd = `sudo ip -${af} rule add ${rule}`;
-  log.info("Create new policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+    args.push("priority", String(priority));
+  return args;
+}
+
+async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Create new policy routing rule: ", `sudo ip -${af} rule add ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "add", ...args]).catch((err) => {
     if (err.message.includes("File exists")) {
       log.debug("Same policy routing rule already exists: ", rule);
       return;
@@ -173,26 +178,10 @@ async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
-  if (fwmark) {
-    if (_.isString(fwmark) && fwmark.includes("/")) {
-      const mark = Number(fwmark.split("/")[0]).toString(16);
-      const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
-    } else {
-      const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
-    }
-  }
-  if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
-  if (priority)
-    rule = `${rule} priority ${priority}`;
-  const cmd = `sudo ip -${af} rule del ${rule}`;
-  log.info("Remove policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Remove policy routing rule: ", `sudo ip -${af} rule del ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "del", ...args]).catch((err) => {
     if (err.message.includes("No such file or directory")) {
       log.debug("Policy routing rule does not exist: ", rule);
       return;
@@ -200,6 +189,23 @@ async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, a
     log.error("Failed to remove policy routing rule.", err.message);
     throw err;
   });
+}
+
+// the WAN names of a routing config, in every shape routing_plugin apply() reads, unfiltered. Shared so validateConfig
+// and the plugin agree on which fields name a WAN
+function wanNamesOfRoutingConfig(routingConfig) {
+  const settings = _.get(routingConfig, "default");
+  if (!settings)
+    return [];
+  const names = [settings.viaIntf, settings.viaIntf2];
+  for (const key of ["viaIntfs", "backup.viaIntfs"]) {
+    const viaIntfs = _.get(settings, key);
+    if (_.isArray(viaIntfs))
+      names.push(...viaIntfs);
+  }
+  if (_.isArray(settings.nextHops))
+    names.push(...settings.nextHops.map(n => n && n.viaIntf));
+  return names;
 }
 
 async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 4, replace = false, type = "unicast") {
@@ -422,6 +428,7 @@ module.exports = {
   searchRouteRules: searchRouteRules,
   formatGetRouteCommand: formatGetRouteCommand, // only for testing
   removeDeviceRouteRule: removeDeviceRouteRule,
+  wanNamesOfRoutingConfig,
   RT_GLOBAL_LOCAL: RT_GLOBAL_LOCAL,
   RT_GLOBAL_DEFAULT: RT_GLOBAL_DEFAULT,
   RT_WAN_ROUTABLE: RT_WAN_ROUTABLE,
