@@ -80,11 +80,15 @@ app.use(function(req, res, next) {
 
 // error handlers
 
+function loggableError(err) {
+  return err && err.type === "entity.parse.failed" ? `Invalid JSON in request body, status ${err.status}` : err;
+}
+
 // development error handler
 // will print stacktrace
 if (app.get('env') === 'development') {
   app.use(function(err, req, res, next) {
-    log.error("[Developerment] Got error when handling request:", err);
+    log.error("[Developerment] Got error when handling request:", loggableError(err));
     res.status(err.status || 500);
     res.json({
       errors: [ err.message ],
@@ -96,7 +100,7 @@ if (app.get('env') === 'development') {
 // production error handler
 // no stacktraces leaked to user
 app.use(function(err, req, res, next) {
-  log.error("Got error when handling request: ", err);
+  log.error("Got error when handling request: ", loggableError(err));
   res.status(err.status || 500);
   res.json({
     errors: [ err.message ],
