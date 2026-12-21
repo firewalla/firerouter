@@ -142,27 +142,32 @@ async function createCustomizedRoutingTable(tableName, type = RT_TYPE_REG) {
   });
 }
 
-async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
+// argv, never a shell string: table names are built from interface names in the network config
+function _policyRuleArgs(from, iif, tableName, priority, fwmark) {
+  const args = ["from", String(from || "all")];
   if (fwmark) {
     if (_.isString(fwmark) && fwmark.includes("/")) {
       const mark = Number(fwmark.split("/")[0]).toString(16);
       const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
+      args.push("fwmark", `0x${mark}/0x${mask}`);
     } else {
       const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
+      args.push("fwmark", `0x${mark}`);
     }
   }
   if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
+    args.push("iif", String(iif));
+  args.push("lookup", String(tableName));
   if (priority)
-    rule = `${rule} priority ${priority}`;
-  const cmd = `sudo ip -${af} rule add ${rule}`;
-  log.info("Create new policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+    args.push("priority", String(priority));
+  return args;
+}
+
+async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Create new policy routing rule: ", `sudo ip -${af} rule add ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "add", ...args]).catch((err) => {
     if (err.message.includes("File exists")) {
       log.debug("Same policy routing rule already exists: ", rule);
       return;
@@ -173,26 +178,10 @@ async function createPolicyRoutingRule(from, iif, tableName, priority, fwmark, a
 }
 
 async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, af = 4) {
-  from = from || "all";
-  let rule = `from ${from} `;
-  if (fwmark) {
-    if (_.isString(fwmark) && fwmark.includes("/")) {
-      const mark = Number(fwmark.split("/")[0]).toString(16);
-      const mask = Number(fwmark.split("/")[1]).toString(16);
-      rule = `${rule}fwmark 0x${mark}/0x${mask} `;
-    } else {
-      const mark = Number(fwmark).toString(16);
-      rule = `${rule}fwmark 0x${mark} `;
-    }
-  }
-  if (iif && iif !== "")
-    rule = `${rule}iif ${iif} `;
-  rule = `${rule}lookup ${tableName}`;
-  if (priority)
-    rule = `${rule} priority ${priority}`;
-  const cmd = `sudo ip -${af} rule del ${rule}`;
-  log.info("Remove policy routing rule: ", cmd);
-  await exec(cmd).catch((err) => {
+  const args = _policyRuleArgs(from, iif, tableName, priority, fwmark);
+  const rule = args.join(" ");
+  log.info("Remove policy routing rule: ", `sudo ip -${af} rule del ${rule}`);
+  await execFile("sudo", ["ip", `-${af}`, "rule", "del", ...args]).catch((err) => {
     if (err.message.includes("No such file or directory")) {
       log.debug("Policy routing rule does not exist: ", rule);
       return;
@@ -200,6 +189,23 @@ async function removePolicyRoutingRule(from, iif, tableName, priority, fwmark, a
     log.error("Failed to remove policy routing rule.", err.message);
     throw err;
   });
+}
+
+// the WAN names of a routing config, in every shape routing_plugin apply() reads, unfiltered. Shared so validateConfig
+// and the plugin agree on which fields name a WAN
+function wanNamesOfRoutingConfig(routingConfig) {
+  const settings = _.get(routingConfig, "default");
+  if (!settings)
+    return [];
+  const names = [settings.viaIntf, settings.viaIntf2];
+  for (const key of ["viaIntfs", "backup.viaIntfs"]) {
+    const viaIntfs = _.get(settings, key);
+    if (_.isArray(viaIntfs))
+      names.push(...viaIntfs);
+  }
+  if (_.isArray(settings.nextHops))
+    names.push(...settings.nextHops.map(n => n && n.viaIntf));
+  return names;
 }
 
 async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 4, replace = false, type = "unicast") {
@@ -226,30 +232,30 @@ async function addRouteToTable(dest, gateway, intf, tableName, preference, af = 
   }
 }
 
+// argv, not a shell line: dest/gateway/intf come from network config
+function _getRouteArgs(dest, gateway, intf, tableName, metric, af=4) {
+  const args = ["ip", `-${af}`, "route", "show"];
+  if (tableName)
+    args.push("table", String(tableName));
+  if (dest)
+    args.push(String(dest));
+  if (intf)
+    args.push("dev", String(intf));
+  if (gateway)
+    args.push("via", String(gateway));
+  if (metric)
+    args.push("metric", String(metric));
+  return args;
+}
+
 function formatGetRouteCommand(dest, gateway, intf, tableName, metric, af=4) {
-  let cmd=`ip -${af} route show`;
-  if (tableName) {
-    cmd += ` table ${tableName}`
-  }
-  if (dest) {
-    cmd += ` ${dest}`
-  }
-  if (intf) {
-    cmd += ` dev ${intf}`
-  }
-  if (gateway) {
-    cmd += ` via ${gateway}`
-  }
-  if (metric) {
-    cmd += ` metric ${metric}`
-  }
-  return cmd;
+  return _getRouteArgs(dest, gateway, intf, tableName, metric, af).join(' ');
 }
 
 async function searchRouteRules(dest, gateway, intf, tableName, metric=null, af=4) {
   tableName = tableName || "main";
-  const cmd = formatGetRouteCommand(dest, gateway, intf, tableName, metric, af);
-  const result = await exec(cmd).then(r => r.stdout.trim()).catch((err) => {log.info(`Failed to get route using command '${cmd}'`, err.stderr); return "";});
+  const args = _getRouteArgs(dest, gateway, intf, tableName, metric, af);
+  const result = await execFile(args[0], args.slice(1)).then(r => r.stdout.trim()).catch((err) => {log.info(`Failed to get route using command '${args.join(' ')}'`, err.stderr); return "";});
 
   return result.split("\n").filter(r => r.length > 0).map(r => r.trim());
 }
@@ -295,20 +301,17 @@ async function addMultiPathRouteToTable(dest, tableName, af = 4, metric, ...mult
 async function removeRouteFromTable(dest, gateway, intf, tableName, af = 4, type = "unicast", metric = null) {
   dest = dest || "default";
   tableName = tableName || "main";
-  let cmd = `sudo ip -${af} route del ${type} ${dest}`;
-  if (gateway) {
-    cmd = `${cmd} via ${gateway}`;
-  }
-  if (intf) {
-    cmd = `${cmd} dev ${intf}`;
-  }
-  if (metric) {
-    cmd = `${cmd} metric ${metric}`;
-  }
-  cmd = `${cmd} table ${tableName}`;
+  const args = ["ip", `-${af}`, "route", "del", type, String(dest)];
+  if (gateway)
+    args.push("via", String(gateway));
+  if (intf)
+    args.push("dev", String(intf));
+  if (metric)
+    args.push("metric", String(metric));
+  args.push("table", String(tableName));
 
-  log.debug(`[routing] remove route from table: ${cmd}`);
-  let result = await exec(cmd);
+  log.debug(`[routing] remove route from table: ${args.join(' ')}`);
+  let result = await execFile("sudo", args);
   if (result.stderr !== "") {
     log.error("Failed to remove route from table.", result.stderr);
     throw result.stderr;
@@ -422,6 +425,7 @@ module.exports = {
   searchRouteRules: searchRouteRules,
   formatGetRouteCommand: formatGetRouteCommand, // only for testing
   removeDeviceRouteRule: removeDeviceRouteRule,
+  wanNamesOfRoutingConfig,
   RT_GLOBAL_LOCAL: RT_GLOBAL_LOCAL,
   RT_GLOBAL_DEFAULT: RT_GLOBAL_DEFAULT,
   RT_WAN_ROUTABLE: RT_WAN_ROUTABLE,
