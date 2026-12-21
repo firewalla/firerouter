@@ -16,12 +16,19 @@
 'use strict';
 
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
-const exec = require('child-process-promise').exec;
+const { execFile } = require('child-process-promise');
 const { spawn } = require('child_process');
 const pl = require('../plugin_loader.js');
 const fsp = require('fs').promises;
 const _ = require('lodash');
+const util = require('../../util/util.js');
+const era = require('../../event/EventRequestApi.js');
+const EventConstants = require('../../event/EventConstants.js');
 const platform = require('../../platform/PlatformLoader.js').getPlatform();
+
+const SEED_INTF = 'eth0';
+
+const mstpctl = (...args) => execFile("sudo", [`${platform.getBinaryPath()}/mstpctl`, ...args]);
 
 class BridgeInterfacePlugin extends InterfaceBasePlugin {
 
@@ -44,16 +51,16 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     }
     await super.flush();
     if (this.networkConfig && this.networkConfig.enabled) {
-      await exec(`sudo ip link set dev ${this.name} down`).catch((err) => {});
-      await exec(`sudo brctl stp ${this.name} off`).catch((err) => {});
-      await exec(`sudo brctl delbr ${this.name}`).catch((err) => {});
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "down"]).catch((err) => {});
+      await execFile("sudo", ["brctl", "stp", this.name, "off"]).catch((err) => {});
+      await execFile("sudo", ["brctl", "delbr", this.name]).catch((err) => {});
     }
   }
 
   async createInterface() {
     const presentInterfaces = [];
     for (const intf of this.networkConfig.intf) {
-      await exec(`sudo ip addr flush dev ${intf}`).catch((err) => {});
+      await execFile("sudo", ["ip", "addr", "flush", "dev", intf]).catch((err) => {});
       const intfPlugin = pl.getPluginInstance("interface", intf);
       if (intfPlugin) {
         // this is useful if it is a passthrough bridge
@@ -68,19 +75,19 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
       }
     }
 
-    await exec(`sudo brctl addbr ${this.name}`).catch((err) => {
+    await execFile("sudo", ["brctl", "addbr", this.name]).catch((err) => {
       this.log.debug(`Failed to create bridge interface ${this.name}`, err.message);
     });
 
     if (this.networkConfig.vlanFiltering) {
-      await exec(`sudo ip link set dev ${this.name} type bridge vlan_default_pvid 1`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bridge", "vlan_default_pvid", "1"]).catch((err) => {
         this.log.error(`Failed to set default PVID on ${this.name}`, err.message);
       });
-      await exec(`sudo ip link set dev ${this.name} type bridge vlan_filtering 1`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bridge", "vlan_filtering", "1"]).catch((err) => {
         this.log.error(`Failed to enable VLAN filtering on ${this.name}`, err.message);
       });
     } else {
-      await exec(`sudo ip link set dev ${this.name} type bridge vlan_filtering 0`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bridge", "vlan_filtering", "0"]).catch((err) => {
         this.log.error(`Failed to disable VLAN filtering on ${this.name}`, err.message);
       });
     }
@@ -88,24 +95,32 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     const isVlanBridge = this.networkConfig.intf.every(i => i.includes('.'));
     if (this.networkConfig.intf.length > 1 && !isVlanBridge) {
       // start mstpd if not already running; no-op if already active
-      await exec(`sudo systemctl start firerouter_mstpd`).catch((err) => {
+      await execFile("sudo", ["systemctl", "start", "firerouter_mstpd"]).catch((err) => {
         this.log.warn(`Failed to start mstpd service`, err.message);
       });
       if (this.networkConfig.stp !== false) {
-        // a bridge left at stp_state=1 (kernel STP) by a previous firerouter version would silently stay at 1 
-        // instead of transitioning to stp_state=2 (BR_USER_STP).
-        await exec(`sudo brctl stp ${this.name} off`).catch((err) => {});
-        // brctl stp on causes the kernel to invoke /sbin/bridge-stp, which calls mstpctl addbridge
-        // and returns exit 0, so the kernel automatically sets stp_state=2 (BR_USER_STP).
-        await exec(`sudo brctl stp ${this.name} on`).catch((err) => {
-          this.log.error(`Failed to enable STP on ${this.name}`, err.message);
+        // toggling on a running bridge makes mstpd recreate it with its ports present, which resets the
+        // tree state and sends BPDUs at the default priority
+        if (!await this.isStpRunning()) {
+          // a bridge left at stp_state=1 (kernel STP) by a previous firerouter version would silently stay at 1 
+          // instead of transitioning to stp_state=2 (BR_USER_STP).
+          await execFile("sudo", ["brctl", "stp", this.name, "off"]).catch((err) => {});
+          // brctl stp on causes the kernel to invoke /sbin/bridge-stp, which calls mstpctl addbridge
+          // and returns exit 0, so the kernel automatically sets stp_state=2 (BR_USER_STP).
+          await execFile("sudo", ["brctl", "stp", this.name, "on"]).catch((err) => {
+            this.log.error(`Failed to enable STP on ${this.name}`, err.message);
+          });
+        }
+        // priority 0 is the only one no other bridge can beat on priority alone, so the box stays root
+        await mstpctl("settreeprio", this.name, "0", "0").catch((err) => {
+          this.log.warn(`Failed to set STP priority on ${this.name}`, err.message);
         });
         if (!this._stateSync)
           this._stateSync = new BridgePortStateSync(this.name, this.log);
         await this._stateSync.startMonitor(this.networkConfig.intf);
       } else {
         // brctl stp off invokes /sbin/bridge-stp stop → mstpctl delbridge, stp_state=0
-        await exec(`sudo brctl stp ${this.name} off`).catch((err) => {});
+        await execFile("sudo", ["brctl", "stp", this.name, "off"]).catch((err) => {});
         if (this._stateSync)
           await this._stateSync.stopMonitor();
         // STP is no longer controlling port states; reset VLAN ports to forwarding
@@ -114,13 +129,13 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
       }
     } else {
       // VLAN bridges should always have STP disabled; clear any stale kernel STP state
-      await exec(`sudo brctl stp ${this.name} off`).catch((err) => {});
+      await execFile("sudo", ["brctl", "stp", this.name, "off"]).catch((err) => {});
     }
 
     const existingIntf = await fsp.readdir(`/sys/class/net/${this.name}/brif`);
     for (const intf of existingIntf) {
       if (!presentInterfaces.includes(intf)) {
-        await exec(`sudo brctl delif ${this.name} ${intf}`).catch((err) => {
+        await execFile("sudo", ["brctl", "delif", this.name, intf]).catch((err) => {
           this.log.error(`Failed to remove interface ${intf} from bridge ${this.name}`, err.message);
         });
       }
@@ -131,14 +146,14 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
       for (const iface of presentInterfaces) {
         if (existingIntf.includes(iface))
           continue;
-        await exec(`sudo brctl addif ${this.name} ${iface}`).catch((err) => {
+        await execFile("sudo", ["brctl", "addif", this.name, iface]).catch((err) => {
           this.log.error(`Failed to add interface ${iface} to bridge ${this.name}`, err.message);
         })
       }
 
     // prevent port state from being reset by a later ifup.
     if (this.networkConfig.enabled)
-      await exec(`sudo ip link set dev ${this.name} up`).catch((err) => {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "up"]).catch((err) => {
         this.log.error(`Failed to bring up bridge interface ${this.name}`, err.message);
       });
 
@@ -149,6 +164,14 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     }
 
     return true;
+  }
+
+  // true only if the kernel hands the bridge to mstpd (stp_state=2) and mstpd has it enabled; any failed read is false
+  async isStpRunning() {
+    if (await this._getSysFSClassNetValueOf(this.name, "bridge/stp_state") !== "2")
+      return false;
+    const result = await mstpctl("showbridge", this.name, "enabled").catch(() => null);
+    return result !== null && result.stdout.trim() === "yes";
   }
 
   getDefaultMTU() {
@@ -168,6 +191,35 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     return true;
   }
 
+  async resetHardwareAddress() {
+    const members = await fsp.readdir(`/sys/class/net/${this.name}/brif`).catch(() => null);
+    if (members === null)
+      return;
+
+    if (members.length > 0) {
+      const memberMacs = [];
+      for (const member of members) {
+        const mac = await fsp.readFile(`/sys/class/net/${member}/address`, 'utf8')
+          .then(s => s.trim().toUpperCase()).catch(() => null);
+        if (mac)
+          memberMacs.push(mac);
+      }
+      if (memberMacs.length === 0)
+        return;
+      memberMacs.sort();
+      await platform.setHardwareAddress(this.name, memberMacs[0]);
+      return;
+    }
+
+    const seedMac = await platform.getPermanentMac(SEED_INTF);
+    if (!seedMac) {
+      this.log.warn(`Failed to get permanent MAC of ${SEED_INTF}, cannot derive a deterministic MAC for empty bridge ${this.name}`);
+      return;
+    }
+    const mac = util.generateDeterministicMacAddress(`${seedMac}:${this.name}`);
+    await platform.setHardwareAddress(this.name, mac);
+  }
+
   async state() {
     const s = await super.state();
     s.stpPorts = await this.getStpPortStatus();
@@ -181,8 +233,7 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
     const isVlanBridge = this.networkConfig.intf.every(i => i.includes('.'));
     if (this.networkConfig.intf.length <= 1 || isVlanBridge || this.networkConfig.stp === false)
       return null;
-    const mstpctl = `${platform.getBinaryPath()}/mstpctl`;
-    const result = await exec(`sudo ${mstpctl} showportdetail ${this.name}`).catch((err) => {
+    const result = await mstpctl("showportdetail", this.name).catch((err) => {
       this.log.warn(`Failed to get mstp port status on ${this.name}`, err.message);
       return null;
     });
@@ -214,8 +265,8 @@ class BridgeInterfacePlugin extends InterfaceBasePlugin {
   static async preparePlugin() {
     await super.preparePlugin();
     const r = require('../../util/firerouter.js');
-    await exec(`sudo cp -f ${r.getFireRouterHome()}/scripts/firerouter_mstpd.service /etc/systemd/system/`);
-    await exec(`sudo install -m 755 ${r.getFireRouterHome()}/scripts/bridge-stp.sh /sbin/bridge-stp`);
+    await execFile("sudo", ["cp", "-f", `${r.getFireRouterHome()}/scripts/firerouter_mstpd.service`, "/etc/systemd/system/"]);
+    await execFile("sudo", ["install", "-m", "755", `${r.getFireRouterHome()}/scripts/bridge-stp.sh`, "/sbin/bridge-stp"]);
   }
 }
 
@@ -229,6 +280,13 @@ class BridgePortStateSync {
     this._pendingStates = new Map();
     this._runningIntfs = new Set();
     this._runLoopPromises = new Map();
+    // last STP state seen per port, as the event's state name
+    this._lastStates = new Map();
+    // ts of the last change published per port
+    this._lastTs = new Map();
+    this._warnedStates = new Set();
+    // AP ports set as edge ports since they last came up
+    this._edgePorts = new Set();
   }
 
   // Kill the bridge monitor link subprocess and wait for any in-flight apply to finish, so that
@@ -239,6 +297,11 @@ class BridgePortStateSync {
       this._monitorProcess = null;
     }
     this._pendingStates.clear();
+    this._lastStates.clear();
+    this._lastTs.clear();
+    this._warnedStates.clear();
+    // a bridge recreated after this has lost the edge settings of its ports
+    this._edgePorts.clear();
     await Promise.all(this._runLoopPromises.values());
   }
 
@@ -265,9 +328,15 @@ class BridgePortStateSync {
       this._log.warn(`bridge monitor link error`, err.message);
     });
     for (const physicalIntf of memberIntfs) {
-      const raw = await fsp.readFile(`/sys/class/net/${this._bridgeName}/brif/${physicalIntf}/state`, 'utf8').catch(() => null);
-      if (raw !== null)
-        this._scheduleApply(physicalIntf, parseInt(raw.trim(), 10));
+      const state = await BridgePortStateSync.readBrifState(this._bridgeName, physicalIntf);
+      if (state !== undefined) {
+        // never over a line handled while the read was pending
+        if (!this._lastStates.has(physicalIntf)) {
+          const word = Object.keys(BridgePortStateSync.STATE_NUMBERS).find(k => BridgePortStateSync.STATE_NUMBERS[k] === state);
+          this._publishPortState(physicalIntf, state, word);
+        }
+        this._scheduleApply(physicalIntf, state);
+      }
     }
     // bounded wait: the monitor is already live at this point, so a physical interface that keeps
     // flapping would keep its _runLoop (and this wait) alive indefinitely otherwise
@@ -287,14 +356,20 @@ class BridgePortStateSync {
       const state = await BridgePortStateSync.getNativeBridgePortState(physicalIntf);
       if (state === undefined) continue;
       const targetState = (state === null || state === 3) ? 'forwarding' : 'disabled';
-      await exec(`sudo bridge link set dev ${vlanIntf} state ${targetState}`)
+      await execFile("sudo", ["bridge", "link", "set", "dev", vlanIntf, "state", targetState])
         .catch(err => this._log.debug(`syncInitialPortStates: bridge link set failed for ${vlanIntf}`, err.message));
     }
   }
 
   _handleLine(line) {
     const masterMatch = line.match(/master\s+(\S+)/);
-    if (!masterMatch) return;
+    if (!masterMatch) {
+      // a port that left the bridge, e.g. an AP interface hostapd removed, has lost its edge setting in mstpd
+      const detached = line.match(/^\s*(?:Deleted\s+)?\d+:\s+(\S+?)(?:\s+state\s+\S+)?(?:@\S+)?\s*:/);
+      if (detached)
+        this._edgePorts.delete(detached[1]);
+      return;
+    }
     // some iproute2 builds (e.g. iproute2-ss180129 on gold) insert an extra "state <ADMIN-STATE>"
     // token between the ifname and the trailing colon, e.g. "4: eth2 state UP : <flags> ...".
     const intfMatch = line.match(/^\s*\d+:\s+(\S+?)(?:\s+state\s+\S+)?(?:@\S+)?\s*:/);
@@ -318,10 +393,62 @@ class BridgePortStateSync {
     const afterMaster = line.slice(masterMatch.index + masterMatch[0].length);
     const stateMatch = afterMaster.match(/\bstate\s+(\w+)/);
     if (!stateMatch) return;
-    const stateMap = { forwarding: 3, blocking: 4, disabled: 0, listening: 1, learning: 2 };
-    const stateNum = stateMap[stateMatch[1]];
-    if (stateNum === undefined) return;
+    const stateNum = BridgePortStateSync.STATE_NUMBERS[stateMatch[1]];
+    if (stateNum === undefined) {
+      if (!this._warnedStates.has(stateMatch[1])) {
+        this._warnedStates.add(stateMatch[1]);
+        this._log.warn(`unknown bridge port state "${stateMatch[1]}" on ${this._bridgeName}, ignored`);
+      }
+      return;
+    }
+    // here, not in _runLoop: _pendingStates keeps only the last state and would drop the ones in between
+    this._publishPortState(physicalIntf, stateNum, stateMatch[1]);
     this._scheduleApply(physicalIntf, stateNum);
+    // once per time the port comes up, mstpd keeps the setting until the port leaves the bridge
+    if (stateNum === BridgePortStateSync.STATE_NUMBERS.disabled)
+      this._edgePorts.delete(physicalIntf);
+    if ((stateNum === BridgePortStateSync.STATE_NUMBERS.blocking || stateNum === BridgePortStateSync.STATE_NUMBERS.listening)
+      && !this._edgePorts.has(physicalIntf)) {
+      this._edgePorts.add(physicalIntf);
+      this._setEdgeIfAP(physicalIntf).catch((err) => {
+        this._edgePorts.delete(physicalIntf);
+        this._log.warn(`Failed to set ${physicalIntf} as an edge port of ${this._bridgeName}`, err.message);
+      });
+    }
+  }
+
+  // a port of an AP that comes back, e.g. after hostapd was stopped, is not point-to-point, so RSTP takes it for an edge port
+  // only after max age (20s) without a BPDU: its associated clients have no LAN meanwhile. The clients of an AP are no bridges,
+  // and an edge port that gets a BPDU is a normal port again. A WDS station interface (<ap>.staN) can be a bridge, it is left
+  async _setEdgeIfAP(port) {
+    if (port.includes(".sta") || !await fsp.access(`/sys/class/net/${port}/phy80211`).then(() => true).catch(() => false))
+      return;
+    await mstpctl("setportadminedge", this._bridgeName, port, "yes");
+    this._log.info(`Set ${port} as an edge port of ${this._bridgeName}`);
+  }
+
+  // A port seen for the first time publishes its state: the box saves the first message of a key
+  // without logging it, so the changes behind it are the ones it logs. After that a change is one message.
+  _publishPortState(port, stateNum, kernelWord) {
+    const current = BridgePortStateSync.EVENT_STATE_NAMES[stateNum];
+    const last = this._lastStates.get(port);
+    if (last === current) return;
+    this._lastStates.set(port, current);
+    // after the port's previous message: the box orders the log by ts, so lines handled in one
+    // millisecond must not tie
+    const ts = Math.max(Date.now(), (this._lastTs.get(port) || 0) + 1);
+    this._lastTs.set(port, ts);
+    const where = `bridge port ${this._bridgeName}:${port}`;
+    this._log.info(last === undefined
+      ? `${where} ${current} (kernel ${kernelWord})`
+      : `${where} ${last} -> ${current} (kernel ${kernelWord})`);
+    const labels = {
+      current_state: current,
+      last_state: last === undefined ? null : last,
+      bridge: this._bridgeName, port, ok_value: 0, no_error: 1
+    };
+    era.addStateEvent(EventConstants.EVENT_BRIDGE_PORT_STP_STATE, port,
+      BridgePortStateSync.EVENT_STATE_VALUES[current], labels, ts);
   }
 
   _scheduleApply(physicalIntf, stateNum) {
@@ -360,26 +487,30 @@ class BridgePortStateSync {
       .then(p => p.split('/').pop())
       .catch(() => null);
     if (!nativeBridge) return null;
-    const raw = await fsp.readFile(`/sys/class/net/${nativeBridge}/brif/${physicalIntf}/state`, 'utf8').catch(() => undefined);
-    if (raw === undefined) return undefined;
-    return parseInt(raw.trim(), 10);
+    return BridgePortStateSync.readBrifState(nativeBridge, physicalIntf);
+  }
+
+  // The kernel's STP state number of a bridge port, or undefined if it can't be read.
+  static async readBrifState(bridge, port) {
+    return fsp.readFile(`/sys/class/net/${bridge}/brif/${port}/state`, 'utf8')
+      .then(raw => parseInt(raw.trim(), 10))
+      .catch(() => undefined);
   }
 
   // Set all VLAN sub-interfaces of physicalIntf to forwarding (stpState===3) or disabled.
   // All non-forwarding states (blocking, listening, learning, disabled) collapse to disabled:
   // the VLAN bridge has STP off, so only forwarding/disabled have defined kernel semantics there.
   static async applyVlanPortStates(physicalIntf, stpState, log) {
-    const targetState = stpState === 3 ? 'forwarding' : 'disabled';
-    const targetNum = stpState === 3 ? 3 : 0;
+    const { forwarding, disabled } = BridgePortStateSync.STATE_NUMBERS;
+    const targetState = stpState === forwarding ? 'forwarding' : 'disabled';
+    const targetNum = stpState === forwarding ? forwarding : disabled;
     const allIntfs = await fsp.readdir('/sys/class/net/').catch(() => []);
     const vlanIntfs = allIntfs.filter(i => i.startsWith(`${physicalIntf}.`));
     for (const vlanIntf of vlanIntfs) {
       const vlanMaster = await fsp.readlink(`/sys/class/net/${vlanIntf}/master`).then(p => p.split('/').pop()).catch(() => null);
-      const current = vlanMaster
-        ? await fsp.readFile(`/sys/class/net/${vlanMaster}/brif/${vlanIntf}/state`, 'utf8').then(s => parseInt(s.trim(), 10)).catch(() => undefined)
-        : undefined;
+      const current = vlanMaster ? await BridgePortStateSync.readBrifState(vlanMaster, vlanIntf) : undefined;
       if (current === targetNum) continue;
-      await exec(`sudo bridge link set dev ${vlanIntf} state ${targetState}`)
+      await execFile("sudo", ["bridge", "link", "set", "dev", vlanIntf, "state", targetState])
         .catch(err => { if (log) log.warn(`applyVlanPortStates: bridge link set dev ${vlanIntf} state ${targetState} failed`, err.message); });
     }
   }
@@ -387,3 +518,21 @@ class BridgePortStateSync {
 
 // upper bound on how long startMonitor() waits for the initial per-interface sync to land
 BridgePortStateSync.INITIAL_SYNC_TIMEOUT_MS = 3000;
+
+// kernel bridge port state numbers, by the names `bridge monitor link` prints
+BridgePortStateSync.STATE_NUMBERS = { disabled: 0, listening: 1, learning: 2, forwarding: 3, blocking: 4 };
+
+// The event's port state for each kernel state; the AP and the switch publish the same four.
+// mstpd reports both listening and blocking as discarding.
+{
+  const n = BridgePortStateSync.STATE_NUMBERS;
+  BridgePortStateSync.EVENT_STATE_NAMES = {
+    [n.forwarding]: 'forwarding', [n.learning]: 'learning', [n.blocking]: 'discarding',
+    [n.listening]: 'discarding', [n.disabled]: 'disabled'
+  };
+}
+// state_value of the event; shared with the AP and the switch, append only
+BridgePortStateSync.EVENT_STATE_VALUES = { forwarding: 0, learning: 1, discarding: 2, disabled: 3 };
+
+// exposed for the stub tests
+BridgeInterfacePlugin.BridgePortStateSync = BridgePortStateSync;
