@@ -226,7 +226,9 @@ class WireguardInterfacePlugin extends InterfaceBasePlugin {
     }
     await fs.writeFileAsync(this._getInterfaceConfPath(), entries.join('\n'), {encoding: 'utf8'});
     // a special handling for wg_ap interface to avoid disrupting existing peer sessions
-    await execFile("sudo", [this.wgCmd, this.name === "wg_ap" ? "syncconf" : "setconf", this.name, this._getInterfaceConfPath()]);
+    await execFile("sudo", [this.wgCmd, this.name === "wg_ap" ? "syncconf" : "setconf", this.name, this._getInterfaceConfPath()]).catch(err => {
+      throw new Error(`Failed to set config on ${this.name}, exit code ${err.code}`);
+    });
     return true;
   }
 

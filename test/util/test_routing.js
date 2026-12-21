@@ -112,6 +112,8 @@ describe('Test routing command construction', function(){
   const execFileCalls = [];
   const execCalls = [];
   let origExec, origExecFile, stubbedRouting;
+  // when set, the stubbed execFile fails with it, as child-process-promise does on a non-zero exit
+  let execFileError = null;
 
   const PAYLOAD = "1.2.3.4; touch /tmp/pwn #";
 
@@ -120,6 +122,8 @@ describe('Test routing command construction', function(){
     origExecFile = cpp.execFile;
     cpp.execFile = (file, args) => {
       execFileCalls.push({file, args});
+      if (execFileError)
+        return Promise.reject(execFileError);
       return Promise.resolve({stdout: "", stderr: ""});
     };
     cpp.exec = (cmd) => {
@@ -139,6 +143,47 @@ describe('Test routing command construction', function(){
   beforeEach(() => {
     execFileCalls.length = 0;
     execCalls.length = 0;
+    execFileError = null;
+  });
+
+  describe('create/removePolicyRoutingRule', function(){
+    const TABLE_PAYLOAD = "x;touch /tmp/pwn;#_default";
+
+    it('should build the same rule as before as an argv array', async()=> {
+      await stubbedRouting.createPolicyRoutingRule("all", "lo", "eth0_default", 5999, "65536/4294901760", 6);
+      await stubbedRouting.removePolicyRoutingRule(null, "br0", "eth0_default", 7001);
+      expect(execFileCalls.map(c => [c.file, ...c.args].join(" "))).to.eql([
+        "sudo ip -6 rule add from all fwmark 0x10000/0xffff0000 iif lo lookup eth0_default priority 5999",
+        "sudo ip -4 rule del from all iif br0 lookup eth0_default priority 7001",
+      ]);
+      expect(execCalls.length).to.be.equal(0);
+    });
+
+    it('should keep an injected table name as a single inert argument', async()=> {
+      await stubbedRouting.createPolicyRoutingRule("all", "lo", TABLE_PAYLOAD, 5998, "0x10000/0xffff0000");
+      await stubbedRouting.removePolicyRoutingRule("all", "lo", TABLE_PAYLOAD, 5998, "0x10000/0xffff0000");
+      for (const call of execFileCalls) {
+        expect(call.file).to.be.equal("sudo");
+        expect(call.args[call.args.indexOf("lookup") + 1]).to.be.equal(TABLE_PAYLOAD);
+      }
+      expect(execCalls.length).to.be.equal(0);
+    });
+
+    it('should still swallow an existing rule on add and a missing rule on del', async()=> {
+      execFileError = new Error("Command failed: sudo ip -4 rule add from all lookup eth0_default priority 7001\nRTNETLINK answers: File exists\n");
+      await stubbedRouting.createPolicyRoutingRule("all", "br0", "eth0_default", 7001);
+      execFileError = new Error("Command failed: sudo ip -4 rule del from all lookup eth0_default priority 7001\nRTNETLINK answers: No such file or directory\n");
+      await stubbedRouting.removePolicyRoutingRule("all", "br0", "eth0_default", 7001);
+    });
+
+    it('should still reject on any other ip failure', async()=> {
+      execFileError = new Error('Command failed: sudo ip -4 rule add from all lookup x;y priority 5998\nError: argument "x;y" is wrong: invalid table ID\n');
+      let addErr = null, delErr = null;
+      await stubbedRouting.createPolicyRoutingRule("all", "lo", "x;y", 5998).catch(e => { addErr = e; });
+      await stubbedRouting.removePolicyRoutingRule("all", "lo", "x;y", 5998).catch(e => { delErr = e; });
+      expect(addErr).to.equal(execFileError);
+      expect(delErr).to.equal(execFileError);
+    });
   });
 
   describe('addRouteToTable', function(){
