@@ -532,6 +532,11 @@ describe('Test network config validation', function(){
       expect(await ncm.validateConfig(config)).to.be.empty;
     });
 
+    // dhcp_plugin keeps it out of the relay, the saved config still holds it
+    it('should accept a server on the relayed network itself', async()=> {
+      expect(await ncm.validateConfig(relayConfig({ servers: ["10.10.0.5"] }))).to.be.empty;
+    });
+
     it('should accept the same address written once with a prefix length and once as ipv4s', async()=> {
       // the interface loop dedupes the two, so there is still exactly one static address
       const config = relayConfig({ servers: ["10.30.0.5"] });
