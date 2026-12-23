@@ -439,6 +439,11 @@ class InterfaceBasePlugin extends Plugin {
     return `${subPrefix.correctForm()}/64`;
   }
 
+  // null if the file cannot be read
+  async _readDelegatedPrefixes(iface) {
+    return fs.readFileAsync(r.getInterfaceDelegatedPrefixPath(iface), {encoding: "utf8"}).then(content => content.trim().split("\n").filter(line => line.length > 0)).catch((err) => null);
+  }
+
   async _findSubPrefix(fromIface, prefixes) {
     const pdCacheDir = r.getInterfacePDCacheDirectory(fromIface);
     if (!_.isArray(prefixes))
@@ -654,11 +659,9 @@ class InterfaceBasePlugin extends Plugin {
         } else {
           // assign sub prefix id for this interface
           await lock.acquire(LOCK_PD_CALC, async () => {
-            const pdFile = r.getInterfaceDelegatedPrefixPath(fromIface);
-            const prefixes = await fs.readFileAsync(pdFile, {encoding: 'utf8'}).then(content => content.trim().split("\n").filter(l => l.length > 0)).catch((err) => {
+            const prefixes = await this._readDelegatedPrefixes(fromIface);
+            if (!prefixes)
               this.log.error(`Delegated prefix from ${fromIface} for ${this.name} is not found`);
-              return null;
-            });
             const subPrefix = await this._findSubPrefix(fromIface, prefixes);
             let ipChanged = false;
             if (subPrefix) {
@@ -1750,8 +1753,7 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async getPrefixDelegations() {
-    const pds = await fs.readFileAsync(r.getInterfaceDelegatedPrefixPath(this.name), {encoding: "utf8"}).then(content => content.trim().split("\n").filter(line => line.length > 0)).catch((err) => null);
-    return pds;
+    return this._readDelegatedPrefixes(this.name);
   }
 
   async getRoutableSubnets() {
