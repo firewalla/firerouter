@@ -767,6 +767,53 @@ describe('Test interface base dhcp6', function(){
       }
     });
 
+    describe('captive check page content', () => {
+      const PAGE = "<html><body>FIREWALLA SUCCESS</body></html>\n";
+      const checkContent = async (curlOutput) => {
+        stub.reset();
+        stub.outputFor("curl ", curlOutput);
+        const plugin = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true});
+        plugin.isWAN = () => true;
+        plugin._isFireMainStarted = async () => true;
+        plugin.getDNSResult = async () => "192.0.2.10";
+        return plugin.checkHttpStatus("http://captive.example.com", 200, PAGE);
+      };
+
+      it('should read the body from curl output, not from a file', async() => {
+        const result = await checkContent(`${PAGE}\n200,`);
+        expect(result.statusCode).to.equal(200);
+        expect(result.contentMismatch).to.be.false;
+        expect(stub.matching("curl ")[0]).to.contain(" -o - ");
+      });
+
+      it('should take a page that does not match as a redirect', async() => {
+        const result = await checkContent("<html>login</html>\n200,");
+        expect(result.contentMismatch).to.be.true;
+        expect(result.statusCode).to.equal(302);
+        expect(result.redirectURL).to.equal("http://captive.example.com");
+      });
+
+      it('should take an oversized body as a redirect without reading it', async() => {
+        const result = await checkContent(`${"A".repeat(1024 * 1024)}\n200,`);
+        expect(result.contentMismatch).to.be.true;
+        expect(result.statusCode).to.equal(302);
+        expect(result.redirectURL).to.equal("http://captive.example.com");
+      });
+
+      it('should not take another curl failure as oversized, whatever the message says', async() => {
+        const result = await checkContent(() => {
+          throw Object.assign(new Error("Command failed `curl http://maxBuffer.example.com`"), {code: 28});
+        });
+        expect(result).to.be.null;
+      });
+
+      it('should keep the redirect url of a portal that answers with a redirect', async() => {
+        const result = await checkContent("<html>moved</html>\n302,http://portal.example.com/");
+        expect(result.statusCode).to.equal(302);
+        expect(result.redirectURL).to.equal("http://portal.example.com/");
+      });
+    });
+
     it('should still return the result and try every entry when ipset fails', async() => {
       stub.reset();
       stub.outputFor("curl ", "302,http://portal.example.com/");
