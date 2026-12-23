@@ -38,7 +38,7 @@ const failing = [];
 // a function is called with the command line and returns the stdout
 const outputs = {};
 
-function record(cmd) {
+function record(cmd, options = {}) {
   calls.push(cmd);
   const fail = failing.find(f => cmd.includes(f.needle));
   if (fail) {
@@ -48,7 +48,17 @@ function record(cmd) {
   }
   const needle = Object.keys(outputs).find(n => cmd.includes(n));
   const out = needle ? outputs[needle] : "";
-  return Promise.resolve({stdout: typeof out === "function" ? out(cmd) : out, stderr: ""});
+  let stdout;
+  try {
+    stdout = typeof out === "function" ? out(cmd) : out;
+  } catch (err) {
+    // a function that throws stands for a command failing with that error
+    return Promise.reject(err);
+  }
+  // as node 10+ does, a command that prints past maxBuffer is killed and rejects
+  if (options.maxBuffer && stdout.length > options.maxBuffer)
+    return Promise.reject(Object.assign(new Error(`stdout maxBuffer length exceeded ${cmd}`), {code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}));
+  return Promise.resolve({stdout, stderr: ""});
 }
 
 const SHARED = [
@@ -69,7 +79,7 @@ function load(resolvedPath) {
   cpp.exec = (cmd) => record(cmd);
   // execFile takes argv rather than a command line, record it joined so the assertions, which are
   // about the command a plugin builds, read the same either way
-  cpp.execFile = (file, args) => record([file].concat(args || []).join(" "));
+  cpp.execFile = (file, args, options) => record([file].concat(args || []).join(" "), options);
   const shared = SHARED.map(p => require.resolve(p));
   evict([resolvedPath, ...shared]);
   const mod = require(resolvedPath);
