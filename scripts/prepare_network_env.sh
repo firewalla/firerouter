@@ -254,7 +254,8 @@ sudo ip6tables -w -C FORWARD -j FR_FORWARD &>/dev/null || sudo ip6tables -w -I F
 sudo ip6tables -w -C OUTPUT -j FR_OUTPUT &>/dev/null || sudo ip6tables -w -I OUTPUT -j FR_OUTPUT
 
 OSI_TIMEOUT=$(redis-cli get osi:admin:timeout)
-if [[ -z "$OSI_TIMEOUT" ]]; then
+# ipset timeout range is 0-2147483, 0 means never expire
+if ! [[ "$OSI_TIMEOUT" =~ ^[1-9][0-9]{0,6}$ ]] || (( OSI_TIMEOUT > 2147483 )); then
   OSI_TIMEOUT=600 # default 10 mins
 fi
 
