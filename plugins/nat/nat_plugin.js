@@ -58,6 +58,13 @@ class NatPlugin extends Plugin {
     }
   }
 
+  // srcSubnets may mix IPv4 and IPv6 prefixes, each family needs its own iptables binary
+  async _updateGlobalSNATRules(subnets, oif, action) {
+    const [ip6s, ip4s] = _.partition(subnets, ip => util.isValidIPCidr(ip, 6));
+    await this._updateSNATRules(ip4s, oif, action, 4);
+    await this._updateSNATRules(ip6s, oif, action, 6);
+  }
+
   async flush() {
     if (!this.networkConfig) {
       this.log.error(`Network config of ${this.name} is not given.`);
@@ -88,7 +95,7 @@ class NatPlugin extends Plugin {
       const state = NatPlugin.subnetsState[oif];
       state.users.delete(this.name);
       if (state.users.size === 0) {
-        await this._updateSNATRules(state.activeSubnets, oif, "del");
+        await this._updateGlobalSNATRules(state.activeSubnets, oif, "del");
         state.activeSubnets = []; 
         delete NatPlugin.subnetsState[oif];
       }
@@ -119,8 +126,8 @@ class NatPlugin extends Plugin {
 
     state.activeSubnets = srcSubnets;
 
-    await this._updateSNATRules(globalToAdd, oif, "add");
-    await this._updateSNATRules(globalToDel, oif, "del");
+    await this._updateGlobalSNATRules(globalToAdd, oif, "add");
+    await this._updateGlobalSNATRules(globalToDel, oif, "del");
 
     const iifPlugin = pl.getPluginInstance("interface", iif);
 
