@@ -40,21 +40,17 @@ const LOCK_NETWORK_CONFIG_NCID = "LOCK_NETWORK_CONFIG_NCID";
 
 const _ = require('lodash');
 const { exec } = require('child-process-promise');
-let transactionTask = null;
-let inTransaction = false;
-let currentTransID = null;
-let transactionGen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
+const txn = require('../../core/config_transaction.js');
 
 const T_OP_APPEND = "append";
 const T_OP_COMMIT = "commit";
 const T_OP_REVERT = "revert";
 const validTransactionOps = [T_OP_APPEND, T_OP_COMMIT, T_OP_REVERT];
-const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config in 2 minutes
 const T_REVERT_TIMEOUT_MAX_SEC = 1200; // non-transaction changes are rejected while a transaction is open
 
 
 router.get('/active', async (req, res, next) => {
-  const config = await ncm.getActiveConfig(inTransaction);
+  const config = await ncm.getActiveConfig(txn.isOpen());
   if(config) {
     res.json(config);
   } else {
@@ -277,13 +273,13 @@ router.post('/set',
         res.status(400).json({errors: [errMsg]});
         return;
       }
-      if (inTransaction && !validTransactionOps.includes(transactionOp)) {
+      if (txn.isOpen() && !validTransactionOps.includes(transactionOp)) {
         const errMsg = "A config change transaction context is in progress, reject non-transaction change request";
         log.error(errMsg);
         res.status(400).json({errors:[errMsg]});
         return;
       }
-      if (!inTransaction && (transactionOp === T_OP_COMMIT || transactionOp === T_OP_REVERT)) {
+      if (!txn.isOpen() && (transactionOp === T_OP_COMMIT || transactionOp === T_OP_REVERT)) {
         const errMsg = "No ongoing config change transaction context, cannot commit or revert";
         log.error(errMsg);
         res.status(400).json({errors: [errMsg]});
@@ -295,22 +291,18 @@ router.post('/set',
         res.status(400).json({errors: [errMsg]});
         return;
       }
-      if (inTransaction && (_.isEmpty(transID) || transID !== currentTransID)) {
+      if (txn.isOpen() && (_.isEmpty(transID) || transID !== txn.getTransID())) {
         const errMsg = `transID ${transID} does not match current transaction ID`;
         log.error(errMsg);
         res.status(400).json({errors: [errMsg]});
         return;
       }
-      if (inTransaction) {
+      if (txn.isOpen()) {
         switch (transactionOp) {
           case T_OP_COMMIT:
             newConfig = await ncm.getActiveConfig(true);
             await ncm.saveConfig(newConfig, false); // save transaction config to persisted config
-            if (transactionTask)
-              clearTimeout(transactionTask)
-            transactionGen++;
-            inTransaction = false;
-            currentTransID = null;
+            txn.close();
             log.info("Commit config change transaction, ncid", newConfig.ncid);
             res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
             return;
@@ -318,11 +310,7 @@ router.post('/set',
             // previous persisted config will be applied in the code below
             newConfig = await ncm.getActiveConfig(false);
             log.info("Manually revert back to previous persisted config, ncid", newConfig && newConfig.ncid);
-            if (transactionTask)
-              clearTimeout(transactionTask);
-            transactionGen++;
-            inTransaction = false;
-            currentTransID = null;
+            txn.close();
             break;
           default:
         }
@@ -336,7 +324,7 @@ router.post('/set',
       }
   
       try {
-        errors = await ncm.validateNcidOrReqId(newConfig, inTransaction, ignoreNcid);
+        errors = await ncm.validateNcidOrReqId(newConfig, txn.isOpen(), ignoreNcid);
         if (errors && errors.length !== 0) {
           log.error("Invalid network config", errors);
           res.status(400).json({ errors: errors });
@@ -347,37 +335,11 @@ router.post('/set',
             res.status(400).json({ errors: errors });
           } else {
             log.info("New config is applied with no error");
-            if (transactionOp === T_OP_APPEND) {
-              const revertTimeout = transactionTimeout !== undefined ? transactionTimeout * 1000 : T_REVERT_TIMEOUT;
-              log.info(`in transaction context now, revert in ${revertTimeout / 1000} seconds unless committed`);
-              inTransaction = true;
-              currentTransID = transID;
-              // create or extend the timeout task
-              if (transactionTask) clearTimeout(transactionTask);
-              const gen = ++transactionGen;
-              transactionTask = setTimeout(() => ncm.acquireConfigRWLock(async () => {
-                if (gen !== transactionGen || !inTransaction) {
-                  log.info("Skip stale automatic revert, the transaction was extended, committed or reverted");
-                  return;
-                }
-                const oldConfig = await ncm.getActiveConfig(false);
-                log.info("Automatically revert back to previous persisted config, ncid", oldConfig && oldConfig.ncid);
-                await ncm.tryApplyConfig(oldConfig).catch((err) => {
-                  log.error(
-                    `Failed to automatically revert to old config`,
-                    err.message
-                  );
-                });
-                transactionTask = null;
-                inTransaction = false;
-                currentTransID = null;
-              }).catch((err) => {
-                log.error("Failed to automatically revert config change transaction", err.message);
-              }), revertTimeout);
-            }
+            if (transactionOp === T_OP_APPEND)
+              txn.arm(transID, transactionTimeout !== undefined ? transactionTimeout * 1000 : undefined);
             newConfig.ncid = util.generateUUID();
             log.info("New ncid generated", newConfig.ncid);
-            await ncm.saveConfig(newConfig, inTransaction);
+            await ncm.saveConfig(newConfig, txn.isOpen());
 
             res.status(200).json({ errors: errors, ncid: newConfig.ncid });
           }
@@ -410,7 +372,7 @@ router.post('/apply_current_config',
   jsonParser,
   async (req, res, next) => {
     await ncm.acquireConfigRWLock(async () => {
-      const currentConfig = await ncm.getActiveConfig(inTransaction);
+      const currentConfig = await ncm.getActiveConfig(txn.isOpen());
       if (currentConfig) {
         let errors = await ncm.validateConfig(currentConfig);
         if (errors && errors.length != 0) {
