@@ -53,8 +53,14 @@ const keysToRedact = new Set([
   "password", "passwd", "psk", "key", "psks", "privateKey", "presharedKey", "username", "identity", "anonymous_identity",
   "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
   "private_key_passwd", "private_key2_passwd", "auth_server_shared_secret", "acct_server_shared_secret",
-  "r0kh", "r1kh", "radius_das_client"
+  "r0kh", "r1kh", "radius_das_client",
+  "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
+  "dpp_netaccesskey", "mka_cak", "mka_ckn"
 ]);
+
+function isSecretKey(key) {
+  return keysToRedact.has(key);
+}
 
 function redactLog(obj, redactRequired = false, depth) {
   if (!obj)
@@ -276,3 +282,4 @@ module.exports = function (component) {
 };
 
 module.exports.argumentsToString = argumentsToString;
+module.exports.isSecretKey = isSecretKey;

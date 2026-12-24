@@ -22,6 +22,7 @@ const r = require('../../util/firerouter.js');
 const firestatusBaseURL = "http://127.0.0.1:9966";
 const { exec, execFile } = require('child-process-promise');
 const log = require('../../util/logger.js')(__filename);
+const { isSecretKey } = require('../../util/logger.js');
 const util = require('../../util/util.js');
 const sensorLoader = require('../../sensors/sensor_loader.js');
 const constants = require('../../util/constants.js');
@@ -871,7 +872,7 @@ class OrangePlatform extends Platform {
       const b = prev[header] || {};
       for (const key of _.union(Object.keys(a), Object.keys(b)))
         if (a[key] !== b[key])
-          diffs.push(`${header} ${key}: ${/pass|psk|key|secret/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
+          diffs.push(`${header} ${key}: ${isSecretKey(key) || /pass|psk|key|secret/i.test(key) ? "(hidden)" : `${b[key]} -> ${a[key]}`}`);
     }
     return diffs.join("; ") || "unknown";
   }

@@ -42,6 +42,20 @@ describe('Test logger redaction', function() {
     expect(out).to.include("36");
   });
 
+  it('should redact WPS PINs and the other hostapd credentials in a plugin config', () => {
+    const config = {
+      params: {
+        ssid: "home", wps_state: 2, ap_pin: "12345670", wps_nfc_dev_pw: "S3cret-nfc-pw", wps_nfc_dh_privkey: "S3cret-nfc-dh",
+        multi_ap_backhaul_wpa_passphrase: "S3cret-backhaul", multi_ap_backhaul_wpa_psk: "S3cret-backhaul-psk",
+        dpp_netaccesskey: "S3cret-dpp", mka_cak: "S3cret-cak", mka_ckn: "S3cret-ckn"
+      }
+    };
+    const out = logged("Network config of hostapd-->wlan0 changed", config);
+    expect(out).to.not.match(/S3cret|12345670/);
+    expect(out).to.include("home");
+    expect(out).to.include("wps_state");
+  });
+
   it('should redact wpa_supplicant network secrets in a plugin config', () => {
     const config = {
       wpaSupplicant: {
