@@ -28,6 +28,7 @@ const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config
 const REVERT_RETRY_DELAY = 10 * 1000;
 const SERVICE_WAIT = 60 * 1000;
 const PREPARED_MARKER = "/dev/shm/firerouter.prepared"; // init_network_config prepares the environment once per boot unless it exists
+const BOOT_RECOVERY_WAIT = 240 * 1000; // under the server's 300 s request timeout
 
 const STATE_PENDING = "pending";
 const STATE_COMMITTED = "committed";
@@ -44,8 +45,11 @@ class ConfigTransaction {
     this.task = null;
     this.gen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
     this.record = null;
-    this.journal = null; // {transID, bootId, applied, staged}: the candidate that runs and the one being applied
+    // {transID, bootId, target, applied, staged}: the config to roll back to, the candidate that runs and the one being applied;
+    // once it ends {transID, outcome}, with the committed config and its target after a commit
+    this.journal = null;
     this.bootRevert = false; // a transaction cut off by a reboot ends once the boot has applied the persisted config
+    this.bootRecovered = null; // resolves when it has
     this.revertedAtStart = false; // the network changed before the API listened, so FireMain missed the change
     this.deferred = new Map(); // work held back while a transaction is open, run once it ends
   }
@@ -60,6 +64,28 @@ class ConfigTransaction {
 
   isBootRevert() {
     return this.bootRevert;
+  }
+
+  _setBootRevert(value) {
+    this.bootRevert = value;
+    if (value) {
+      this.bootRecovered = new Promise((resolve) => { this._bootRecoveredResolve = resolve; });
+    } else if (this._bootRecoveredResolve) {
+      this._bootRecoveredResolve();
+      this._bootRecoveredResolve = null;
+    }
+  }
+
+  // config writes wait for the rollback of a transaction cut off by a reboot, which the boot's own apply finishes; false if it
+  // has not finished in time
+  async waitForBootRecovery(timeout = BOOT_RECOVERY_WAIT) {
+    if (!this.bootRevert)
+      return true;
+    let timer = null;
+    const finished = await Promise.race([this.bootRecovered.then(() => true),
+      new Promise((resolve) => { timer = setTimeout(() => resolve(false), timeout); })]);
+    clearTimeout(timer);
+    return finished;
   }
 
   // the config the network should run: the applied candidate while a transaction is open, else the persisted one
@@ -86,15 +112,16 @@ class ConfigTransaction {
     await ncm.saveTransactionJournal(journal);
   }
 
-  // before an append applies the config: the journal reaches the disk first, with the candidate already running, so a restart or
-  // a power loss during the apply reverts both
+  // before an append applies the config: the journal reaches the disk first, with the config to roll back to and the candidate
+  // already running, so a restart or a power loss during the apply reverts both, to what ran before even if redis lost it
   async begin(transID, config, timeout = T_REVERT_TIMEOUT) {
     const now = Date.now();
-    const since = this.open && this.record ? this.record.since : now;
-    const applied = this.open && this.journal ? this.journal.applied : null;
+    const extending = this.open && this.journal;
+    const since = extending && this.record ? this.record.since : now;
+    const target = extending ? this.journal.target : await ncm.getActiveConfig(false);
+    const applied = extending ? this.journal.applied : null;
     const bootId = await this._bootId();
-    this.bootRevert = false;
-    await this._saveJournal({transID, bootId, applied, staged: config});
+    await this._saveJournal({transID, bootId, target, applied, staged: config});
     await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId});
   }
 
@@ -132,6 +159,13 @@ class ConfigTransaction {
     this.transID = null;
   }
 
+  // saves the applied candidate as the persisted config; the journal keeps it until then and after, as redis saves to disk only
+  // seconds later
+  async commit(config) {
+    await this._finish(STATE_COMMITTED, "commit", [], {committed: config, target: this.journal && this.journal.target});
+    await ncm.saveConfig(config, false);
+  }
+
   async committed() {
     await this._finish(STATE_COMMITTED, "commit");
   }
@@ -160,12 +194,12 @@ class ConfigTransaction {
 
   // closes the transaction, records how it ended, and runs what waited for it. The outcome replaces the transaction in the
   // journal, so a power loss before redis saves the record still leaves it to be read at the next start
-  async _finish(state, reason, errors = []) {
+  async _finish(state, reason, errors = [], journalExtra = {}) {
     this.close();
     const record = Object.assign(_.omit(this.record, ["deadline"]), {state, reason, endedAt: Date.now()});
     if (state !== STATE_COMMITTED)
       record.errors = errors;
-    await this._saveJournal({transID: record.transID, outcome: record}).catch((err) => {
+    await this._saveJournal(Object.assign({transID: record.transID, outcome: record}, journalExtra)).catch((err) => {
       log.error("Failed to save the outcome of the config transaction to its journal", err.message);
     });
     this.journal = null;
@@ -222,20 +256,46 @@ class ConfigTransaction {
   async bootApplied(config, errors, retry = true) {
     if (!this.bootRevert)
       return errors;
-    this.bootRevert = false;
     if (!retry) {
       await this._finish(STATE_REVERT_FAILED, "reboot", errors);
+      this._setBootRevert(false);
       return errors;
     }
     this.lastApplyErrors = errors || [];
     await this._revert(config, "reboot", {firstErrors: _.isEmpty(errors) ? await this._waitForServices() : errors});
+    this._setBootRevert(false);
     return this.lastApplyErrors;
   }
 
-  // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made, after preparing the
-  // environment if prepare is given; on any failure once more, preparing again what failed and rebuilding every plugin
-  async _revert(config, reason, {firstErrors = null, prepare = false} = {}) {
-    let notPrepared = prepare ? await this._prepare() : [];
+  // the boot could not prepare the environment for its apply, it fails before the apply that would end the transaction
+  async bootPrepareFailed(errors) {
+    await this.bootApplied(null, errors, false);
+  }
+
+  // at start, before anything reads the persisted config: puts back what redis lost in a power cut, the config the transaction
+  // rolls back to, or the committed one
+  async restorePersisted() {
+    const journal = await ncm.getTransactionJournal();
+    if (!journal || !journal.target)
+      return;
+    const persisted = await ncm.getActiveConfig(false);
+    const ncid = persisted && persisted.ncid;
+    if (journal.outcome) {
+      // the commit, whose outcome the journal has, did not reach the disk with redis
+      if (journal.committed && ncid === journal.target.ncid && journal.committed.ncid !== ncid) {
+        log.info("Restore the committed config redis lost, ncid", journal.committed.ncid);
+        await ncm.saveConfig(journal.committed, false);
+      }
+    } else if (ncid !== journal.target.ncid && !(journal.applied && ncid === journal.applied.ncid)) {
+      log.info("Restore the config the transaction rolls back to, which redis lost, ncid", journal.target.ncid);
+      await ncm.saveConfig(journal.target, false);
+    }
+  }
+
+  // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made; on any failure once
+  // more, preparing again an environment that failed to prepare and rebuilding every plugin. extraErrors: what an earlier step of
+  // the rollback could not undo
+  async _revert(config, reason, {firstErrors = null, notPrepared = [], extraErrors = []} = {}) {
     let errors = firstErrors || await this._applyAndCheck(config);
     if (!_.isEmpty(errors) || !_.isEmpty(notPrepared)) {
       log.error(`Failed to revert config change transaction, retry with a full rebuild in ${REVERT_RETRY_DELAY / 1000} seconds`,
@@ -246,7 +306,7 @@ class ConfigTransaction {
       pl.markAllForRebuild();
       errors = await this._applyAndCheck(config);
     }
-    errors = notPrepared.concat(errors);
+    errors = notPrepared.concat(extraErrors, errors);
     if (_.isEmpty(errors))
       log.info(`Config change transaction is reverted (${reason}), ncid`, config && config.ncid);
     else
@@ -306,20 +366,31 @@ class ConfigTransaction {
       if (candidate)
         await ncm.tryApplyConfig(candidate, true, false);
       log.info("Config change transaction is cut off by a reboot, it ends once the boot applies the persisted config");
-      this.bootRevert = true;
+      this._setBootRevert(true);
       return true;
     }
     log.info("Reverting config change transaction left open by a restart of FireRouter, the network may still run its config");
+    // the new process does not know the rules the old one added: preparing the environment starts them afresh, and does so before
+    // any apply fills the caches of plugins, such as NAT, that would then trust rules it removed
+    const notPrepared = await this._prepare();
+    let cleanupErrors = [];
     if (journal.applied && journal.staged) {
       // an extension cut off during its apply: what each candidate left live is removed the way that candidate set it up, the
-      // first one's by this unchecked apply, the second one's by the checked rollback after it
-      await ncm.tryApplyConfig(journal.applied, true, false);
-      await ncm.tryApplyConfig(activeConfig, false, false).catch((err) => log.error("Failed to remove the first candidate", err.message));
+      // first one's by applying the persisted config from its state, the second one's by the checked rollback after it
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt)
+          await util.delay(REVERT_RETRY_DELAY);
+        await ncm.tryApplyConfig(journal.applied, true, false);
+        cleanupErrors = await ncm.tryApplyConfig(activeConfig, false, false).catch((err) => [err.message]);
+        if (_.isEmpty(cleanupErrors))
+          break;
+        log.error("Failed to remove what the first candidate left", cleanupErrors);
+      }
     }
     if (journal.staged || journal.applied)
       await ncm.tryApplyConfig(journal.staged || journal.applied, true, false);
-    // the new process does not know the rules the old one added, preparing the environment starts them afresh
-    await this._revert(activeConfig, "restart", {prepare: true});
+    await this._revert(activeConfig, "restart", {notPrepared,
+      extraErrors: cleanupErrors.map(e => `first candidate not removed: ${e}`)});
     this.revertedAtStart = true;
     return true;
   }

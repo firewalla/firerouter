@@ -107,6 +107,14 @@ class ServiceStatus {
       this._entry("firerouter_dhcp", units.firerouter_dhcp, dhcpRequired),
       this._entry("firerouter_dns", units.firerouter_dns, dnsProcesses.length > 0)
     ];
+    // the shared DHCP unit stays up while it serves no conf for a LAN whose interface was missing at apply
+    for (const category of ["dhcp", "dhcp6"]) {
+      for (const instance of Object.values(pl.getPluginInstances(category) || {})) {
+        const conf = await instance.getServiceConf();
+        if (conf)
+          services.push(this._entry(`firerouter_${category}:${instance.name}`, conf.configured ? units.firerouter_dhcp : {state: "inactive"}, true));
+      }
+    }
     for (const proc of dnsProcesses) {
       const startSec = proc.pid ? await this._processStartSec(proc.pid) : null;
       services.push(this._entry(proc.name, startSec !== null ? {state: "active", activeSec: Math.max(0, Math.floor(now - startSec))} : {state: "inactive"}, true));

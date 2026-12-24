@@ -73,6 +73,15 @@ class DHCPPlugin extends Plugin {
     return `${dhcpConfDir}/${this.name}.conf`;
   }
 
+  // whether the shared dnsmasq has this instance's conf: null if the interface needs none, e.g. a disabled or absent LAN.
+  // apply skips writing it, without an error, while the interface is not present
+  async getServiceConf() {
+    const intf = pl.getPluginInstance("interface", this.name);
+    if (!intf || !intf.isServedLAN())
+      return null;
+    return {configured: await fs.accessAsync(this._getConfFilePath(), fs.constants.F_OK).then(() => true).catch(() => false)};
+  }
+
   async flush() {
     this.log.info("Flushing dhcp", this.name);
     const confPath = this._getConfFilePath();

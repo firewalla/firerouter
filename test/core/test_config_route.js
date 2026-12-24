@@ -315,6 +315,7 @@ describe('Test config service routes', function() {
 
     afterEach(async () => {
       // close a transaction a failed case left open, so later cases start clean
+      txn._setBootRevert(false);
       ncm.tryApplyConfig = async () => [];
       await post({ transactionOp: 'revert', transID: 't1' });
       global.setTimeout = originalSetTimeout;
@@ -330,7 +331,6 @@ describe('Test config service routes', function() {
       serviceStatus.waitUntilOk = originalWait;
       ns.prepareEnvironment = originalPrepare;
       txn._markPrepared = originalMarkPrepared;
-      txn.bootRevert = false;
     });
 
     const post = async (body) => {
@@ -544,7 +544,9 @@ describe('Test config service routes', function() {
       expect(await active()).to.include({ second: 1 });
       expect(journal.staged).to.equal(null);
       expect((await commit()).statusCalls).to.deep.equal([200]);
-      expect(journal).to.deep.equal({ transID: 't1', outcome: last() }, 'the outcome replaces the transaction in the journal');
+      expect(journal.outcome).to.deep.equal(last(), 'the outcome replaces the transaction in the journal');
+      expect(journal.committed).to.include({ second: 1 });
+      expect(journal.target).to.include({ persisted: true });
     });
 
     it('should show the persisted config and tell FireMain once a rollback has applied it', async () => {
@@ -558,6 +560,36 @@ describe('Test config service routes', function() {
       expect((await append({})).statusCalls).to.deep.equal([200]);
       expect((await commit()).statusCalls).to.deep.equal([200]);
       expect(published).to.equal(1, 'a commit changes nothing on the network');
+    });
+
+    it('should journal the committed config before redis saves it', async () => {
+      expect((await append({ second: 1 })).statusCalls).to.deep.equal([200]);
+      const saveConfig = ncm.saveConfig;
+      let journalAtSave = null;
+      ncm.saveConfig = async (config, inTransaction) => {
+        if (!inTransaction)
+          journalAtSave = clone(journal);
+        return saveConfig(config, inTransaction);
+      };
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      expect(journalAtSave.outcome).to.include({ state: 'committed' });
+      expect(journalAtSave.committed).to.include({ second: 1 });
+    });
+
+    it('should report the rollback that failed after the transaction could not be opened', async () => {
+      const saveJournal = ncm.saveTransactionJournal;
+      let journalWrites = 0;
+      ncm.saveTransactionJournal = async (j) => {
+        if (++journalWrites === 2)
+          throw new Error('no space left');
+        return saveJournal(j);
+      };
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return config.persisted ? ['dhcp conf not written'] : []; };
+      const res = await append({ transactionTimeout: 30 });
+      expect(res.statusCalls).to.deep.equal([500]);
+      expect(res.jsonCalls[0].errors).to.deep.equal(['config change transaction could not be opened and failed to roll back: no space left',
+        'dhcp conf not written']);
+      expect(last()).to.deep.include({ state: 'revert_failed', reason: 'apply_failed' });
     });
 
     it('should roll back a candidate whose transaction cannot be opened after it applied', async () => {
@@ -836,7 +868,8 @@ describe('Test config service routes', function() {
         };
         ns.prepareEnvironment = async () => { order.push('prepare'); };
         expect(await txn.recover(activeConfig)).to.equal(true);
-        expect(order).to.deep.equal(['dry run n-1', 'apply n-old', 'dry run n-2', 'prepare', 'apply n-old']);
+        expect(order).to.deep.equal(['prepare', 'dry run n-1', 'apply n-old', 'dry run n-2', 'apply n-old'],
+          'prepared before the first cleanup apply fills the NAT cache it would then empty');
         expect(last()).to.deep.include({ state: 'reverted', reason: 'restart' });
       });
 
@@ -910,14 +943,71 @@ describe('Test config service routes', function() {
         expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['wan failed'] });
       });
 
-      it('should let a new transaction replace one cut off by a reboot', async () => {
+      it('should hold a new append until the boot has rolled back the transaction a reboot cut off', async () => {
         cut({ bootId: 'boot-0' });
         expect(await txn.recover(activeConfig)).to.equal(true);
-        ncm.tryApplyConfig = async (config) => { applied.push(config); return []; };
-        expect((await append({ transID: 't2' })).statusCalls).to.deep.equal([200]);
-        await txn.bootApplied(activeConfig, []);
+        ncm.tryApplyConfig = async (config) => { applied.push(clone(config)); return []; };
+        let appended = null;
+        const pendingAppend = append({ transID: 't2' }).then((res) => { appended = res; });
+        await new Promise((resolve) => setImmediate(resolve));
+        expect(appended).to.equal(null, 'the append waits');
+        const res = createResponse();
+        await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+        expect(res.statusCalls).to.deep.equal([200]);
+        await pendingAppend;
+        expect(appended.statusCalls).to.deep.equal([200]);
+        expect(records.find(r => r.transID === 't1' && r.reason === 'reboot')).to.include({ state: 'reverted' });
         expect(last()).to.include({ transID: 't2', state: 'pending' });
         expect((await post({ transactionOp: 'commit', transID: 't2' })).statusCalls).to.deep.equal([200]);
+      });
+
+      it('should end a reboot-cut transaction when the boot cannot prepare the environment, after one more try', async () => {
+        cut({ bootId: 'boot-0' });
+        expect(await txn.recover(activeConfig)).to.equal(true);
+        let attempts = 0;
+        ns.prepareEnvironment = async () => { attempts++; throw new Error('timeout'); };
+        const res = createResponse();
+        await getHandler('/prepare_env')({ body: {}, url: '/prepare_env' }, res, () => {});
+        expect(res.statusCalls).to.deep.equal([500]);
+        expect(attempts).to.equal(2);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['network environment is not prepared: timeout'] });
+        expect(txn.isBootRevert()).to.equal(false, 'writes no longer wait');
+      });
+
+      it('should retry the cleanup of the first candidate, and report it when it keeps failing', async () => {
+        cut({ applied: first, staged: second });
+        let cleanupAttempts = 0;
+        ncm.tryApplyConfig = async (config, dryRun) => {
+          (dryRun ? dryRuns : applied).push(clone(config));
+          if (!dryRun && applied.length <= 2)
+            return [++cleanupAttempts && 'vlan busy'];
+          return [];
+        };
+        expect(await txn.recover(activeConfig)).to.equal(true);
+        expect(dryRuns.map(c => c.ncid)).to.deep.equal(['n-1', 'n-1', 'n-2'], 'the first candidate seeded again for the retry');
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'restart', errors: ['first candidate not removed: vlan busy'] });
+      });
+
+      it('should put back the config to roll back to when redis lost it', async () => {
+        cut({ target: { interface: {}, persisted: true, ncid: 'n-old' } });
+        store[false] = { interface: {}, older: true, ncid: 'n-older' };
+        await txn.restorePersisted();
+        expect(store[false]).to.deep.equal({ interface: {}, persisted: true, ncid: 'n-old' });
+        store[false] = { interface: {}, candidate: true, ncid: 'n-new' };
+        journal.applied = clone(cand);
+        const savedCount = saved.length;
+        await txn.restorePersisted();
+        expect(saved).to.have.length(savedCount, 'a commit that reached redis is left alone');
+      });
+
+      it('should put back a committed config that redis lost, and leave a later save alone', async () => {
+        journal = { transID: 't1', outcome: { transID: 't1', state: 'committed', reason: 'commit' },
+          committed: clone(cand), target: { interface: {}, persisted: true, ncid: 'n-old' } };
+        await txn.restorePersisted();
+        expect(store[false]).to.deep.equal(cand);
+        store[false] = { interface: {}, later: true, ncid: 'n-later' };
+        await txn.restorePersisted();
+        expect(store[false]).to.include({ later: true });
       });
 
       it('should dry-run the candidate, prepare and apply the persisted config after a restart in the same boot', async () => {
@@ -932,7 +1022,8 @@ describe('Test config service routes', function() {
         txn._markPrepared = async () => { order.push('mark prepared'); };
         pl.markAllForRebuild = () => { order.push('mark all'); };
         expect(await txn.recover(activeConfig)).to.equal(true);
-        expect(order).to.deep.equal(['dry run n-new rollback=false', 'prepare', 'mark prepared', 'apply n-old rollback=false']);
+        expect(order).to.deep.equal(['prepare', 'mark prepared', 'dry run n-new rollback=false', 'apply n-old rollback=false'],
+          'prepared before any apply fills a plugin cache');
         expect(applied).to.deep.equal([activeConfig]);
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'restart', errors: [] });
         expect(txn.isOpen()).to.equal(false);

@@ -45,6 +45,10 @@ async function pre_run() {
   await sl.initSensors();
   // consume onboard-config on first boot after flash, no-op once consumed
   await ncm.consumeOnboardConfig().catch((err) => log.error("Failed to consume onboard config", err.message));
+  // what a power cut kept from redis but not from the transaction journal comes back before the config is read
+  await ncm.acquireConfigRWLock(() => txn.restorePersisted()).catch((err) => {
+    log.error("Failed to restore the persisted config from the config transaction journal", err.message);
+  });
   const lastConfig = ( await ncm.getActiveConfig()) || (await ncm.getDefaultConfig());
   // if reconcile fails, keep booting with the last config unchanged(only for crystal!)
   const activeConfig = await ncm.reconcileActiveConfig(lastConfig).catch((err) => {

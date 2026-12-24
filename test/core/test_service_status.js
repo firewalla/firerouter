@@ -38,6 +38,7 @@ describe('Test LAN service status', function() {
     `Id=${name}.service\nActiveState=${state}\nActiveEnterTimestampMonotonic=${state === "active" ? (NOW - up) * 1000000 : 0}\n`).join("\n");
 
   const dnsInstance = (name, proc) => ({ name, getServiceProcess: async () => proc });
+  const dhcpInstance = (conf) => ({ getServiceConf: async () => conf });
 
   beforeEach(() => {
     stub.reset();
@@ -46,7 +47,7 @@ describe('Test LAN service status', function() {
     originals.getPlatform = platformLoader.getPlatform;
     originals.uptime = serviceStatus._uptime;
     originals.processStartSec = serviceStatus._processStartSec;
-    instances = { dhcp: { br0: {} }, dhcp6: {}, dns: {} };
+    instances = { dhcp: { br0: dhcpInstance(null) }, dhcp6: {}, dns: {} };
     procStarts = {};
     hostapdPending = false;
     applyInProgress = false;
@@ -110,8 +111,17 @@ describe('Test LAN service status', function() {
     expect((await serviceStatus.getStatus()).ok).to.equal(false);
     instances.dhcp = {};
     expect((await serviceStatus.getStatus()).ok).to.equal(true);
-    instances.dhcp6 = { br0: {} };
+    instances.dhcp6 = { br0: dhcpInstance(null) };
     expect((await serviceStatus.getStatus()).ok).to.equal(false);
+  });
+
+  it('should check that DHCP has a conf for each LAN that needs one', async () => {
+    instances.dhcp = { br0: Object.assign(dhcpInstance({ configured: true }), { name: "br0" }), br1: Object.assign(dhcpInstance({ configured: false }), { name: "br1" }) };
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"]]));
+    const status = await serviceStatus.getStatus();
+    expect(byName(status)["firerouter_dhcp:br0"]).to.deep.equal({ name: "firerouter_dhcp:br0", state: "active", activeSec: 100, healthy: true });
+    expect(byName(status)["firerouter_dhcp:br1"]).to.deep.equal({ name: "firerouter_dhcp:br1", state: "inactive", healthy: false });
+    expect(status.ok).to.equal(false, 'the shared unit is up, but br1 gets no leases');
   });
 
   it('should not take a service that has just started as up', async () => {

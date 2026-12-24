@@ -43,7 +43,8 @@ describe('DNSPlugin service process for the LAN service status', function() {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  const lan = (config) => ({ networkConfig: config, isLAN: () => true });
+  const IntfPlugin = require('../../plugins/interface/intf_base_plugin.js');
+  const lan = (config) => { const i = new IntfPlugin("br0"); i.networkConfig = Object.assign({ meta: { type: "lan" } }, config); return i; };
 
   it('should report the running dnsmasq of an instance with a conf', async () => {
     fs.writeFileSync(plugin._getConfFilePath(), "");
@@ -61,7 +62,7 @@ describe('DNSPlugin service process for the LAN service status', function() {
     expect(await plugin.getServiceProcess()).to.equal(null);
     intf = lan({ enabled: true });
     expect(await plugin.getServiceProcess()).to.equal(null);
-    intf = { networkConfig: { enabled: true, ipv4: "192.0.2.1/24" }, isLAN: () => false };
+    intf = lan({ enabled: true, ipv4: "192.0.2.1/24", meta: { type: "wan" }, dhcp: true });
     expect(await plugin.getServiceProcess()).to.equal(null);
   });
 });

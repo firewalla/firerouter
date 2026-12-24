@@ -369,8 +369,7 @@ class DNSPlugin extends Plugin {
   async getServiceProcess() {
     const confExists = await fs.accessAsync(this._getConfFilePath(), fs.constants.F_OK).then(() => true).catch(() => false);
     const intf = pl.getPluginInstance("interface", this.name);
-    const c = intf && intf.networkConfig;
-    const needed = Boolean(c && c.enabled && intf.isLAN() && (c.ipv4 || c.ipv4s || c.ipv6));
+    const needed = Boolean(intf && intf.isServedLAN());
     if (!confExists && !needed)
       return null;
     return {pid: confExists ? await this._getInstancePid() : null};

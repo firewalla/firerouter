@@ -252,6 +252,13 @@ router.get('/interfaces', async (req, res, next) => {
 router.post('/set',
   jsonParser,
   async (req, res, next) => {
+    // a write waits for the rollback of a transaction cut off by a reboot, which the boot's own apply_current_config finishes
+    if (!await txn.waitForBootRecovery()) {
+      const errMsg = "The rollback of a config change transaction cut off by a reboot is still in progress";
+      log.error(errMsg);
+      res.status(503).json({errors: [errMsg]});
+      return;
+    }
     await ncm.acquireConfigRWLock(async () => {
       let newConfig = req.body;
       const transactionOp = newConfig.transactionOp;
@@ -302,8 +309,7 @@ router.post('/set',
         switch (transactionOp) {
           case T_OP_COMMIT:
             newConfig = await ncm.getActiveConfig(true);
-            await ncm.saveConfig(newConfig, false); // save transaction config to persisted config
-            await txn.committed();
+            await txn.commit(newConfig); // save transaction config to persisted config
             log.info("Commit config change transaction, ncid", newConfig.ncid);
             res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
             return;
@@ -353,8 +359,9 @@ router.post('/set',
               const armError = await txn.arm(transID, newConfig, timeout).then(() => null, (err) => err);
               if (armError) {
                 log.error("Failed to open config change transaction, rolling it back", armError.message);
-                await txn.applyFailed();
-                res.status(500).json({ errors: [`config change transaction could not be opened and is rolled back: ${armError.message}`] });
+                const rollbackErrors = await txn.applyFailed();
+                const outcome = _.isEmpty(rollbackErrors) ? "is rolled back" : "failed to roll back";
+                res.status(500).json({ errors: [`config change transaction could not be opened and ${outcome}: ${armError.message}`].concat(rollbackErrors) });
                 return;
               }
             } else {
@@ -377,14 +384,24 @@ router.post('/prepare_env',
   jsonParser,
   async (req, res, next) => {
     const t1 = Date.now() / 1000;
-    await ns.prepareEnvironment().then(() => {
+    let error = await ns.prepareEnvironment().then(() => null, (err) => err);
+    // the rollback of a transaction cut off by a reboot runs in the apply after this, so a failure gets one more try, and
+    // ends the transaction if it stays
+    if (error && txn.isBootRevert()) {
+      log.error("Failed to prepare network environment, trying once more for the rollback of the transaction cut off by a reboot", error.message);
+      await util.delay(2000);
+      error = await ns.prepareEnvironment().then(() => null, (err) => err);
+      if (error)
+        await txn.bootPrepareFailed([`network environment is not prepared: ${error.message}`]);
+    }
+    if (error) {
+      log.error(req.url, error);
+      res.status(500).json({errors: [error.message]});
+    } else {
       const t2 = Date.now() / 1000;
       log.info(`prepareEnvironment took ${t2 - t1} seconds`);
       res.status(200).json({errors: []});
-    }).catch((err) => {
-      log.error(req.url, err)
-      res.status(500).json({errors: [err.message]});
-    })
+    }
   })
 
 router.get('/transaction', async (req, res, next) => {

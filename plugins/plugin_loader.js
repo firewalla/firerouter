@@ -319,7 +319,8 @@ async function reapply(config, dryRun = false) {
     const errors = [];
 
     const country = _.get(config, ['apc', 'globalSysConfig', 'country']);
-    const wlanReloaded = await platformLoader.getPlatform().prepareWLANRegDomainChange(country).catch((err) => {
+    // a dry run changes nothing on the box, the real apply that follows prepares the country
+    const wlanReloaded = dryRun ? false : await platformLoader.getPlatform().prepareWLANRegDomainChange(country).catch((err) => {
       log.error(`Failed to prepare WLAN reg domain change for country ${country}`, err);
       errors.push(err.message || err);
       return false;
