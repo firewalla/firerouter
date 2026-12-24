@@ -57,8 +57,8 @@ const keysToRedact = new Set([
   "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
   "dpp_netaccesskey", "mka_cak", "mka_ckn", "private_key_passwd2", "pac_opaque_encr_key",
   "auth_server_private_key_passwd", "acct_server_private_key_passwd", "radius_server_tls_private_key_passwd", "imsi_identity",
-  // the key protecting SAE password identifiers, and an identifier, which names an account
-  "sae_pw_id_key", "sae_password_id",
+  // the key protecting SAE password identifiers, and the identifiers, which name an account and its rotating aliases
+  "sae_pw_id_key", "sae_password_id", "alt_sae_password_ids",
   // its test: backend keeps the passwords inline
   "ext_password_backend",
   // EAP phase1 options carry a WPS PIN and key in any of the string forms wpa_supplicant decodes
