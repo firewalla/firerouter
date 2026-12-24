@@ -44,6 +44,11 @@ class MRoutePlugin extends Plugin {
     await fsp.unlink(`${MRoutePlugin.getConfDir()}/${this.name}.conf`).catch((err) => {});
     for (const route of this.networkConfig.routes) {
       const {cidr} = route;
+      // cidr reaches a bash -c through wrapIptables
+      if (!util.isValidIPCidr(cidr)) {
+        this.log.error(`Invalid cidr ${cidr}`);
+        continue;
+      }
       if (new Address4(cidr).isValid()) {
         if (!_.isEmpty(this._ip4s)) {
           for (const ip4 of this._ip4s)
@@ -84,6 +89,10 @@ class MRoutePlugin extends Plugin {
     this._ip4s = ip4s;
     for (const route of this.networkConfig.routes) {
       const {cidr, oifs} = route;
+      if (!util.isValidIPCidr(cidr)) {
+        this.log.error(`Invalid cidr ${cidr}`);
+        continue;
+      }
       if (new Address4(cidr).isValid()) {
         if (!_.isEmpty(this._ip4s)) {
           // add source address check to filter some invalid packets due to loop
