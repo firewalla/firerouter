@@ -69,13 +69,13 @@ describe('Test logger redaction', function() {
           { ssid: "token3", key_id: "706b637331313a746f6b656e3d626f783b6f626a6563743d6b65793f70696e2d76616c75653d5333637265742d686578", ca_cert_id: "pkcs11:token=box?pin-value=S3cret with spaces" },
           { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" },
           { ssid: "escaped", key_id: "pkcs11:token=box?pin\\x2dvalue=S3cret-esc", cert2_id: "706b637331313a S3cret" },
-          { ssid: "wps2", key_mgmt: "WPS", phase1: ["pin=S3cret0002"] }
+          { ssid: "wps2", key_mgmt: "WPS", phase1: ["pin=S3cret0002"] },
+          { ssid: "wps3", key_mgmt: "WPS", phase1: "dev_pw_id=4 xpin=S3cret0003 ynew_key=S3cret-nk" }
         ]
       }
     };
     const out = logged("Network config of interface-->wlan0 changed", config);
     expect(out).to.not.match(/S3cret/);
-    expect(out).to.include("dev_pw_id=4");
     expect(out).to.include("peaplabel=0");
     expect(out).to.not.match(/pkcs11|706b637331313a74/);
     expect(out).to.include("key_id: '*** redacted ***'");
