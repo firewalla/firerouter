@@ -48,7 +48,8 @@ describe('Test logger redaction', function() {
         ssid: "home", wps_state: 2, ap_pin: "12345670", wps_nfc_dev_pw: "S3cret-nfc-pw", wps_nfc_dh_privkey: "S3cret-nfc-dh",
         multi_ap_backhaul_wpa_passphrase: "S3cret-backhaul", multi_ap_backhaul_wpa_psk: "S3cret-backhaul-psk",
         dpp_netaccesskey: "S3cret-dpp", mka_cak: "S3cret-cak", mka_ckn: "S3cret-ckn", private_key_passwd2: "S3cret-pk2",
-        pac_opaque_encr_key: "S3cret-pac", radius_auth_req_attr: "1:s:S3cret-user", radius_acct_req_attr: ["1:s:S3cret-acct"]
+        pac_opaque_encr_key: "S3cret-pac", radius_auth_req_attr: "1:s:S3cret-user", radius_acct_req_attr: ["1:s:S3cret-acct"],
+        radius_server_tls_private_key_passwd: "S3cret-radsec-server", sae_pw_id_key: "S3cret-pwid", sae_password_id: "S3cret-user-id"
       }
     };
     const out = logged("Network config of hostapd-->wlan0 changed", config);
