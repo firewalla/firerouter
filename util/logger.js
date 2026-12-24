@@ -57,6 +57,8 @@ const keysToRedact = new Set([
   "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
   "dpp_netaccesskey", "mka_cak", "mka_ckn", "private_key_passwd2", "pac_opaque_encr_key",
   "auth_server_private_key_passwd", "acct_server_private_key_passwd", "imsi_identity",
+  // its test: backend keeps the passwords inline
+  "ext_password_backend",
   // RADIUS attributes the box adds to requests, one may be a User-Name
   "radius_auth_req_attr", "radius_acct_req_attr",
   "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
@@ -69,7 +71,8 @@ function isSecretKey(key) {
 
 // a credential among other options of one value: WPS's pin= and new_key= in an EAP phase1, a PKCS#11 URI's pin-value=
 function maskSecretOptions(key, value) {
-  let masked = value.replace(/(pin-value=)[^;&?\s"]*/gi, "$1*** redacted ***");
+  // a query attribute of the URI runs to the next & (RFC 7512), a ? inside it included
+  let masked = value.replace(/(pin-value=)[^&\s"]*/gi, "$1*** redacted ***");
   if (_.isString(key) && key.trim() === "phase1")
     masked = masked.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
   return masked;
@@ -298,3 +301,4 @@ module.exports = function (component) {
 
 module.exports.argumentsToString = argumentsToString;
 module.exports.isSecretKey = isSecretKey;
+module.exports.maskSecretOptions = maskSecretOptions;

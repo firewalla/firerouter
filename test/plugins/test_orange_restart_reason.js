@@ -33,13 +33,16 @@ describe('Test Orange hostapd restart reason', function() {
 
   it('should hide the credentials in the hostapd config diff it logs', async () => {
     const running = ["interface=wlan5g_a", "ssid=home", "ap_pin=12345670", "wpa_passphrase=S3cret-pass",
-      "r0kh=02:00:00:00:00:01 nas1.example.com S3cret0001", "radius_das_client=192.0.2.1 S3cret-das", "channel=36"];
+      "r0kh=02:00:00:00:00:01 nas1.example.com S3cret0001", "radius_das_client=192.0.2.1 S3cret-das", "channel=36",
+      "auth_server_client_cert=pkcs11:token=ap;pin-value=S3cret-tok1"];
     const next = ["interface=wlan5g_a", "ssid=office", "ap_pin=76543210", "wpa_passphrase=S3cret-pass2",
-      "r0kh=02:00:00:00:00:02 nas2.example.com S3cret0002", "radius_das_client=192.0.2.1 S3cret-das2", "channel=36"];
+      "r0kh=02:00:00:00:00:02 nas2.example.com S3cret0002", "radius_das_client=192.0.2.1 S3cret-das2", "channel=36",
+      "auth_server_client_cert=pkcs11:token=ap;pin-value=S3cret-tok2"];
     const reason = await platform._keptRestartReason("5g", next, running);
     expect(reason).to.not.match(/12345670|76543210|S3cret|nas[12]/);
     for (const key of ["ap_pin", "wpa_passphrase", "r0kh", "radius_das_client"])
       expect(reason).to.include(`${key}: (hidden)`);
     expect(reason).to.include("ssid: home -> office");
+    expect(reason).to.include("auth_server_client_cert: pkcs11:token=ap;pin-value=*** redacted *** -> pkcs11:token=ap;pin-value=*** redacted ***");
   });
 });
