@@ -349,7 +349,7 @@ router.post('/set',
             log.info("New config is applied with no error");
             log.info("New ncid generated", newConfig.ncid);
             if (transactionOp === T_OP_APPEND)
-              await txn.arm(transID, timeout);
+              await txn.arm(transID, newConfig, timeout);
             else
               await ncm.saveConfig(newConfig, false);
             res.status(200).json({ errors: errors, ncid: newConfig.ncid });
@@ -407,15 +407,21 @@ router.post('/apply_current_config',
       // during a transaction its candidate is what runs: it is applied again and stays the transaction's, never saved as the
       // persisted config. A refusal would fail init_network_config, and a boot with it
       const inTransaction = txn.isOpen();
+      // the first apply of the boot after a reboot cut off a transaction: its checked rollback decides what the boot hears
+      const bootRevert = txn.isBootRevert();
       const currentConfig = await txn.getEffectiveConfig();
       if (currentConfig) {
         let errors = await ncm.validateConfig(currentConfig);
         if (errors && errors.length != 0) {
           log.error("Invalid network config", errors);
+          await txn.bootApplied(currentConfig, errors, false);
           res.status(400).json({errors: errors});
         } else {
           // a candidate that fails is rolled back the checked way, the errors are then those of the rollback
-          errors = inTransaction ? await txn.reapplyEffectiveConfig(currentConfig) : await ncm.tryApplyConfig(currentConfig);
+          if (inTransaction)
+            errors = await txn.reapplyEffectiveConfig(currentConfig);
+          else
+            errors = await txn.bootApplied(currentConfig, await ncm.tryApplyConfig(currentConfig, false, !bootRevert));
           if (errors && errors.length != 0) {
             log.error("Failed to apply current network config", errors);
             res.status(400).json({errors: errors});
@@ -426,8 +432,6 @@ router.post('/apply_current_config',
             res.status(200).json({errors: errors});
           }
         }
-        // after the answer, so the boot goes on while the services of a transaction cut off by a reboot are checked
-        await txn.bootApplied(currentConfig, errors);
       } else {
         res.status(404).send("Network config is not set.");
       }

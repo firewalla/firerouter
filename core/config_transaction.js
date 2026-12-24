@@ -35,7 +35,8 @@ const STATE_REVERTED = "reverted";
 const STATE_REVERT_FAILED = "revert_failed";
 
 // the config of an append runs until a commit saves it, or a revert, requested or on timeout, applies the persisted config again.
-// The transaction is recorded in redis, so one cut off by a restart is reverted at the next start and its outcome can be read
+// A journal synced to disk before every apply keeps what recovery needs, so one cut off by a restart or a power loss is reverted
+// at the next start; the outcome is recorded in redis for clients to read
 class ConfigTransaction {
   constructor() {
     this.open = false;
@@ -43,8 +44,10 @@ class ConfigTransaction {
     this.task = null;
     this.gen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
     this.record = null;
+    this.journal = null; // {transID, bootId, applied, staged}: the candidate that runs and the one being applied
     this.bootRevert = false; // a transaction cut off by a reboot ends once the boot has applied the persisted config
     this.revertedAtStart = false; // the network changed before the API listened, so FireMain missed the change
+    this.deferred = new Map(); // work held back while a transaction is open, run once it ends
   }
 
   isOpen() {
@@ -55,9 +58,18 @@ class ConfigTransaction {
     return this.transID;
   }
 
-  // the config the network should run: the candidate while a transaction is open, else the persisted one
+  isBootRevert() {
+    return this.bootRevert;
+  }
+
+  // the config the network should run: the applied candidate while a transaction is open, else the persisted one
   async getEffectiveConfig() {
     return ncm.getActiveConfig(this.open);
+  }
+
+  // runs fn once the open transaction ends, once per key
+  deferUntilEnd(key, fn) {
+    this.deferred.set(key, fn);
   }
 
   async _bootId() {
@@ -69,17 +81,27 @@ class ConfigTransaction {
     await ncm.saveTransactionRecord(record);
   }
 
-  // before an append applies the config: the candidate and the record are saved first, so a restart during the apply reverts it too
+  async _saveJournal(journal) {
+    this.journal = journal;
+    await ncm.saveTransactionJournal(journal);
+  }
+
+  // before an append applies the config: the journal reaches the disk first, with the candidate already running, so a restart or
+  // a power loss during the apply reverts both
   async begin(transID, config, timeout = T_REVERT_TIMEOUT) {
     const now = Date.now();
     const since = this.open && this.record ? this.record.since : now;
+    const applied = this.open && this.journal ? this.journal.applied : null;
+    const bootId = await this._bootId();
     this.bootRevert = false;
-    await ncm.saveConfig(config, true);
-    await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId: await this._bootId()});
+    await this._saveJournal({transID, bootId, applied, staged: config});
+    await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId});
   }
 
-  // opens the transaction once its config is applied, or extends it with a new window
-  async arm(transID, timeout = T_REVERT_TIMEOUT) {
+  // opens the transaction once its config is applied, or extends it with a new window; only now /active shows the candidate
+  async arm(transID, config, timeout = T_REVERT_TIMEOUT) {
+    await ncm.saveConfig(config, true);
+    await this._saveJournal(Object.assign({}, this.journal, {applied: config, staged: null}));
     log.info(`in transaction context now, revert in ${timeout / 1000} seconds unless committed`);
     this.open = true;
     this.transID = transID;
@@ -136,18 +158,32 @@ class ConfigTransaction {
     return errors;
   }
 
-  // closes the transaction and records how it ended
+  // closes the transaction, records how it ended, and runs what waited for it
   async _finish(state, reason, errors = []) {
     this.close();
     const record = Object.assign(_.omit(this.record, ["deadline"]), {state, reason, endedAt: Date.now()});
     if (state !== STATE_COMMITTED)
       record.errors = errors;
     await this._saveRecord(record);
+    await ncm.removeTransactionJournal().catch((err) => log.error("Failed to remove the config transaction journal", err.message));
+    this.journal = null;
+    if (state !== STATE_COMMITTED) {
+      // /active has shown the persisted config since it was applied, FireMain reads it again now that the outcome is known
+      await pl.publishChangeApplied().then(() => pl.publishIfaceChangeApplied()).catch((err) => {
+        log.error("Failed to publish the config change of the rollback", err.message);
+      });
+    }
+    const deferred = [...this.deferred.values()];
+    this.deferred.clear();
+    // after the config lock this runs under is released, as the deferred work takes it itself
+    for (const fn of deferred)
+      setImmediate(() => Promise.resolve().then(fn).catch((err) => log.error("Failed to run work deferred by a config transaction", err.message)));
   }
 
-  // errors of the apply, or of the LAN services that did not come back after it
+  // errors of the apply, or of the LAN services that did not come back after it. Once applied, /active shows the persisted config
   async _applyAndCheck(config) {
     const errors = await ncm.tryApplyConfig(config, false, false).catch((err) => [err.message]);
+    this.close();
     if (!_.isEmpty(errors))
       return errors;
     return this._waitForServices();
@@ -162,21 +198,44 @@ class ConfigTransaction {
     await fsp.writeFile(PREPARED_MARKER, "");
   }
 
-  // apply_current_config of the boot has applied the persisted config, or failed to, with these errors
-  async bootApplied(config, errors) {
-    if (!this.bootRevert)
-      return;
-    this.bootRevert = false;
-    await this._revert(config, "reboot", _.isEmpty(errors) ? await this._waitForServices() : errors);
+  // the environment the persisted config needs, prepared afresh as an upgrade does; returns what failed
+  async _prepare() {
+    try {
+      await ns.prepareEnvironment();
+    } catch (err) {
+      log.error("Failed to prepare network environment", err.message);
+      return [`network environment is not prepared: ${err.message}`];
+    }
+    // a following init_network_config, e.g. of an upgrade, need not prepare again, which would empty the chains under plugins
+    // that remember what they added there
+    await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
+    return [];
   }
 
-  // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made; on errors once more,
-  // rebuilding every plugin. notPrepared: the environment the apply needs could not be prepared
-  async _revert(config, reason, firstErrors = null, notPrepared = []) {
+  // apply_current_config of the boot has applied the persisted config, or failed to, with these errors. The checked rollback runs
+  // before the boot hears the result, so a failure its retry repairs does not stop the boot. Returns the final errors
+  async bootApplied(config, errors, retry = true) {
+    if (!this.bootRevert)
+      return errors;
+    this.bootRevert = false;
+    if (!retry) {
+      await this._finish(STATE_REVERT_FAILED, "reboot", errors);
+      return errors;
+    }
+    return this._revert(config, "reboot", {firstErrors: _.isEmpty(errors) ? await this._waitForServices() : errors});
+  }
+
+  // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made, after preparing the
+  // environment if prepare is given; on any failure once more, preparing again what failed and rebuilding every plugin
+  async _revert(config, reason, {firstErrors = null, prepare = false} = {}) {
+    let notPrepared = prepare ? await this._prepare() : [];
     let errors = firstErrors || await this._applyAndCheck(config);
-    if (!_.isEmpty(errors)) {
-      log.error(`Failed to revert config change transaction, retry with a full rebuild in ${REVERT_RETRY_DELAY / 1000} seconds`, errors);
+    if (!_.isEmpty(errors) || !_.isEmpty(notPrepared)) {
+      log.error(`Failed to revert config change transaction, retry with a full rebuild in ${REVERT_RETRY_DELAY / 1000} seconds`,
+        notPrepared.concat(errors));
       await util.delay(REVERT_RETRY_DELAY);
+      if (!_.isEmpty(notPrepared))
+        notPrepared = await this._prepare();
       pl.markAllForRebuild();
       errors = await this._applyAndCheck(config);
     }
@@ -189,40 +248,57 @@ class ConfigTransaction {
     return errors;
   }
 
-  // at start, before the API listens: a transaction still pending was cut off by a restart of FireRouter or of the box.
+  // the objects of both candidates of an extension cut off during its apply, each plugin instance taken from the later one
+  _union(applied, staged) {
+    if (!applied || !staged)
+      return applied || staged;
+    const union = Object.assign({}, applied, staged);
+    for (const key of Object.keys(union)) {
+      if (key === "interface") {
+        union.interface = {};
+        for (const type of _.union(Object.keys(applied.interface || {}), Object.keys(staged.interface || {})))
+          union.interface[type] = Object.assign({}, (applied.interface || {})[type], (staged.interface || {})[type]);
+      } else if (_.isPlainObject(applied[key]) && _.isPlainObject(staged[key])) {
+        union[key] = Object.assign({}, applied[key], staged[key]);
+      }
+    }
+    return union;
+  }
+
+  // at start, before the API listens: a journal left behind is a transaction cut off by a restart of FireRouter or of the box.
   // Returns true if it has set up the plugins, in place of the dry run of a normal start
   async recover(activeConfig) {
+    const journal = await ncm.getTransactionJournal();
     const record = await ncm.getTransactionRecord();
-    if (!record || record.state !== STATE_PENDING)
+    if (!journal) {
+      // the journal is on disk before any apply begins, a pending record without one had changed nothing
+      if (record && record.state === STATE_PENDING) {
+        this.record = record;
+        await this._finish(STATE_REVERTED, record.bootId === await this._bootId() ? "restart" : "reboot");
+      }
       return false;
-    this.record = record;
-    const candidate = await ncm.getActiveConfig(true);
+    }
+    this.journal = journal;
+    this.record = record && record.transID === journal.transID ? record : {transID: journal.transID, state: STATE_PENDING};
     const persisted = await ncm.getActiveConfig(false);
-    if (candidate && persisted && candidate.ncid && candidate.ncid === persisted.ncid) {
+    if (journal.applied && persisted && journal.applied.ncid && journal.applied.ncid === persisted.ncid && !journal.staged) {
       log.info("Config change transaction was committed before the restart, ncid", persisted.ncid);
       await this.committed();
       return false;
     }
-    // the plugins take the state of the candidate, so the persisted config applied next also removes what only the candidate has,
+    // the plugins take the state of the candidates, so the persisted config applied next also removes what only they have,
     // files that outlive a reboot included
+    const candidate = this._union(journal.applied, journal.staged);
     if (candidate)
       await ncm.tryApplyConfig(candidate, true, false);
-    if (record.bootId !== await this._bootId()) {
+    if (journal.bootId !== await this._bootId()) {
       log.info("Config change transaction is cut off by a reboot, it ends once the boot applies the persisted config");
       this.bootRevert = true;
       return true;
     }
     log.info("Reverting config change transaction left open by a restart of FireRouter, the network may still run its config");
-    // the new process does not know the rules the old one added, preparing the environment starts them afresh, as an upgrade does.
-    // A following init_network_config, e.g. of an upgrade, then need not prepare again, which would empty the chains under
-    // plugins that remember what they added there
-    const notPrepared = await ns.prepareEnvironment().then(() => []).catch((err) => {
-      log.error("Failed to prepare network environment", err.message);
-      return [`network environment is not prepared: ${err.message}`];
-    });
-    if (_.isEmpty(notPrepared))
-      await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
-    await this._revert(activeConfig, "restart", null, notPrepared);
+    // the new process does not know the rules the old one added, preparing the environment starts them afresh
+    await this._revert(activeConfig, "restart", {prepare: true});
     this.revertedAtStart = true;
     return true;
   }

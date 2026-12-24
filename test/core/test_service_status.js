@@ -265,3 +265,31 @@ describe('Test service restarter', function() {
     expect(restarter.isPending()).to.equal(false);
   });
 });
+
+describe('Test the config transaction journal', function() {
+  const ncm = require('../../core/network_config_mgr.js');
+  const originalFile = ncm._transactionJournalFile;
+  let dir;
+
+  beforeEach(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fr-journal-'));
+    ncm._transactionJournalFile = () => path.join(dir, 'config_transaction.json');
+  });
+
+  afterEach(() => {
+    ncm._transactionJournalFile = originalFile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('should write the journal readable only by its owner, replace it whole, and remove it', async () => {
+    expect(await ncm.getTransactionJournal()).to.equal(null);
+    await ncm.saveTransactionJournal({ transID: 't1', applied: null, staged: { ncid: 'a' } });
+    await ncm.saveTransactionJournal({ transID: 't1', applied: { ncid: 'a' }, staged: null });
+    expect(await ncm.getTransactionJournal()).to.deep.equal({ transID: 't1', applied: { ncid: 'a' }, staged: null });
+    expect(fs.statSync(ncm._transactionJournalFile()).mode & 0o777).to.equal(0o600);
+    expect(fs.readdirSync(dir)).to.deep.equal(['config_transaction.json'], 'no temporary file left');
+    await ncm.removeTransactionJournal();
+    await ncm.removeTransactionJournal();
+    expect(await ncm.getTransactionJournal()).to.equal(null);
+  });
+});

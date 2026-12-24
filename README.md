@@ -50,9 +50,13 @@ Applying a configuration is transactional: if it fails to come up, FireRouter ro
 previous one rather than leaving the box unreachable.
 A transactional `config/set` append (`transactionOp: "append"`) takes an optional `transactionTimeout`
 in seconds (an integer from 1 to 1200, default 120): FireRouter rolls back to the persisted
-configuration after that time unless it receives a commit or revert. A transaction cut off by a
-restart of FireRouter is rolled back when it starts again, and one cut off by a reboot ends once the
-boot has applied the persisted configuration. While a transaction is open,
+configuration after that time unless it receives a commit or revert. Before each append is applied,
+a journal of the transaction is synced to disk (`config_transaction.json` in the user config folder),
+so a transaction cut off by a restart of FireRouter or a power loss is rolled back when it starts again,
+and one cut off by a reboot ends once the boot has applied the persisted configuration; the boot's
+`apply_current_config` answers with the result of that rollback. `GET /v1/config/active` shows a
+candidate only once it has been applied, and the persisted configuration again as soon as a rollback
+has applied it. While a transaction is open,
 `POST /v1/config/apply_current_config` applies the transaction's configuration again and keeps it in
 the transaction: it never saves it as the persisted configuration.
 

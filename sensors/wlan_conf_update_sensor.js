@@ -62,9 +62,10 @@ class WlanConfUpdateSensor extends Sensor {
       return;
     }
     await ncm.acquireConfigRWLock(async () => {
-      // applying and saving the persisted config would bypass the transaction, the next hotplug or restart updates it
+      // applying and saving the persisted config would bypass the transaction, so it waits for the transaction to end
       if (txn.isOpen()) {
-        this.log.warn(`A config change transaction is in progress, skip updating network config for ${iface}`);
+        this.log.info(`A config change transaction is in progress, update network config for ${iface} once it ends`);
+        txn.deferUntilEnd(`wlan_conf_update:${iface}`, () => this.checkAndUpdateNetworkConfig(iface));
         return;
       }
       const currentConfig = await ncm.getActiveConfig();

@@ -46,12 +46,21 @@ describe('Test wlan conf update sensor during a config change transaction', func
       ncm[m] = originals[m];
     r.verifyPermanentMAC = originalVerify;
     txn.open = false;
+    txn.deferred.clear();
   });
 
-  it('should leave the network config alone while a transaction is open', async () => {
+  it('should leave the network config alone while a transaction is open, and update it once the transaction ends', async () => {
     txn.open = true;
-    await new WlanConfUpdateSensor({}).checkAndUpdateNetworkConfig('wlan0');
+    const sensor = new WlanConfUpdateSensor({});
+    await sensor.checkAndUpdateNetworkConfig('wlan0');
     expect(applied).to.have.length(0);
     expect(saved).to.have.length(0);
+    expect([...txn.deferred.keys()]).to.deep.equal(['wlan_conf_update:wlan0']);
+    // the platform is not there off-box, the check run again is only recorded
+    const calls = [];
+    sensor.checkAndUpdateNetworkConfig = async (iface) => { calls.push(iface); };
+    txn.open = false;
+    await txn.deferred.get('wlan_conf_update:wlan0')();
+    expect(calls).to.deep.equal(['wlan0'], 'the deferred update runs the check again');
   });
 });

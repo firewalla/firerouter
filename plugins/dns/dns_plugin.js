@@ -364,10 +364,16 @@ class DNSPlugin extends Plugin {
     return cmdline && cmdline.includes(this._getConfFilePath()) ? pid : null;
   }
 
-  // the dnsmasq of this instance: null if it has no conf to run, else its pid, null while none runs
+  // the dnsmasq of this instance: null if it runs none and need not, else its pid, null while none runs. An enabled LAN with an
+  // address needs one even when apply removed its conf, e.g. while the bridge failed to come up
   async getServiceProcess() {
     const confExists = await fs.accessAsync(this._getConfFilePath(), fs.constants.F_OK).then(() => true).catch(() => false);
-    return confExists ? {pid: await this._getInstancePid()} : null;
+    const intf = pl.getPluginInstance("interface", this.name);
+    const c = intf && intf.networkConfig;
+    const needed = Boolean(c && c.enabled && intf.isLAN() && (c.ipv4 || c.ipv4s || c.ipv6));
+    if (!confExists && !needed)
+      return null;
+    return {pid: confExists ? await this._getInstancePid() : null};
   }
 
   // the launcher starts a stopped instance again with its current conf, an instance it does not run needs a restart of all
