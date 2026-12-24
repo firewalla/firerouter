@@ -56,7 +56,9 @@ const keysToRedact = new Set([
   "r0kh", "r1kh", "radius_das_client",
   "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
   "dpp_netaccesskey", "mka_cak", "mka_ckn", "private_key_passwd2", "pac_opaque_encr_key",
-  "auth_server_private_key_passwd", "acct_server_private_key_passwd", "imsi_identity",
+  "auth_server_private_key_passwd", "acct_server_private_key_passwd", "radius_server_tls_private_key_passwd", "imsi_identity",
+  // the key protecting SAE password identifiers, and an identifier, which names an account
+  "sae_pw_id_key", "sae_password_id",
   // its test: backend keeps the passwords inline
   "ext_password_backend",
   // EAP phase1 options carry a WPS PIN and key in any of the string forms wpa_supplicant decodes
@@ -77,7 +79,8 @@ function isSecretKey(key) {
   return keysToRedact.has(name) || PKCS11_ID_KEY.test(name);
 }
 
-// a string as wpa_supplicant's printf_decode reads it: \\, \", \n, \r, \t, \e, \xHH and octal escapes
+// a string as wpa_supplicant's printf_decode reads a config setting: \\, \", \n, \r, \t, \e, \xHH and octal escapes. Not the
+// scan output decoder in util.js: that one follows wpa_cli's output, without octal or \e, and keeps its UTF-8 conversion
 function printfDecode(value) {
   return value.replace(/\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)/g, (m, e) => {
     if (e[0] === "x")
