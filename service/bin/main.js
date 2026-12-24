@@ -32,6 +32,7 @@ const port = normalizePort(process.env.PORT || '8837');
 const pl = require('../../plugins/plugin_loader.js');
 const sl = require('../../sensors/sensor_loader.js');
 const ncm = require('../../core/network_config_mgr.js');
+const txn = require('../../core/config_transaction.js');
 const r = require('../../util/firerouter.js');
 const fwpclient = require('../../util/redis_manager.js').getPublishClient();
 const fwsclient = require('../../util/redis_manager.js').getSubscriptionClient();
@@ -50,7 +51,13 @@ async function pre_run() {
     log.error("Failed to reconcile active config with ports on this box", err.message);
     return lastConfig;
   });
-  await ncm.tryApplyConfig(activeConfig, true);
+  // a transaction cut off by a restart is reverted here, applying activeConfig for real instead of the dry run
+  const applied = await ncm.acquireConfigRWLock(() => txn.recover(activeConfig)).catch((err) => {
+    log.error("Failed to recover config change transaction", err.message);
+    return false;
+  });
+  if (!applied)
+    await ncm.tryApplyConfig(activeConfig, true);
   await ncm.saveConfig(activeConfig);
   await fwpclient.publishAsync("FIREWALLA:HEARTBEAT:UPDATE", JSON.stringify({"invoked-by":"firerouter"}));
   log.info("Booting setup complete.");

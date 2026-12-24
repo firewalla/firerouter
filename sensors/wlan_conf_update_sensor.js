@@ -17,6 +17,7 @@
 const Sensor = require('./sensor.js');
 const fs = require('fs');
 const ncm = require('../core/network_config_mgr.js');
+const txn = require('../core/config_transaction.js');
 const platform = require('../platform/PlatformLoader.js').getPlatform();
 const pl = require('../plugins/plugin_loader.js');
 const Plugin = require('../plugins/plugin.js');
@@ -61,6 +62,11 @@ class WlanConfUpdateSensor extends Sensor {
       return;
     }
     await ncm.acquireConfigRWLock(async () => {
+      // applying and saving the persisted config would bypass the transaction, the next hotplug or restart updates it
+      if (txn.isOpen()) {
+        this.log.warn(`A config change transaction is in progress, skip updating network config for ${iface}`);
+        return;
+      }
       const currentConfig = await ncm.getActiveConfig();
       if (currentConfig && currentConfig.interface) { // assume "interface" exists under root
         if (!currentConfig.interface.wlan)

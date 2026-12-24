@@ -1289,6 +1289,21 @@ class NetworkConfigManager {
     }
   }
 
+  // the last config change transaction: transID, state and how it ended, kept apart from the configs
+  async getTransactionRecord() {
+    const recordString = await rclient.getAsync("sysdb:transaction:record");
+    try {
+      return recordString ? JSON.parse(recordString) : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  async saveTransactionRecord(record) {
+    await rclient.setAsync("sysdb:transaction:record", JSON.stringify(record));
+    this._scheduleRedisBackgroundSave();
+  }
+
   _scheduleRedisBackgroundSave() {
     if (this.bgsaveTask)
       clearTimeout(this.bgsaveTask);

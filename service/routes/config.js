@@ -302,7 +302,7 @@ router.post('/set',
           case T_OP_COMMIT:
             newConfig = await ncm.getActiveConfig(true);
             await ncm.saveConfig(newConfig, false); // save transaction config to persisted config
-            txn.close();
+            await txn.committed();
             log.info("Commit config change transaction, ncid", newConfig.ncid);
             res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
             return;
@@ -329,18 +329,28 @@ router.post('/set',
           log.error("Invalid network config", errors);
           res.status(400).json({ errors: errors });
         } else {
+          const timeout = transactionTimeout !== undefined ? transactionTimeout * 1000 : undefined;
+          newConfig.ncid = util.generateUUID();
+          if (transactionOp === T_OP_APPEND)
+            await txn.begin(transID, newConfig, timeout);
           errors = await ncm.tryApplyConfig(newConfig);
           if (errors && errors.length !== 0) {
             log.error("Failed to apply new network config", errors);
+            if (transactionOp === T_OP_APPEND)
+              await txn.applyFailed(errors);
+            else if (transactionOp === T_OP_REVERT)
+              await txn.reverted(errors);
             res.status(400).json({ errors: errors });
           } else {
             log.info("New config is applied with no error");
-            if (transactionOp === T_OP_APPEND)
-              txn.arm(transID, transactionTimeout !== undefined ? transactionTimeout * 1000 : undefined);
-            newConfig.ncid = util.generateUUID();
             log.info("New ncid generated", newConfig.ncid);
-            await ncm.saveConfig(newConfig, txn.isOpen());
-
+            if (transactionOp === T_OP_APPEND) {
+              await txn.arm(transID, timeout);
+            } else {
+              if (transactionOp === T_OP_REVERT)
+                await txn.reverted(errors);
+              await ncm.saveConfig(newConfig, false);
+            }
             res.status(200).json({ errors: errors, ncid: newConfig.ncid });
           }
         }
@@ -368,11 +378,30 @@ router.post('/prepare_env',
     })
   })
 
+router.get('/transaction', async (req, res, next) => {
+  await ncm.getTransactionRecord().then((record) => {
+    if (record)
+      res.json(_.omit(record, ["bootId"]));
+    else
+      res.status(404).send('');
+  }).catch((err) => {
+    log.error(req.url, err.message);
+    res.status(500).json({errors: [err.message]});
+  });
+});
+
 router.post('/apply_current_config',
   jsonParser,
   async (req, res, next) => {
     await ncm.acquireConfigRWLock(async () => {
-      const currentConfig = await ncm.getActiveConfig(txn.isOpen());
+      // it would apply the config of the transaction and save it as the persisted config
+      if (txn.isOpen()) {
+        const errMsg = "A config change transaction context is in progress, reject applying current config";
+        log.error(errMsg);
+        res.status(400).json({errors: [errMsg]});
+        return;
+      }
+      const currentConfig = await ncm.getActiveConfig();
       if (currentConfig) {
         let errors = await ncm.validateConfig(currentConfig);
         if (errors && errors.length != 0) {

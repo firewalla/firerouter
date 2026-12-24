@@ -19,6 +19,9 @@ const chai = require('chai');
 const expect = chai.expect;
 
 const ncm = require('../../core/network_config_mgr.js');
+const txn = require('../../core/config_transaction.js');
+const pl = require('../../plugins/plugin_loader.js');
+const util = require('../../util/util.js');
 const configRouter = require('../../service/routes/config.js');
 
 describe('Test config service routes', function() {
@@ -170,14 +173,17 @@ describe('Test config service routes', function() {
   // config at boot or on revert
   describe('validateConfig incoming option', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
-      'saveConfig', 'getActiveConfig'];
+      'saveConfig', 'getActiveConfig', 'saveTransactionRecord'];
     const originals = {};
+    const originalBootId = txn._bootId;
     let validateCalls;
 
     beforeEach(() => {
       for (const m of methods)
         originals[m] = ncm[m];
       validateCalls = [];
+      ncm.saveTransactionRecord = async () => {};
+      txn._bootId = async () => "boot-1";
       ncm.acquireConfigRWLock = async (callback) => callback();
       ncm.validateConfig = async (config, options) => {
         validateCalls.push(options);
@@ -192,6 +198,7 @@ describe('Test config service routes', function() {
     afterEach(() => {
       for (const m of methods)
         ncm[m] = originals[m];
+      txn._bootId = originalBootId;
     });
 
     const post = async (path, body) => {
@@ -224,15 +231,26 @@ describe('Test config service routes', function() {
 
   describe('transactionTimeout', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
-      'saveConfig', 'getActiveConfig'];
+      'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'getTransactionRecord'];
     const originals = {};
     const originalSetTimeout = global.setTimeout;
     const originalClearTimeout = global.clearTimeout;
-    let timers, callbacks, validated, applied, saved, store, lockTail;
+    const originalBootId = txn._bootId;
+    const originalDelay = util.delay;
+    const originalMarkAll = pl.markAllForReapply;
+    let timers, callbacks, validated, applied, saved, store, lockTail, records, delays, markedAll;
 
     beforeEach(() => {
       for (const m of methods)
         originals[m] = ncm[m];
+      records = [];
+      delays = [];
+      markedAll = 0;
+      ncm.saveTransactionRecord = async (record) => { records.push(JSON.parse(JSON.stringify(record))); };
+      ncm.getTransactionRecord = async () => records.length ? JSON.parse(JSON.stringify(records[records.length - 1])) : null;
+      txn._bootId = async () => "boot-1";
+      util.delay = async (ms) => { delays.push(ms); };
+      pl.markAllForReapply = () => { markedAll++; };
       timers = [];
       callbacks = [];
       validated = [];
@@ -269,6 +287,9 @@ describe('Test config service routes', function() {
       global.clearTimeout = originalClearTimeout;
       for (const m of methods)
         ncm[m] = originals[m];
+      txn._bootId = originalBootId;
+      util.delay = originalDelay;
+      pl.markAllForReapply = originalMarkAll;
     });
 
     const post = async (body) => {
@@ -424,6 +445,204 @@ describe('Test config service routes', function() {
       const res = await commit();
       expect(res.statusCalls).to.deep.equal([400]);
       expect(res.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+    });
+
+    const last = () => records[records.length - 1];
+    const get = async (path) => {
+      const res = createResponse();
+      res.sendCalls = [];
+      res.send = function(payload) { this.sendCalls.push(payload); return this; };
+      const layer = configRouter.stack.find((entry) => entry.route && entry.route.path === path && entry.route.methods.get);
+      await layer.route.stack[layer.route.stack.length - 1].handle({ url: path }, res, () => {});
+      return res;
+    };
+
+    it('should save the candidate and a pending record before applying an append', async () => {
+      let savedBeforeApply = null;
+      ncm.tryApplyConfig = async (config) => {
+        savedBeforeApply = { saved: saved.slice(), records: records.slice() };
+        applied.push(config);
+        return [];
+      };
+      const before = Date.now();
+      const res = await append({ transactionTimeout: 30 });
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(savedBeforeApply.saved).to.have.length(1);
+      expect(savedBeforeApply.saved[0].inTransaction).to.equal(true);
+      expect(savedBeforeApply.saved[0].config.ncid).to.equal(res.jsonCalls[0].ncid);
+      expect(savedBeforeApply.records).to.have.length(1);
+      expect(savedBeforeApply.records[0]).to.include({ transID: 't1', state: 'pending', bootId: 'boot-1' });
+      expect(last().deadline).to.be.within(before + 30000, Date.now() + 30000);
+      expect(saved).to.have.length(1, 'the candidate is not saved again after the apply');
+    });
+
+    it('should record a commit', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      const since = last().since;
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      expect(last()).to.include({ transID: 't1', state: 'committed', reason: 'commit', since });
+      expect(last()).to.not.have.property('deadline');
+      expect(last()).to.not.have.property('errors');
+    });
+
+    it('should keep the opening time when an append extends the transaction', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      const since = last().since;
+      await new Promise((resolve) => setImmediate(resolve));
+      expect((await append({ transactionTimeout: 300 })).statusCalls).to.deep.equal([200]);
+      expect(last()).to.include({ state: 'pending', since });
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+    });
+
+    it('should record an automatic revert', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      await callbacks[0]();
+      expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'timeout', errors: [] });
+      expect(delays).to.have.length(0);
+      expect(markedAll).to.equal(0);
+    });
+
+    it('should retry a failed automatic revert once as a full reapply and record the result', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      const results = [['dhcp failed'], []];
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return results.shift(); };
+      await callbacks[0]();
+      expect(applied).to.have.length(3);
+      expect(applied[2]).to.deep.equal({ interface: {}, persisted: true });
+      expect(delays).to.deep.equal([10000]);
+      expect(markedAll).to.equal(1);
+      expect(last()).to.deep.include({ state: 'reverted', reason: 'timeout', errors: [] });
+    });
+
+    it('should record a revert that still fails after the retry', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['dhcp failed']; };
+      await callbacks[0]();
+      expect(applied).to.have.length(3, 'one retry, no more');
+      expect(last()).to.deep.include({ state: 'revert_failed', reason: 'timeout', errors: ['dhcp failed'] });
+      const res = await commit();
+      expect(res.statusCalls).to.deep.equal([400]);
+    });
+
+    it('should close the transaction as failed when an append fails to apply', async () => {
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['bad config']; };
+      const res = await append({});
+      expect(res.statusCalls).to.deep.equal([400]);
+      expect(last()).to.deep.include({ transID: 't1', state: 'failed', reason: 'apply_failed', errors: ['bad config'] });
+      const commitRes = await commit();
+      expect(commitRes.statusCalls).to.deep.equal([400]);
+      expect(commitRes.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
+      expect(timers).to.have.length(0);
+    });
+
+    it('should close an open transaction as failed when an extending append fails', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['bad config']; };
+      expect((await append({})).statusCalls).to.deep.equal([400]);
+      expect(last()).to.include({ state: 'failed' });
+      expect((await commit()).statusCalls).to.deep.equal([400]);
+      await callbacks[0]();
+      expect(applied).to.have.length(2, 'the dropped timer does not revert again');
+    });
+
+    it('should record a requested revert and its failure', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      expect((await revert()).statusCalls).to.deep.equal([200]);
+      expect(last()).to.deep.include({ state: 'reverted', reason: 'revert', errors: [] });
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      ncm.tryApplyConfig = async () => ['dhcp failed'];
+      expect((await revert()).statusCalls).to.deep.equal([400]);
+      expect(last()).to.deep.include({ state: 'revert_failed', reason: 'revert', errors: ['dhcp failed'] });
+    });
+
+    it('should refuse apply_current_config while a transaction is open', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      const savedBefore = saved.length;
+      const res = createResponse();
+      await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+      expect(res.statusCalls).to.deep.equal([400]);
+      expect(res.jsonCalls[0].errors[0]).to.match(/transaction context is in progress/);
+      expect(saved).to.have.length(savedBefore);
+      expect(applied).to.have.length(1);
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      const after = createResponse();
+      await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, after, () => {});
+      expect(after.statusCalls).to.deep.equal([200]);
+    });
+
+    it('should return the transaction record without the boot id', async () => {
+      let res = await get('/transaction');
+      expect(res.statusCalls).to.deep.equal([404]);
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      res = await get('/transaction');
+      expect(res.jsonCalls[0]).to.include({ transID: 't1', state: 'pending' });
+      expect(res.jsonCalls[0]).to.have.property('deadline');
+      expect(res.jsonCalls[0]).to.not.have.property('bootId');
+    });
+
+    describe('recover at start', function() {
+      const pending = (extra) => Object.assign({ transID: 't1', state: 'pending', since: 1, deadline: 2, bootId: 'boot-1' }, extra);
+      const active = { interface: {}, persisted: true, ncid: 'n-old' };
+      let dryRuns;
+
+      beforeEach(() => {
+        dryRuns = [];
+        store = { false: { interface: {}, persisted: true, ncid: 'n-old' }, true: { interface: {}, candidate: true, ncid: 'n-new' } };
+        ncm.tryApplyConfig = async (config, dryRun) => {
+          (dryRun ? dryRuns : applied).push(JSON.parse(JSON.stringify(config)));
+          return [];
+        };
+      });
+
+      afterEach(() => {
+        records.length = 0;
+      });
+
+      it('should do nothing without a pending transaction', async () => {
+        expect(await txn.recover(active)).to.equal(false);
+        records.push({ transID: 't0', state: 'committed', reason: 'commit' });
+        expect(await txn.recover(active)).to.equal(false);
+        expect(applied).to.have.length(0);
+        expect(dryRuns).to.have.length(0);
+        expect(records).to.have.length(1);
+      });
+
+      it('should record a commit that landed before the restart', async () => {
+        records.push(pending());
+        store[false].ncid = 'n-new';
+        expect(await txn.recover(active)).to.equal(false);
+        expect(last()).to.include({ state: 'committed', reason: 'commit' });
+        expect(applied).to.have.length(0);
+      });
+
+      it('should record a reboot without applying anything', async () => {
+        records.push(pending({ bootId: 'boot-0' }));
+        expect(await txn.recover(active)).to.equal(false);
+        expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'reboot', errors: [] });
+        expect(applied).to.have.length(0);
+        expect(dryRuns).to.have.length(0);
+      });
+
+      it('should dry-run the candidate and apply the persisted config after a restart in the same boot', async () => {
+        records.push(pending());
+        expect(await txn.recover(active)).to.equal(true);
+        expect(dryRuns).to.deep.equal([{ interface: {}, candidate: true, ncid: 'n-new' }]);
+        expect(applied).to.deep.equal([active]);
+        expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'restart', errors: [] });
+        expect(txn.isOpen()).to.equal(false);
+      });
+
+      it('should record a restart revert that fails after the retry', async () => {
+        records.push(pending());
+        ncm.tryApplyConfig = async (config, dryRun) => {
+          (dryRun ? dryRuns : applied).push(config);
+          return dryRun ? [] : ['wan failed'];
+        };
+        expect(await txn.recover(active)).to.equal(true);
+        expect(applied).to.have.length(2);
+        expect(markedAll).to.equal(1);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'restart', errors: ['wan failed'] });
+      });
     });
   });
 });

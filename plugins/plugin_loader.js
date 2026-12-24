@@ -535,6 +535,13 @@ async function reapplyInstances(category, configs) {
   });
 }
 
+// the next reapply flushes and applies every instance again, as the first one after a restart of FireRouter does
+function markAllForReapply() {
+  for (const instances of Object.values(pluginCategoryMap))
+    for (const instance of Object.values(instances))
+      instance.propagateConfigChanged(Plugin.CHANGE_FULL);
+}
+
 // a reapply asked for has not completed yet, scheduled or queued behind the apply lock
 let reapplyRequested = 0;
 let reapplyCompleted = 0;
@@ -576,6 +583,7 @@ module.exports = {
   acquireApplyLock: acquireApplyLock,
   reapply: reapply,
   reapplyInstances: reapplyInstances,
+  markAllForReapply: markAllForReapply,
   scheduleReapply: scheduleReapply,
   scheduleRestartRsyslog: scheduleRestartRsyslog,
   isApplyInProgress: isApplyInProgress,

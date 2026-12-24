@@ -17,16 +17,29 @@
 
 const log = require('../util/logger.js')(__filename);
 const ncm = require('./network_config_mgr.js');
+const pl = require('../plugins/plugin_loader.js');
+const util = require('../util/util.js');
+const fsp = require('fs').promises;
+const _ = require('lodash');
 
 const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config in 2 minutes
+const REVERT_RETRY_DELAY = 10 * 1000;
 
-// the config of an append runs until a commit saves it, or a revert, requested or on timeout, applies the persisted config again
+const STATE_PENDING = "pending";
+const STATE_COMMITTED = "committed";
+const STATE_REVERTED = "reverted";
+const STATE_REVERT_FAILED = "revert_failed";
+const STATE_FAILED = "failed";
+
+// the config of an append runs until a commit saves it, or a revert, requested or on timeout, applies the persisted config again.
+// The transaction is recorded in redis, so one cut off by a restart is reverted at the next start and its outcome can be read
 class ConfigTransaction {
   constructor() {
     this.open = false;
     this.transID = null;
     this.task = null;
     this.gen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
+    this.record = null;
   }
 
   isOpen() {
@@ -37,8 +50,25 @@ class ConfigTransaction {
     return this.transID;
   }
 
-  // opens the transaction, or extends it with a new window
-  arm(transID, timeout = T_REVERT_TIMEOUT) {
+  async _bootId() {
+    return (await fsp.readFile("/proc/sys/kernel/random/boot_id", {encoding: "utf8"})).trim();
+  }
+
+  async _saveRecord(record) {
+    this.record = record;
+    await ncm.saveTransactionRecord(record);
+  }
+
+  // before an append applies the config: the candidate and the record are saved first, so a restart during the apply reverts it too
+  async begin(transID, config, timeout = T_REVERT_TIMEOUT) {
+    const now = Date.now();
+    const since = this.open && this.record ? this.record.since : now;
+    await ncm.saveConfig(config, true);
+    await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId: await this._bootId()});
+  }
+
+  // opens the transaction once its config is applied, or extends it with a new window
+  async arm(transID, timeout = T_REVERT_TIMEOUT) {
     log.info(`in transaction context now, revert in ${timeout / 1000} seconds unless committed`);
     this.open = true;
     this.transID = transID;
@@ -49,29 +79,90 @@ class ConfigTransaction {
         log.info("Skip stale automatic revert, the transaction was extended, committed or reverted");
         return;
       }
+      this.close();
       const oldConfig = await ncm.getActiveConfig(false);
       log.info("Automatically revert back to previous persisted config, ncid", oldConfig && oldConfig.ncid);
-      await ncm.tryApplyConfig(oldConfig).catch((err) => {
-        log.error(
-          `Failed to automatically revert to old config`,
-          err.message
-        );
-      });
-      this.task = null;
-      this.open = false;
-      this.transID = null;
+      await this._revert(oldConfig, "timeout");
     }).catch((err) => {
       log.error("Failed to automatically revert config change transaction", err.message);
     }), timeout);
+    await this._saveRecord(Object.assign({}, this.record, {deadline: Date.now() + timeout}));
   }
 
   // ends the transaction and drops its automatic revert
   close() {
     if (this.task)
       clearTimeout(this.task);
+    this.task = null;
     this.gen++;
     this.open = false;
     this.transID = null;
+  }
+
+  async committed() {
+    await this._finish(STATE_COMMITTED, "commit");
+  }
+
+  // an append failed, its apply has already rolled back to the persisted config
+  async applyFailed(errors) {
+    await this._finish(STATE_FAILED, "apply_failed", errors);
+  }
+
+  // a requested revert has applied the persisted config
+  async reverted(errors) {
+    await this._finish(_.isEmpty(errors) ? STATE_REVERTED : STATE_REVERT_FAILED, "revert", errors);
+  }
+
+  // closes the transaction and records how it ended
+  async _finish(state, reason, errors = []) {
+    this.close();
+    const record = Object.assign(_.omit(this.record, ["deadline"]), {state, reason, endedAt: Date.now()});
+    if (state !== STATE_COMMITTED)
+      record.errors = errors;
+    await this._saveRecord(record);
+  }
+
+  // applies the persisted config again, on errors once more as a full reapply, the repair a restart of FireRouter does
+  async _revert(config, reason) {
+    let errors = await ncm.tryApplyConfig(config).catch((err) => [err.message]);
+    if (!_.isEmpty(errors)) {
+      log.error(`Failed to revert config change transaction, retry with a full reapply in ${REVERT_RETRY_DELAY / 1000} seconds`, errors);
+      await util.delay(REVERT_RETRY_DELAY);
+      pl.markAllForReapply();
+      errors = await ncm.tryApplyConfig(config).catch((err) => [err.message]);
+    }
+    if (_.isEmpty(errors))
+      log.info(`Config change transaction is reverted (${reason}), ncid`, config && config.ncid);
+    else
+      log.error(`Failed to revert config change transaction (${reason})`, errors);
+    await this._finish(_.isEmpty(errors) ? STATE_REVERTED : STATE_REVERT_FAILED, reason, errors || []);
+  }
+
+  // at start, before the API listens: a transaction still pending was cut off by a restart of FireRouter or of the box.
+  // Returns true if activeConfig is applied for real, in place of the dry run of a normal start
+  async recover(activeConfig) {
+    const record = await ncm.getTransactionRecord();
+    if (!record || record.state !== STATE_PENDING)
+      return false;
+    this.record = record;
+    const candidate = await ncm.getActiveConfig(true);
+    const persisted = await ncm.getActiveConfig(false);
+    if (candidate && persisted && candidate.ncid && candidate.ncid === persisted.ncid) {
+      log.info("Config change transaction was committed before the restart, ncid", persisted.ncid);
+      await this.committed();
+      return false;
+    }
+    if (record.bootId !== await this._bootId()) {
+      log.info("Config change transaction is ended by a reboot, the persisted config is applied at boot");
+      await this._finish(STATE_REVERTED, "reboot");
+      return false;
+    }
+    log.info("Reverting config change transaction left open by a restart of FireRouter, the network may still run its config");
+    // the plugins take the state of the candidate, so applying the persisted config also removes what only the candidate has
+    if (candidate)
+      await ncm.tryApplyConfig(candidate, true);
+    await this._revert(activeConfig, "restart");
+    return true;
   }
 }
 
