@@ -36,6 +36,7 @@ const fsp = require('fs').promises;
 const crypto = require('crypto');
 const net = require('net');
 const util = require('../util/util.js');
+const routing = require('../util/routing.js');
 const { spawnWpaCliInteractive, parseSsidTempDisabled } = require('../util/wpa_cli.js');
 const pluginConfig = require('../util/config.js').getConfig();
 
@@ -71,9 +72,7 @@ const WPA_ALLOWED_KEYS = new Set([
   'ieee80211w', 'sae_password',
 ]);
 
-// linux caps interface names at IFNAMSIZ-1 and forbids '/' and whitespace, this is that set
-// minus every shell metacharacter
-const INTF_NAME_REGEX = /^[A-Za-z0-9._:@-]{1,15}$/;
+const { INTF_NAME_REGEX, isValidIntfName } = util;
 // keys of the non-interface plugin sections are free form labels rather than kernel interface
 // names, so keep the same charset but do not impose IFNAMSIZ on them
 const PLUGIN_NAME_REGEX = /^[A-Za-z0-9._:@-]{1,64}$/;
@@ -1101,8 +1100,16 @@ class NetworkConfigManager {
         // without ever resolving it through the plugin registry
         if (configPath === "nat") {
           const oif = section[name] && section[name].out;
-          if (oif !== undefined && !INTF_NAME_REGEX.test(oif))
+          // a null out was accepted before and nat_plugin skips a falsy oif, so only check set values
+          if (oif != null && !isValidIntfName(oif))
             return [`out of nat ${name} is not valid ${oif}`];
+        }
+        // routing names its WANs in values, and they reach ip rule as <wan>_default table names
+        if (configPath === "routing") {
+          for (const viaIntf of routing.wanNamesOfRoutingConfig(section[name])) {
+            if (viaIntf && !isValidIntfName(viaIntf))
+              return [`viaIntf of routing ${name} is not valid ${viaIntf}`];
+          }
         }
         // a dhcp extraOptions key is a DHCP option code, and dhcp_plugin emits every entry as
         // `dhcp-option=tag:<iface>,<key>,<value>`. dnsmasq reads an unrecognised leading word as a
@@ -1143,9 +1150,12 @@ class NetworkConfigManager {
         // before the plugin looks it up, so hold references to the same rules as the keys
         const lowerIntfs = _.isArray(iface.intf) ? iface.intf : (_.isString(iface.intf) ? [iface.intf] : []);
         for (const lowerIntf of lowerIntfs) {
-          if (!INTF_NAME_REGEX.test(lowerIntf))
+          if (!isValidIntfName(lowerIntf))
             return [`intf of ${name} is not valid ${lowerIntf}`];
         }
+        // wireguard/amneziawg bind to a WAN through a <bindIntf>_default ip rule; a falsy value means unbound
+        if (iface.bindIntf && !isValidIntfName(iface.bindIntf))
+          return [`bindIntf of ${name} is not valid ${iface.bindIntf}`];
         const meta = iface.meta || {};
         if (!meta.uuid)
           meta.uuid = uuid.v4();
