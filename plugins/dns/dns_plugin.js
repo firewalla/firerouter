@@ -34,7 +34,7 @@ Promise.promisifyAll(fs);
 
 const log = require('../../util/logger.js')('DNSPlugin');
 
-let _restartTask = null;
+const restarter = require('../../util/service_restarter.js').getRestarter("firerouter_dns");
 
 const dnsConfTemplate = r.getFireRouterHome() + "/etc/dnsmasq.dns.conf.template";
 
@@ -387,14 +387,7 @@ class DNSPlugin extends Plugin {
   }
 
   static scheduleRestartService() {
-    if (!_restartTask) {
-      _restartTask = setTimeout(() => {
-        exec("sudo systemctl stop firerouter_dns; sudo systemctl start firerouter_dns").catch((err) => {
-          log.warn("Failed to restart firerouter_dns", err.message);
-        });
-        _restartTask = null;
-      }, 5000);
-    }
+    restarter.schedule();
   }
 
   async apply() {

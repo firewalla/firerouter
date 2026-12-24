@@ -35,7 +35,7 @@ const dhcpConfDir = r.getUserConfigFolder() + "/dhcp/conf";
 const dhcpHostsDir = r.getUserConfigFolder() + "/dhcp/hosts2";
 const dhcpRuntimeDir = r.getRuntimeFolder() + "/dhcp";
 
-let _restartTask = null;
+const restarter = require('../../util/service_restarter.js').getRestarter("firerouter_dhcp");
 
 class DHCPPlugin extends Plugin {
 
@@ -166,14 +166,7 @@ class DHCPPlugin extends Plugin {
   }
 
   _restartService() {
-    if (!_restartTask) {
-      _restartTask = setTimeout(() => {
-        exec("sudo systemctl stop firerouter_dhcp; sudo systemctl start firerouter_dhcp").catch((err) => {
-          this.log.warn("Failed to restart firerouter_dhcp", err.message);
-        });
-        _restartTask = null;
-      }, 5000);
-    }
+    restarter.schedule();
   }
 
   // null while the interface is not present yet
