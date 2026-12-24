@@ -210,8 +210,13 @@ class DHCPPlugin extends Plugin {
         return;
       }
       const giaddr = ip4s[0].split("/")[0];
-      await this.writeDHCPRelayConfFile(giaddr, this.networkConfig.relay.servers);
-      await this._addRelayReplyRules(giaddr, this.networkConfig.relay.servers);
+      // a server on this network already hears the clients, relaying to it delivers each request twice
+      const subnet = new Address4(ip4s[0]);
+      const [onNet, servers] = _.partition(this.networkConfig.relay.servers, server => new Address4(server).isInSubnet(subnet));
+      if (!_.isEmpty(onNet))
+        this.log.info(`Not relaying dhcp on ${this.name} to ${onNet.join(",")}, on the same network`);
+      await this.writeDHCPRelayConfFile(giaddr, servers);
+      await this._addRelayReplyRules(giaddr, servers);
     } else {
       await this._removeRelayReplyRules();
       await this.writeDHCPConfFile(iface, this.networkConfig.tags, this.networkConfig.range.from, this.networkConfig.range.to, this.networkConfig.subnetMask,

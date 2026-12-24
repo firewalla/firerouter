@@ -1,4 +1,5 @@
 NETWORK_SETUP=yes
+NEED_ETH_REMAP=true
 NEED_FIRESTATUS=true
 
 function get_pppoe_rps_cpus {
@@ -43,4 +44,10 @@ function get_wpa_supplicant_path {
 
 function get_wpa_cli_path {
   echo "wpa_cli"
+}
+
+function get_default_eth_layout {
+  local p=/sys/devices/platform
+  printf '%s\n' "eth0 $p/3c0800000.pcie/pci0002:20/0002:20:00.0/0002:21:00.0 0" "eth1 $p/fe2a0000.ethernet 1" \
+    "eth2 $p/fe010000.ethernet 2" "eth3 $p/3c0400000.pcie/pci0001:10/0001:10:00.0/0001:11:00.0 3"
 }
