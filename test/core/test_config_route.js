@@ -175,7 +175,7 @@ describe('Test config service routes', function() {
   // config at boot or on revert
   describe('validateConfig incoming option', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
-      'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'saveTransactionJournal', 'removeTransactionJournal'];
+      'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'saveTransactionJournal'];
     const plMethods = ['publishChangeApplied', 'publishIfaceChangeApplied'];
     const originals = {};
     const originalBootId = txn._bootId;
@@ -190,7 +190,6 @@ describe('Test config service routes', function() {
       validateCalls = [];
       ncm.saveTransactionRecord = async () => {};
       ncm.saveTransactionJournal = async () => {};
-      ncm.removeTransactionJournal = async () => {};
       pl.publishChangeApplied = async () => {};
       pl.publishIfaceChangeApplied = async () => {};
       txn._bootId = async () => "boot-1";
@@ -246,7 +245,7 @@ describe('Test config service routes', function() {
   describe('transactionTimeout', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
       'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'getTransactionRecord', 'saveTransactionJournal',
-      'getTransactionJournal', 'removeTransactionJournal'];
+      'getTransactionJournal'];
     const plMethods = ['publishChangeApplied', 'publishIfaceChangeApplied'];
     const originals = {};
     const originalSetTimeout = global.setTimeout;
@@ -271,7 +270,6 @@ describe('Test config service routes', function() {
       published = 0;
       ncm.saveTransactionJournal = async (j) => { journals.push(clone(j)); journal = clone(j); };
       ncm.getTransactionJournal = async () => journal ? clone(journal) : null;
-      ncm.removeTransactionJournal = async () => { journal = null; };
       pl.publishChangeApplied = async () => { published++; };
       pl.publishIfaceChangeApplied = async () => {};
       records = [];
@@ -546,7 +544,7 @@ describe('Test config service routes', function() {
       expect(await active()).to.include({ second: 1 });
       expect(journal.staged).to.equal(null);
       expect((await commit()).statusCalls).to.deep.equal([200]);
-      expect(journal).to.equal(null, 'the journal goes with the transaction');
+      expect(journal).to.deep.equal({ transID: 't1', outcome: last() }, 'the outcome replaces the transaction in the journal');
     });
 
     it('should show the persisted config and tell FireMain once a rollback has applied it', async () => {
@@ -560,6 +558,22 @@ describe('Test config service routes', function() {
       expect((await append({})).statusCalls).to.deep.equal([200]);
       expect((await commit()).statusCalls).to.deep.equal([200]);
       expect(published).to.equal(1, 'a commit changes nothing on the network');
+    });
+
+    it('should roll back a candidate whose transaction cannot be opened after it applied', async () => {
+      const saveJournal = ncm.saveTransactionJournal;
+      let journalWrites = 0;
+      ncm.saveTransactionJournal = async (j) => {
+        if (++journalWrites === 2)
+          throw new Error('no space left');
+        return saveJournal(j);
+      };
+      const res = await append({ transactionTimeout: 30 });
+      expect(res.statusCalls).to.deep.equal([500]);
+      expect(res.jsonCalls[0].errors[0]).to.match(/could not be opened and is rolled back: no space left/);
+      expect(applied[applied.length - 1]).to.deep.equal({ interface: {}, persisted: true });
+      expect(last()).to.deep.include({ state: 'reverted', reason: 'apply_failed' });
+      expect(txn.isOpen()).to.equal(false);
     });
 
     it('should run work deferred during a transaction once it ends', async () => {
@@ -806,18 +820,43 @@ describe('Test config service routes', function() {
         expect(await txn.recover(activeConfig)).to.equal(false);
         expect(last()).to.include({ state: 'committed', reason: 'commit' });
         expect(applied).to.have.length(0);
-        expect(journal).to.equal(null);
+        expect(journal.outcome).to.include({ state: 'committed' });
       });
 
-      it('should seed the plugins from both candidates of an extension cut off during its apply', async () => {
-        const first = { interface: { bridge: { br0: { a: 1 }, br9: { b: 1 } } }, nat: { n1: {} }, ncid: 'n-1' };
-        const second = { interface: { bridge: { br0: { a: 2 } }, vlan: { 'eth1.5': {} } }, nat: { n2: {} }, ncid: 'n-2' };
+      const first = { interface: { bridge: { br0: { a: 1 }, br9: { b: 1 } }, vlan: { 'eth1.5': { enabled: true } } }, nat: { n1: {} }, ncid: 'n-1' };
+      const second = { interface: { bridge: { br0: { a: 2 } }, vlan: { 'eth1.5': { enabled: false } } }, nat: { n2: {} }, ncid: 'n-2' };
+
+      it('should remove what each candidate of an extension cut off during its apply left live, the way each set it up', async () => {
         cut({ applied: first, staged: second });
+        const order = [];
+        ncm.tryApplyConfig = async (config, dryRun, rollback) => {
+          order.push(`${dryRun ? 'dry run' : 'apply'} ${config.ncid}`);
+          (dryRun ? dryRuns : applied).push(clone(config));
+          return [];
+        };
+        ns.prepareEnvironment = async () => { order.push('prepare'); };
         expect(await txn.recover(activeConfig)).to.equal(true);
-        expect(dryRuns).to.deep.equal([{ interface: { bridge: { br0: { a: 2 }, br9: { b: 1 } }, vlan: { 'eth1.5': {} } },
-          nat: { n1: {}, n2: {} }, ncid: 'n-2' }]);
-        expect(applied).to.deep.equal([activeConfig]);
+        expect(order).to.deep.equal(['dry run n-1', 'apply n-old', 'dry run n-2', 'prepare', 'apply n-old']);
         expect(last()).to.deep.include({ state: 'reverted', reason: 'restart' });
+      });
+
+      it('should seed the plugins from both candidates after a reboot, for the files they leave', async () => {
+        cut({ applied: first, staged: second, bootId: 'boot-0' });
+        expect(await txn.recover(activeConfig)).to.equal(true);
+        expect(dryRuns).to.deep.equal([{ interface: { bridge: { br0: { a: 2 }, br9: { b: 1 } }, vlan: { 'eth1.5': { enabled: false } } },
+          nat: { n1: {}, n2: {} }, ncid: 'n-2' }]);
+        expect(applied).to.have.length(0);
+      });
+
+      it('should put the outcome kept in the journal back into redis', async () => {
+        journal = { transID: 't1', outcome: { transID: 't1', state: 'revert_failed', reason: 'timeout', errors: ['x'] } };
+        records.push(pending());
+        expect(await txn.recover(activeConfig)).to.equal(false);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'timeout' });
+        expect(applied).to.have.length(0);
+        const count = records.length;
+        expect(await txn.recover(activeConfig)).to.equal(false);
+        expect(records).to.have.length(count, 'written once');
       });
 
       it('should dry-run the candidate after a reboot and end the transaction once the boot has applied', async () => {
@@ -850,15 +889,25 @@ describe('Test config service routes', function() {
         expect(last()).to.deep.include({ state: 'reverted', reason: 'reboot', errors: [] });
       });
 
-      it('should answer the boot with the errors of a reboot rollback that fails after its retry', async () => {
+      it('should keep the boot going when only the services fail after a reboot rollback, with the failure recorded', async () => {
         cut({ bootId: 'boot-0' });
         expect(await txn.recover(activeConfig)).to.equal(true);
-        serviceResults = [['service firerouter_dhcp is failed'], ['service firerouter_dhcp is failed']];
+        serviceResults = [['service firerouter_hostapd@wlan0 is inactive'], ['service firerouter_hostapd@wlan0 is inactive']];
+        const res = createResponse();
+        await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+        expect(res.statusCalls).to.deep.equal([200]);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['service firerouter_hostapd@wlan0 is inactive'] });
+      });
+
+      it('should answer the boot with the errors of a reboot rollback whose apply still fails after its retry', async () => {
+        cut({ bootId: 'boot-0' });
+        expect(await txn.recover(activeConfig)).to.equal(true);
+        ncm.tryApplyConfig = async (config) => { applied.push(config); return ['wan failed']; };
         const res = createResponse();
         await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
         expect(res.statusCalls).to.deep.equal([400]);
-        expect(res.jsonCalls[0].errors).to.deep.equal(['service firerouter_dhcp is failed']);
-        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['service firerouter_dhcp is failed'] });
+        expect(res.jsonCalls[0].errors).to.deep.equal(['wan failed']);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['wan failed'] });
       });
 
       it('should let a new transaction replace one cut off by a reboot', async () => {
@@ -888,7 +937,7 @@ describe('Test config service routes', function() {
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'restart', errors: [] });
         expect(txn.isOpen()).to.equal(false);
         expect(txn.revertedAtStart).to.equal(true, 'FireMain is told again once the API listens');
-        expect(journal).to.equal(null);
+        expect(journal.outcome).to.deep.include({ state: 'reverted', reason: 'restart' });
       });
 
       it('should prepare again in the retry when preparing failed', async () => {

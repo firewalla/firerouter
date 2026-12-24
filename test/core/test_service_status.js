@@ -281,15 +281,20 @@ describe('Test the config transaction journal', function() {
     fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('should write the journal readable only by its owner, replace it whole, and remove it', async () => {
+  it('should write the journal readable only by its owner, and replace it whole', async () => {
     expect(await ncm.getTransactionJournal()).to.equal(null);
     await ncm.saveTransactionJournal({ transID: 't1', applied: null, staged: { ncid: 'a' } });
     await ncm.saveTransactionJournal({ transID: 't1', applied: { ncid: 'a' }, staged: null });
     expect(await ncm.getTransactionJournal()).to.deep.equal({ transID: 't1', applied: { ncid: 'a' }, staged: null });
     expect(fs.statSync(ncm._transactionJournalFile()).mode & 0o777).to.equal(0o600);
     expect(fs.readdirSync(dir)).to.deep.equal(['config_transaction.json'], 'no temporary file left');
-    await ncm.removeTransactionJournal();
-    await ncm.removeTransactionJournal();
-    expect(await ncm.getTransactionJournal()).to.equal(null);
+  });
+
+  it('should keep the plain atomic write of the other callers unchanged', async () => {
+    const util = require('../../util/util.js');
+    const file = path.join(dir, 'plain.json');
+    await util.writeFileAtomic(file, 'x');
+    expect(fs.readFileSync(file, 'utf8')).to.equal('x');
+    expect(fs.readdirSync(dir)).to.deep.equal(['plain.json']);
   });
 });

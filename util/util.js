@@ -436,12 +436,30 @@ function findControlChar(obj, path = "") {
   return null;
 }
 
-// written to a temp file and renamed, so a reader never sees the file missing or half written
-async function writeFileAtomic(path, content) {
+// written to a temp file and renamed, so a reader never sees the file missing or half written. durable: on disk, the rename
+// included, before it returns
+async function writeFileAtomic(path, content, {mode, durable = false} = {}) {
   const fsp = require('fs').promises;
   const tmpPath = `${path}.tmp`;
-  await fsp.writeFile(tmpPath, content);
+  if (!durable) {
+    await fsp.writeFile(tmpPath, content, mode !== undefined ? {mode} : undefined);
+    await fsp.rename(tmpPath, path);
+    return;
+  }
+  const fh = await fsp.open(tmpPath, "w", mode);
+  try {
+    await fh.writeFile(content);
+    await fh.sync();
+  } finally {
+    await fh.close();
+  }
   await fsp.rename(tmpPath, path);
+  const dir = await fsp.open(path.substring(0, path.lastIndexOf("/")) || "/", "r");
+  try {
+    await dir.sync();
+  } finally {
+    await dir.close();
+  }
 }
 
 module.exports = {

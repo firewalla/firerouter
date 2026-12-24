@@ -158,15 +158,18 @@ class ConfigTransaction {
     return errors;
   }
 
-  // closes the transaction, records how it ended, and runs what waited for it
+  // closes the transaction, records how it ended, and runs what waited for it. The outcome replaces the transaction in the
+  // journal, so a power loss before redis saves the record still leaves it to be read at the next start
   async _finish(state, reason, errors = []) {
     this.close();
     const record = Object.assign(_.omit(this.record, ["deadline"]), {state, reason, endedAt: Date.now()});
     if (state !== STATE_COMMITTED)
       record.errors = errors;
-    await this._saveRecord(record);
-    await ncm.removeTransactionJournal().catch((err) => log.error("Failed to remove the config transaction journal", err.message));
+    await this._saveJournal({transID: record.transID, outcome: record}).catch((err) => {
+      log.error("Failed to save the outcome of the config transaction to its journal", err.message);
+    });
     this.journal = null;
+    await this._saveRecord(record);
     if (state !== STATE_COMMITTED) {
       // /active has shown the persisted config since it was applied, FireMain reads it again now that the outcome is known
       await pl.publishChangeApplied().then(() => pl.publishIfaceChangeApplied()).catch((err) => {
@@ -183,6 +186,7 @@ class ConfigTransaction {
   // errors of the apply, or of the LAN services that did not come back after it. Once applied, /active shows the persisted config
   async _applyAndCheck(config) {
     const errors = await ncm.tryApplyConfig(config, false, false).catch((err) => [err.message]);
+    this.lastApplyErrors = errors || [];
     this.close();
     if (!_.isEmpty(errors))
       return errors;
@@ -213,7 +217,8 @@ class ConfigTransaction {
   }
 
   // apply_current_config of the boot has applied the persisted config, or failed to, with these errors. The checked rollback runs
-  // before the boot hears the result, so a failure its retry repairs does not stop the boot. Returns the final errors
+  // before the boot hears the result, so a failure its retry repairs does not stop the boot. Returns the errors of the last apply:
+  // a service still down is in the record, and stops no boot whose network applied
   async bootApplied(config, errors, retry = true) {
     if (!this.bootRevert)
       return errors;
@@ -222,7 +227,9 @@ class ConfigTransaction {
       await this._finish(STATE_REVERT_FAILED, "reboot", errors);
       return errors;
     }
-    return this._revert(config, "reboot", {firstErrors: _.isEmpty(errors) ? await this._waitForServices() : errors});
+    this.lastApplyErrors = errors || [];
+    await this._revert(config, "reboot", {firstErrors: _.isEmpty(errors) ? await this._waitForServices() : errors});
+    return this.lastApplyErrors;
   }
 
   // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made, after preparing the
@@ -270,6 +277,12 @@ class ConfigTransaction {
   async recover(activeConfig) {
     const journal = await ncm.getTransactionJournal();
     const record = await ncm.getTransactionRecord();
+    if (journal && journal.outcome) {
+      // redis may have lost the record of the last transaction, the journal keeps it
+      if (!record || record.transID !== journal.outcome.transID || record.state === STATE_PENDING)
+        await this._saveRecord(journal.outcome);
+      return false;
+    }
     if (!journal) {
       // the journal is on disk before any apply begins, a pending record without one had changed nothing
       if (record && record.state === STATE_PENDING) {
@@ -286,17 +299,25 @@ class ConfigTransaction {
       await this.committed();
       return false;
     }
-    // the plugins take the state of the candidates, so the persisted config applied next also removes what only they have,
-    // files that outlive a reboot included
-    const candidate = this._union(journal.applied, journal.staged);
-    if (candidate)
-      await ncm.tryApplyConfig(candidate, true, false);
+    // the plugins take the state of a candidate, so the persisted config applied next also removes what only it has
     if (journal.bootId !== await this._bootId()) {
+      // after a reboot only files outlive the candidates, the boot's apply removes those of both
+      const candidate = this._union(journal.applied, journal.staged);
+      if (candidate)
+        await ncm.tryApplyConfig(candidate, true, false);
       log.info("Config change transaction is cut off by a reboot, it ends once the boot applies the persisted config");
       this.bootRevert = true;
       return true;
     }
     log.info("Reverting config change transaction left open by a restart of FireRouter, the network may still run its config");
+    if (journal.applied && journal.staged) {
+      // an extension cut off during its apply: what each candidate left live is removed the way that candidate set it up, the
+      // first one's by this unchecked apply, the second one's by the checked rollback after it
+      await ncm.tryApplyConfig(journal.applied, true, false);
+      await ncm.tryApplyConfig(activeConfig, false, false).catch((err) => log.error("Failed to remove the first candidate", err.message));
+    }
+    if (journal.staged || journal.applied)
+      await ncm.tryApplyConfig(journal.staged || journal.applied, true, false);
     // the new process does not know the rules the old one added, preparing the environment starts them afresh
     await this._revert(activeConfig, "restart", {prepare: true});
     this.revertedAtStart = true;

@@ -1311,22 +1311,7 @@ class NetworkConfigManager {
 
   // what restart recovery needs, on disk before a candidate is applied: redis saves to disk only seconds later
   async saveTransactionJournal(journal) {
-    const file = this._transactionJournalFile();
-    const tmp = `${file}.tmp`;
-    const fh = await fsp.open(tmp, "w", 0o600);
-    try {
-      await fh.writeFile(JSON.stringify(journal));
-      await fh.sync();
-    } finally {
-      await fh.close();
-    }
-    await fsp.rename(tmp, file);
-    const dir = await fsp.open(file.substring(0, file.lastIndexOf("/")), "r");
-    try {
-      await dir.sync();
-    } finally {
-      await dir.close();
-    }
+    await util.writeFileAtomic(this._transactionJournalFile(), JSON.stringify(journal), {mode: 0o600, durable: true});
   }
 
   async getTransactionJournal() {
@@ -1337,13 +1322,6 @@ class NetworkConfigManager {
         log.error("Failed to read the config transaction journal", err.message);
       return null;
     }
-  }
-
-  async removeTransactionJournal() {
-    await fsp.unlink(this._transactionJournalFile()).catch((err) => {
-      if (err.code !== "ENOENT")
-        throw err;
-    });
   }
 
   _scheduleRedisBackgroundSave() {

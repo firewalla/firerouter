@@ -348,10 +348,18 @@ router.post('/set',
           } else {
             log.info("New config is applied with no error");
             log.info("New ncid generated", newConfig.ncid);
-            if (transactionOp === T_OP_APPEND)
-              await txn.arm(transID, newConfig, timeout);
-            else
+            if (transactionOp === T_OP_APPEND) {
+              // a candidate left running without its timer is rolled back at once
+              const armError = await txn.arm(transID, newConfig, timeout).then(() => null, (err) => err);
+              if (armError) {
+                log.error("Failed to open config change transaction, rolling it back", armError.message);
+                await txn.applyFailed();
+                res.status(500).json({ errors: [`config change transaction could not be opened and is rolled back: ${armError.message}`] });
+                return;
+              }
+            } else {
               await ncm.saveConfig(newConfig, false);
+            }
             res.status(200).json({ errors: errors, ncid: newConfig.ncid });
           }
         }
