@@ -61,6 +61,12 @@ once ended `endedAt`, `reason` (`commit`, `revert`, `timeout`, `restart`, `reboo
 `apply_failed`) and the apply `errors`. A failed automatic rollback is retried once as a full
 re-apply before it is recorded as `revert_failed`.
 
+`GET /v1/config/services` tells whether the LAN services came back after a change: `ok`, `pending`
+(an apply or a DHCP, DNS or hostapd restart is still due) and, per service (`firerouter_dhcp`,
+`firerouter_dns`, each DNS instance as `firerouter_dns:<interface>`, each `firerouter_hostapd@*`
+unit), its systemd `state`, `activeSec` and `healthy`. A service is healthy once it has stayed up
+for 10 seconds, or is stopped where nothing needs it; `ok` is not pending and all healthy.
+
 ## Repository layout
 
 | Path | Contents |

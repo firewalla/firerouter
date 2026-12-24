@@ -41,6 +41,7 @@ const LOCK_NETWORK_CONFIG_NCID = "LOCK_NETWORK_CONFIG_NCID";
 const _ = require('lodash');
 const { exec } = require('child-process-promise');
 const txn = require('../../core/config_transaction.js');
+const serviceStatus = require('../../core/service_status.js');
 
 const T_OP_APPEND = "append";
 const T_OP_COMMIT = "commit";
@@ -384,6 +385,15 @@ router.get('/transaction', async (req, res, next) => {
       res.json(_.omit(record, ["bootId"]));
     else
       res.status(404).send('');
+  }).catch((err) => {
+    log.error(req.url, err.message);
+    res.status(500).json({errors: [err.message]});
+  });
+});
+
+router.get('/services', async (req, res, next) => {
+  await serviceStatus.getStatus().then((status) => {
+    res.json(status);
   }).catch((err) => {
     log.error(req.url, err.message);
     res.status(500).json({errors: [err.message]});

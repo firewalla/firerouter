@@ -680,6 +680,11 @@ class Platform {
     return false;
   }
 
+  // hostapd is restarted within the apply here, a platform that defers the restart says whether one is due
+  isHostapdRestartPending() {
+    return false;
+  }
+
   // whether installer-provisioned onboard-config.json drives the first network config
   isOnboardConfigSupported() {
     return false;

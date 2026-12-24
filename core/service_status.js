@@ -1,0 +1,108 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict';
+
+const { execFile } = require('child-process-promise');
+const fsp = require('fs').promises;
+const _ = require('lodash');
+const pl = require('../plugins/plugin_loader.js');
+const platformLoader = require('../platform/PlatformLoader.js');
+const { getRestarter } = require('../util/service_restarter.js');
+
+// one that fails on start is restarted by systemd or its launcher within seconds, so this long up means it started
+const STABLE_SEC = 10;
+const CLK_TCK = 100; // USER_HZ, the unit of a process start time in /proc/<pid>/stat
+
+// whether the LAN services FireRouter runs (DHCP, DNS, hostapd) are up after a config change
+class ServiceStatus {
+  async _uptime() {
+    return parseFloat((await fsp.readFile("/proc/uptime", {encoding: "utf8"})).split(" ")[0]);
+  }
+
+  // seconds after boot the process started, null if it is gone
+  async _processStartSec(pid) {
+    const stat = await fsp.readFile(`/proc/${pid}/stat`, {encoding: "utf8"}).catch(() => null);
+    if (!stat)
+      return null;
+    // the command name in parentheses may hold spaces, the fields after it start with the 3rd, the start time is the 22nd
+    const fields = stat.substring(stat.lastIndexOf(")") + 2).split(" ");
+    return Number(fields[19]) / CLK_TCK;
+  }
+
+  async _hostapdUnits() {
+    const {stdout} = await execFile("systemctl", ["list-units", "--all", "--plain", "--no-legend", "--no-pager", "firerouter_hostapd@*"]);
+    return _.uniq(stdout.split("\n").map(line => (line.match(/(firerouter_hostapd@\S+)\.service/) || [])[1]).filter(Boolean));
+  }
+
+  // {state, activeSec} of each unit, activeSec only while it is active
+  async _unitStates(units, now) {
+    const {stdout} = await execFile("systemctl", ["show", "-p", "Id,ActiveState,ActiveEnterTimestampMonotonic", ...units.map(u => `${u}.service`)]);
+    const states = {};
+    for (const block of stdout.split("\n\n")) {
+      const props = {};
+      for (const line of block.split("\n")) {
+        const i = line.indexOf("=");
+        if (i > 0)
+          props[line.substring(0, i)] = line.substring(i + 1);
+      }
+      if (!props.Id)
+        continue;
+      const state = {state: props.ActiveState};
+      if (props.ActiveState === "active")
+        state.activeSec = Math.max(0, Math.floor(now - Number(props.ActiveEnterTimestampMonotonic) / 1000000));
+      states[props.Id.replace(/\.service$/, "")] = state;
+    }
+    return states;
+  }
+
+  _entry(name, state, required) {
+    const healthy = state.state === "active" ? state.activeSec >= STABLE_SEC : state.state === "inactive" && !required;
+    return Object.assign({name}, state, {healthy});
+  }
+
+  // ok: no apply or service restart is pending and every service has stayed up, or is stopped where nothing needs it
+  async getStatus() {
+    const now = await this._uptime();
+    // the launcher unit stays active while one of its dnsmasq instances fails, so each instance is checked by its process
+    const dnsProcesses = [];
+    for (const instance of Object.values(pl.getPluginInstances("dns") || {})) {
+      const proc = await instance.getServiceProcess();
+      if (proc)
+        dnsProcesses.push(Object.assign({name: `firerouter_dns:${instance.name}`}, proc));
+    }
+    const dhcpRequired = !_.isEmpty(pl.getPluginInstances("dhcp")) || !_.isEmpty(pl.getPluginInstances("dhcp6"));
+    const hostapdUnits = await this._hostapdUnits();
+    const units = await this._unitStates(["firerouter_dhcp", "firerouter_dns", ...hostapdUnits], now);
+
+    const services = [
+      this._entry("firerouter_dhcp", units.firerouter_dhcp, dhcpRequired),
+      this._entry("firerouter_dns", units.firerouter_dns, dnsProcesses.length > 0)
+    ];
+    for (const proc of dnsProcesses) {
+      const startSec = proc.pid ? await this._processStartSec(proc.pid) : null;
+      services.push(this._entry(proc.name, startSec !== null ? {state: "active", activeSec: Math.max(0, Math.floor(now - startSec))} : {state: "inactive"}, true));
+    }
+    // a stopped hostapd is a radio or band with nothing to serve
+    for (const unit of hostapdUnits)
+      services.push(this._entry(unit, units[unit], false));
+
+    const pending = pl.isApplyInProgress() || pl.isReapplyPending() || getRestarter("firerouter_dhcp").isPending()
+      || getRestarter("firerouter_dns").isPending() || platformLoader.getPlatform().isHostapdRestartPending();
+    return {ok: !pending && services.every(s => s.healthy), pending, services};
+  }
+}
+
+module.exports = new ServiceStatus();

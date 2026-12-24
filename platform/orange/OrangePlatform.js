@@ -71,6 +71,7 @@ let errCounter = 0;
 const maxErrCounter = 100; // do not try to set mac address again if too many errors.
 
 const hostapdRestartTasks = {};
+let hostapdRestartsRunning = 0;
 
 // the first join of a new uplink is held to its 5G BSS this long, then any of its BSSes may be joined
 const UPLINK_PIN_TIMEOUT = 15000;
@@ -768,6 +769,7 @@ class OrangePlatform extends Platform {
       delete this.hostapdKeepRunning[band];
     const task = setTimeout(() => {
       const pl = require('../../plugins/plugin_loader.js');
+      hostapdRestartsRunning++;
       // under the apply lock, as a reapply flushes and applies the band's hostapd instances one by one and a config merged in
       // between is empty or lacks the primary interface
       pl.acquireApplyLock(async () => {
@@ -834,9 +836,13 @@ class OrangePlatform extends Platform {
           await this.skipCACWithinSTAChannel(primary.substring("interface=".length)).catch((err) => {
             log.error(`Failed to check CAC on band ${band}`, err.message);
           });
-      });
+      }).finally(() => hostapdRestartsRunning--);
     }, 2000);
     hostapdRestartTasks[band] = task;
+  }
+
+  isHostapdRestartPending() {
+    return Object.keys(hostapdRestartTasks).length > 0 || hostapdRestartsRunning > 0;
   }
 
   // whether the AP can start on the chandef without a CAC

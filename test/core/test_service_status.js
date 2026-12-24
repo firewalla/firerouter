@@ -1,0 +1,216 @@
+/*    Copyright 2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict'
+
+const chai = require('chai');
+const expect = chai.expect;
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const stub = require('../plugins/stub_exec.js');
+const serviceStatus = stub.load(require.resolve('../../core/service_status.js'));
+const pl = require('../../plugins/plugin_loader.js');
+const platformLoader = require('../../platform/PlatformLoader.js');
+const { getRestarter } = require('../../util/service_restarter.js');
+
+describe('Test LAN service status', function() {
+  const NOW = 1000;
+  const originals = {};
+  let instances, procStarts, hostapdPending, applyInProgress, reapplyPending;
+
+  // systemctl show output for units given as [name, ActiveState, seconds active]
+  const show = (units) => units.map(([name, state, up]) =>
+    `Id=${name}.service\nActiveState=${state}\nActiveEnterTimestampMonotonic=${state === "active" ? (NOW - up) * 1000000 : 0}\n`).join("\n");
+
+  const dnsInstance = (name, proc) => ({ name, getServiceProcess: async () => proc });
+
+  beforeEach(() => {
+    stub.reset();
+    for (const m of ['getPluginInstances', 'isApplyInProgress', 'isReapplyPending'])
+      originals[m] = pl[m];
+    originals.getPlatform = platformLoader.getPlatform;
+    originals.uptime = serviceStatus._uptime;
+    originals.processStartSec = serviceStatus._processStartSec;
+    instances = { dhcp: { br0: {} }, dhcp6: {}, dns: {} };
+    procStarts = {};
+    hostapdPending = false;
+    applyInProgress = false;
+    reapplyPending = false;
+    pl.getPluginInstances = (category) => instances[category];
+    pl.isApplyInProgress = () => applyInProgress;
+    pl.isReapplyPending = () => reapplyPending;
+    platformLoader.getPlatform = () => ({ isHostapdRestartPending: () => hostapdPending });
+    serviceStatus._uptime = async () => NOW;
+    serviceStatus._processStartSec = async (pid) => procStarts[pid] === undefined ? null : procStarts[pid];
+    stub.outputFor("systemctl list-units", "");
+  });
+
+  afterEach(() => {
+    for (const m of ['getPluginInstances', 'isApplyInProgress', 'isReapplyPending'])
+      pl[m] = originals[m];
+    platformLoader.getPlatform = originals.getPlatform;
+    serviceStatus._uptime = originals.uptime;
+    serviceStatus._processStartSec = originals.processStartSec;
+    for (const unit of ["firerouter_dhcp", "firerouter_dns"])
+      getRestarter(unit).task = getRestarter(unit).running = null;
+    stub.reset();
+  });
+
+  const byName = (status) => Object.fromEntries(status.services.map(s => [s.name, s]));
+
+  it('should be ok when every service has stayed up and nothing is pending', async () => {
+    instances.dns = { br0: dnsInstance("br0", { pid: "4242" }), default: dnsInstance("default", null) };
+    procStarts["4242"] = NOW - 50;
+    stub.outputFor("systemctl list-units", "firerouter_hostapd@wlan0.service loaded active running FireRouter Wireless AP Daemon on wlan0\n");
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "active", 60], ["firerouter_hostapd@wlan0", "active", 30]]));
+    const status = await serviceStatus.getStatus();
+    expect(status).to.deep.equal({
+      ok: true, pending: false, services: [
+        { name: "firerouter_dhcp", state: "active", activeSec: 100, healthy: true },
+        { name: "firerouter_dns", state: "active", activeSec: 60, healthy: true },
+        { name: "firerouter_dns:br0", state: "active", activeSec: 50, healthy: true },
+        { name: "firerouter_hostapd@wlan0", state: "active", activeSec: 30, healthy: true }
+      ]
+    });
+    expect(stub.matching("systemctl show")).to.deep.equal([
+      "systemctl show -p Id,ActiveState,ActiveEnterTimestampMonotonic firerouter_dhcp.service firerouter_dns.service firerouter_hostapd@wlan0.service"
+    ]);
+  });
+
+  it('should not be ok while DHCP has failed', async () => {
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "failed"], ["firerouter_dns", "inactive"]]));
+    const status = await serviceStatus.getStatus();
+    expect(status.ok).to.equal(false);
+    expect(byName(status).firerouter_dhcp).to.deep.equal({ name: "firerouter_dhcp", state: "failed", healthy: false });
+    expect(byName(status).firerouter_dns.healthy).to.equal(true, 'no dns instance needs it');
+  });
+
+  it('should need DHCP only when the config has a dhcp or dhcp6 entry', async () => {
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "inactive"], ["firerouter_dns", "inactive"]]));
+    expect((await serviceStatus.getStatus()).ok).to.equal(false);
+    instances.dhcp = {};
+    expect((await serviceStatus.getStatus()).ok).to.equal(true);
+    instances.dhcp6 = { br0: {} };
+    expect((await serviceStatus.getStatus()).ok).to.equal(false);
+  });
+
+  it('should not take a service that has just started as up', async () => {
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 3], ["firerouter_dns", "inactive"]]));
+    const status = await serviceStatus.getStatus();
+    expect(status.ok).to.equal(false);
+    expect(byName(status).firerouter_dhcp).to.include({ activeSec: 3, healthy: false });
+  });
+
+  it('should check each dns instance by its process, the launcher unit stays active', async () => {
+    instances.dns = { br0: dnsInstance("br0", { pid: null }), "br0.10": dnsInstance("br0.10", { pid: "77" }) };
+    procStarts["77"] = NOW - 2;
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "active", 100]]));
+    const status = await serviceStatus.getStatus();
+    expect(status.ok).to.equal(false);
+    expect(byName(status)["firerouter_dns:br0"]).to.deep.equal({ name: "firerouter_dns:br0", state: "inactive", healthy: false });
+    expect(byName(status)["firerouter_dns:br0.10"]).to.include({ state: "active", activeSec: 2, healthy: false });
+  });
+
+  it('should take a stopped hostapd as a radio with nothing to serve, and a restarting one as down', async () => {
+    stub.outputFor("systemctl list-units", "firerouter_hostapd@wlan0.service loaded inactive dead x\n● firerouter_hostapd@wlan1.service loaded activating auto-restart y\n");
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"],
+      ["firerouter_hostapd@wlan0", "inactive"], ["firerouter_hostapd@wlan1", "activating"]]));
+    const status = await serviceStatus.getStatus();
+    expect(byName(status)["firerouter_hostapd@wlan0"].healthy).to.equal(true);
+    expect(byName(status)["firerouter_hostapd@wlan1"]).to.deep.equal({ name: "firerouter_hostapd@wlan1", state: "activating", healthy: false });
+    expect(status.ok).to.equal(false);
+  });
+
+  for (const [what, set] of [
+    ["an apply is running", () => { applyInProgress = true; }],
+    ["a reapply is queued", () => { reapplyPending = true; }],
+    ["a DHCP restart is scheduled", () => { getRestarter("firerouter_dhcp").task = {}; }],
+    ["a DNS restart is running", () => { getRestarter("firerouter_dns").running = Promise.resolve(); }],
+    ["a hostapd restart is due", () => { hostapdPending = true; }]
+  ]) {
+    it(`should be pending while ${what}`, async () => {
+      stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"]]));
+      expect((await serviceStatus.getStatus()).ok).to.equal(true);
+      set();
+      const status = await serviceStatus.getStatus();
+      expect(status.pending).to.equal(true);
+      expect(status.ok).to.equal(false);
+      expect(status.services.every(s => s.healthy)).to.equal(true);
+    });
+  }
+
+  it('should read the start time of a process whose name holds spaces and parentheses', async () => {
+    const statFile = path.join(os.tmpdir(), `firerouter_test_stat_${process.pid}`);
+    const fields = ["S", ...Array.from({ length: 18 }, (_, i) => String(i)), "123456", "0"];
+    fs.writeFileSync(statFile, `4242 (dns (a) b) ${fields.join(" ")}\n`);
+    const origReadFile = fs.promises.readFile;
+    fs.promises.readFile = (file, options) => origReadFile(file === "/proc/4242/stat" ? statFile : file, options);
+    try {
+      expect(await originals.processStartSec.call(serviceStatus, "4242")).to.equal(1234.56);
+      expect(await originals.processStartSec.call(serviceStatus, "999999999")).to.equal(null);
+    } finally {
+      fs.promises.readFile = origReadFile;
+      fs.unlinkSync(statFile);
+    }
+  });
+});
+
+describe('Test service restarter', function() {
+  const originalSetTimeout = global.setTimeout;
+  const restarterPath = require.resolve('../../util/service_restarter.js');
+  const cached = require.cache[restarterPath];
+  let callbacks;
+
+  beforeEach(() => {
+    stub.reset();
+    callbacks = [];
+    global.setTimeout = (fn, ms) => { callbacks.push({ fn, ms }); return { fake: true }; };
+  });
+
+  afterEach(() => {
+    global.setTimeout = originalSetTimeout;
+    // the plugins keep the restarters of the module loaded first
+    require.cache[restarterPath] = cached;
+    stub.reset();
+  });
+
+  it('should restart once for a burst of requests and stay pending until the restart is done', async () => {
+    const { getRestarter: getFresh } = stub.load(restarterPath);
+    const restarter = getFresh("firerouter_test");
+    expect(restarter.isPending()).to.equal(false);
+    restarter.schedule();
+    restarter.schedule();
+    expect(callbacks.map(c => c.ms)).to.deep.equal([5000]);
+    expect(restarter.isPending()).to.equal(true);
+    callbacks[0].fn();
+    expect(stub.calls).to.deep.equal(["sudo systemctl stop firerouter_test; sudo systemctl start firerouter_test"]);
+    expect(restarter.isPending()).to.equal(true, 'the restart is still running');
+    await restarter.running;
+    expect(restarter.isPending()).to.equal(false);
+  });
+
+  it('should not stay pending after a failed restart', async () => {
+    const { getRestarter: getFresh } = stub.load(restarterPath);
+    const restarter = getFresh("firerouter_test");
+    stub.failOn("firerouter_test");
+    restarter.schedule();
+    callbacks[0].fn();
+    await restarter.running;
+    expect(restarter.isPending()).to.equal(false);
+  });
+});

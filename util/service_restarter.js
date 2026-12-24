@@ -25,17 +25,27 @@ class ServiceRestarter {
   constructor(unit) {
     this.unit = unit;
     this.task = null;
+    this.running = null;
   }
 
   schedule() {
     if (this.task)
       return;
     this.task = setTimeout(() => {
-      exec(`sudo systemctl stop ${this.unit}; sudo systemctl start ${this.unit}`).catch((err) => {
+      const running = exec(`sudo systemctl stop ${this.unit}; sudo systemctl start ${this.unit}`).catch((err) => {
         log.warn(`Failed to restart ${this.unit}`, err.message);
+      }).finally(() => {
+        if (this.running === running)
+          this.running = null;
       });
+      this.running = running;
       this.task = null;
     }, RESTART_DELAY);
+  }
+
+  // a restart is scheduled or still running
+  isPending() {
+    return Boolean(this.task || this.running);
   }
 }
 

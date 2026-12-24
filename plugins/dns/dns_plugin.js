@@ -364,6 +364,12 @@ class DNSPlugin extends Plugin {
     return cmdline && cmdline.includes(this._getConfFilePath()) ? pid : null;
   }
 
+  // the dnsmasq of this instance: null if it has no conf to run, else its pid, null while none runs
+  async getServiceProcess() {
+    const confExists = await fs.accessAsync(this._getConfFilePath(), fs.constants.F_OK).then(() => true).catch(() => false);
+    return confExists ? {pid: await this._getInstancePid()} : null;
+  }
+
   // the launcher starts a stopped instance again with its current conf, an instance it does not run needs a restart of all
   async _restartInstance() {
     const pid = await this._getInstancePid();

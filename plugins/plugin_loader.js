@@ -587,6 +587,7 @@ module.exports = {
   scheduleReapply: scheduleReapply,
   scheduleRestartRsyslog: scheduleRestartRsyslog,
   isApplyInProgress: isApplyInProgress,
+  isReapplyPending: isReapplyPending,
   getLastAppliedTimestamp: getLastAppliedTimestamp,
   publishChangeApplied: publishChangeApplied,
   publishIfaceChangeApplied: publishIfaceChangeApplied,
