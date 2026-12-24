@@ -139,6 +139,32 @@ describe('Test network config validation', function(){
       const errors = await ncm.validateConfig(config);
       expect(errors).to.not.be.empty;
     });
+
+    it('should accept normal vlan, bond and pppoe lower interfaces', async()=> {
+      const config = baseConfig();
+      config.interface.vlan = { "eth0.100": { intf: "eth0", vid: 100, enabled: true } };
+      config.interface.bond = { "bond0": { intf: ["eth1", "eth2"], enabled: true } };
+      config.interface.pppoe = { "ppp0": { intf: "eth0", username: "u", password: "p", enabled: true } };
+      const errors = await ncm.validateConfig(config);
+      expect(errors).to.be.empty;
+    });
+
+    it('should reject a non-string or injected lower interface on vlan, bond and pppoe', async()=> {
+      const cases = [
+        ["vlan", "eth0.100", { intf: "eth0;id", vid: 100, enabled: true }, "eth0;id"],
+        ["pppoe", "ppp0", { intf: "eth0;id", username: "u", password: "p", enabled: true }, "eth0;id"],
+        ["bond", "bond0", { intf: ["eth1", "eth0;id"], enabled: true }, "eth0;id"],
+        // an array member was coerced to a string by test() before, so ['eth2'] passed as "eth2"
+        ["bond", "bond0", { intf: ["eth1", ["eth2"]], enabled: true }, "eth2"],
+        ["bond", "bond0", { intf: ["eth1", 2], enabled: true }, "2"],
+      ];
+      for (const [type, name, iface, shown] of cases) {
+        const config = baseConfig();
+        config.interface[type] = { [name]: iface };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `${type} ${JSON.stringify(iface.intf)}`).to.eql([`intf of ${name} is not valid ${shown}`]);
+      }
+    });
   });
 
   describe('meta.uuid', function(){
@@ -343,6 +369,89 @@ describe('Test network config validation', function(){
       const errors = await ncm.validateConfig(config);
       expect(errors).to.not.be.empty;
     });
+
+    it('should accept a null or absent egress interface as before', async()=> {
+      for (const out of [null, undefined]) {
+        const config = baseConfig();
+        config.nat = { "x": Object.assign({ srcSubnets: ["10.0.0.0/8"] }, out === undefined ? {} : { out }) };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `out ${JSON.stringify(out)}`).to.be.empty;
+      }
+    });
+
+    it('should reject a non-string or injected egress interface', async()=> {
+      for (const out of [["eth0"], "eth0;id", 1]) {
+        const config = baseConfig();
+        config.nat = { "x": { out, srcSubnets: ["10.0.0.0/8"] } };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, `out ${JSON.stringify(out)}`).to.eql([`out of nat x is not valid ${out}`]);
+      }
+    });
+  });
+
+  describe('wan references', function(){
+    // bindIntf and the routing viaIntf keys name a WAN that ends up in an ip rule table name
+    const WG = { listenPort: 51820, privateKey: "k", ipv4: "10.11.12.1/24", enabled: true };
+    const withBind = (type, name, bindIntf) => {
+      const config = baseConfig();
+      config.interface[type] = { [name]: Object.assign(clone(WG), bindIntf === undefined ? {} : { bindIntf }) };
+      return config;
+    };
+
+    it('should accept a real WAN, an empty or an absent bindIntf', async()=> {
+      for (const bindIntf of ["eth0", "", null, undefined]) {
+        const errors = await ncm.validateConfig(withBind("wireguard", "wg0", bindIntf));
+        expect(errors, `bindIntf ${JSON.stringify(bindIntf)}`).to.be.empty;
+      }
+    });
+
+    it('should reject an injected bindIntf on wireguard and amneziawg', async()=> {
+      for (const [type, name] of [["wireguard", "wg0"], ["amneziawg", "awg0"]]) {
+        for (const bindIntf of [...INJECTION_NAMES, "x;touch /tmp/pwn;#", ["eth0;id"], 1]) {
+          const errors = await ncm.validateConfig(withBind(type, name, bindIntf));
+          expect(errors, `${type} bindIntf ${JSON.stringify(bindIntf)}`).to.eql([`bindIntf of ${name} is not valid ${bindIntf}`]);
+        }
+      }
+    });
+
+    it('should accept real WANs in every viaIntf shape, and an empty viaIntf2', async()=> {
+      const config = baseConfig();
+      config.routing = {
+        global: { default: { viaIntf: "eth0", viaIntf2: "", viaIntfs: ["eth0", "eth1"], backup: { viaIntfs: ["eth2"] },
+          nextHops: [{ viaIntf: "eth0", weight: 50 }, { viaIntf: "eth1", weight: 50 }] } },
+        "br0": { default: { viaIntf: "eth1" } },
+      };
+      const errors = await ncm.validateConfig(config);
+      expect(errors).to.be.empty;
+    });
+
+    it('should reject an injected WAN in any viaIntf shape', async()=> {
+      const PAYLOAD = "x;touch /tmp/pwn;#";
+      const shapes = [
+        { viaIntf: PAYLOAD },
+        { viaIntf: "eth0", viaIntf2: PAYLOAD },
+        { viaIntfs: ["eth0", PAYLOAD] },
+        { viaIntf: "eth0", backup: { viaIntfs: [PAYLOAD] } },
+        { nextHops: [{ viaIntf: "eth0" }, { viaIntf: PAYLOAD }] },
+        { viaIntf: ["eth0;id"] },
+      ];
+      for (const settings of shapes) {
+        const config = baseConfig();
+        config.routing = { global: { default: settings } };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, JSON.stringify(settings)).to.have.length(1);
+        expect(errors[0]).to.match(/^viaIntf of routing global is not valid /);
+      }
+    });
+
+    it('should accept the shipped configs with a bindIntf added', async()=> {
+      for (const file of ['../../network/default_setup.json', '../../network/default_4ports.json']) {
+        const config = clone(require(file));
+        config.interface.wireguard = { wg0: Object.assign(clone(WG), { bindIntf: "eth0" }) };
+        const errors = await ncm.validateConfig(config);
+        expect(errors, file).to.be.empty;
+      }
+    });
   });
 
   describe('dhcp range', function(){
@@ -421,6 +530,11 @@ describe('Test network config validation', function(){
       const config = relayConfig({ servers: ["10.30.0.5", "10.20.0.5"] });
       config.interface.bridge.br1 = { ipv4: "10.20.0.1/24", enabled: true, intf: [] };
       expect(await ncm.validateConfig(config)).to.be.empty;
+    });
+
+    // dhcp_plugin keeps it out of the relay, the saved config still holds it
+    it('should accept a server on the relayed network itself', async()=> {
+      expect(await ncm.validateConfig(relayConfig({ servers: ["10.10.0.5"] }))).to.be.empty;
     });
 
     it('should accept the same address written once with a prefix length and once as ipv4s', async()=> {

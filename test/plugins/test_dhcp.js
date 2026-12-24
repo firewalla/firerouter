@@ -182,6 +182,32 @@ describe('Test dhcp plugin apply', function(){
       expect(await read()).to.equal("dhcp-relay=192.168.10.1,10.20.0.5");
     });
 
+    it('should not relay to a server on the network itself', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1", relayConfig(["192.168.10.2", "10.20.0.5"])).apply();
+      expect(await read()).to.equal("dhcp-relay=192.168.10.1,10.20.0.5");
+    });
+
+    it('should write an empty file and restart when every server is on the network', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1", relayConfig(["192.168.10.2", "192.168.10.3"])).apply();
+      expect(await read()).to.equal("");
+      expect(restarts).to.equal(1);
+    });
+
+    it('should decide which servers are on the network from its current prefix', async() => {
+      let addresses = ["192.168.10.1/24"];
+      ifaces.br1 = stub.fakeInterface({getIPv4Addresses: async () => addresses});
+      const servers = ["192.168.11.5"];
+      const plugin = build("br1", relayConfig(servers));
+      await plugin.apply();
+      expect(await read()).to.equal("dhcp-relay=192.168.10.1,192.168.11.5");
+      addresses = ["192.168.10.1/23"];
+      await plugin.apply();
+      expect(await read()).to.equal("");
+      expect(servers).to.deep.equal(["192.168.11.5"]);
+    });
+
     it('should subscribe to the interface in relay mode too', async() => {
       ifaces.br1 = withAddress(["192.168.10.1/24"]);
       const plugin = build("br1", relayConfig(["10.20.0.5"]));
@@ -281,6 +307,21 @@ describe('Test dhcp plugin apply', function(){
       expect(added().length).to.equal(2);
       expect(added()[0]).to.contain("-s 10.20.0.5 -d 192.168.10.1 ");
       expect(added()[1]).to.contain("-s 10.20.0.6 -d 192.168.10.1 ");
+    });
+
+    it('should allow replies only from the servers outside the network', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      await build("br1", relayConfig(["192.168.10.2", "10.20.0.5"])).apply();
+      expect(added().length).to.equal(1);
+      expect(added()[0]).to.contain("-s 10.20.0.5 -d 192.168.10.1 ");
+    });
+
+    it('should delete the old rules and add none when every server is on the network', async() => {
+      ifaces.br1 = withAddress(["192.168.10.1/24"]);
+      chain([listed("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      await build("br1", relayConfig(["192.168.10.2"])).apply();
+      expect(removed()).to.deep.equal([deletion("10.20.0.5", "192.168.10.1", "dhcp-relay-br1")]);
+      expect(added().length).to.equal(0);
     });
 
     it('should add no rule for a local network', async() => {

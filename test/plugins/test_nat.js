@@ -24,7 +24,7 @@ const NatPlugin = stub.load(require.resolve('../../plugins/nat/nat_plugin.js'));
 describe('Test nat plugin', function(){
   this.timeout(30000);
 
-  beforeEach(() => stub.reset());
+  beforeEach(() => { stub.reset(); NatPlugin.subnetsState = {}; });
 
   describe('srcSubnets', function(){
     // each subnet goes into an SNAT rule, and wrapIptables hands that rule to a nested bash -c,
@@ -37,10 +37,46 @@ describe('Test nat plugin', function(){
       expect(stub.calls[0]).to.contain("-s 10.0.0.0/8");
     });
 
+    // ip-address takes anything after '%' as an IPv6 zone id
+    it('should skip an IPv6 subnet with a zone id', async()=> {
+      const plugin = stub.build(NatPlugin, "x", {out: "eth0"});
+      await plugin._updateSNATRules(["2001:db8::/64%$(touch /tmp/pwn)"], "eth0", "add", 6);
+      expect(stub.calls.length).to.be.equal(0);
+    });
+
     it('should build a rule for every valid subnet', async()=> {
       const plugin = stub.build(NatPlugin, "x", {out: "eth0"});
       await plugin._updateSNATRules(["10.0.0.0/8", "192.168.0.0/16"], "eth0", "add");
       expect(stub.calls.length).to.be.equal(2);
+    });
+
+    // the global srcSubnets list is not tied to an interface, so the family comes from each prefix
+    it('should install and remove each subnet with the iptables binary of its family', async()=> {
+      const plugin = stub.build(NatPlugin, "x", {out: "eth0", srcSubnets: ["10.0.0.0/8", "2001:db8::/64"]});
+      await plugin.apply();
+      expect(stub.calls.length).to.be.equal(2);
+      expect(stub.matching("sudo iptables -w -t nat -A FR_SNAT -s 10.0.0.0/8 -o eth0").length).to.be.equal(1);
+      expect(stub.matching("sudo ip6tables -w -t nat -A FR_SNAT -s 2001:db8::/64 -o eth0").length).to.be.equal(1);
+
+      stub.reset();
+      plugin.networkConfig = {out: "eth0", srcSubnets: ["10.0.0.0/8"]};
+      await plugin.apply();
+      expect(stub.calls.length).to.be.equal(1);
+      expect(stub.matching("sudo ip6tables -w -t nat -D FR_SNAT -s 2001:db8::/64 -o eth0").length).to.be.equal(1);
+
+      stub.reset();
+      await plugin.flush();
+      expect(stub.calls.length).to.be.equal(1);
+      expect(stub.matching("sudo iptables -w -t nat -D FR_SNAT -s 10.0.0.0/8 -o eth0").length).to.be.equal(1);
+    });
+
+    it('should remove an IPv6 subnet with ip6tables on flush', async()=> {
+      const plugin = stub.build(NatPlugin, "x", {out: "eth0", srcSubnets: ["2001:db8::/64"]});
+      await plugin.apply();
+      stub.reset();
+      await plugin.flush();
+      expect(stub.calls.length).to.be.equal(1);
+      expect(stub.matching("sudo ip6tables -w -t nat -D FR_SNAT -s 2001:db8::/64 -o eth0").length).to.be.equal(1);
     });
   });
 });

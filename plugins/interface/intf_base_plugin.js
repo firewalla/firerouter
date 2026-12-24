@@ -61,6 +61,8 @@ const CONNTRACK_MONITOR_SEC_AFTER_SUCCESS = 8;
 const CONNTRACK_MONITOR_SEC_AFTER_FAILURE = 10;
 // seconds, matches the timeout osi_exception_set is created with in prepare_network_env.sh
 const OSI_EXCEPTION_TIMEOUT = 600;
+// the expected captive check page is under 100 bytes, the rest leaves room for a portal's redirect page
+const HTTP_CHECK_MAX_OUTPUT = 64 * 1024;
 // firemain creates it on start, /dev/shm is empty after a reboot
 const FIREMAIN_TOUCH_FILE = "/dev/shm/main.touch";
 // dhclient syntax of the dhcpOptions keys the app and MSP write, any other key is sent as text
@@ -1245,8 +1247,9 @@ class InterfaceBasePlugin extends Plugin {
         dnsservers = await this.getOrigDNSNameservers();
       }
 
-      if (this.networkConfig.dns6Servers && this.networkConfig.dns6Servers.some(s => new Address6(s).isValid())) {
-        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(s => new Address6(s).isValid()));
+      // a zone id would ride along into the DNS route commands, only an interface name is let through
+      if (this.networkConfig.dns6Servers && this.networkConfig.dns6Servers.some(s => util.isValidIPCidr(s, 6, true))) {
+        dnsservers = dnsservers.concat(this.networkConfig.dns6Servers.filter(s => util.isValidIPCidr(s, 6, true)));
       } else {
         dnsservers = dnsservers.concat(await this.getOrigDNS6Nameservers());
       }
@@ -1846,27 +1849,32 @@ class InterfaceBasePlugin extends Plugin {
     }
 
     const expectedCode = (extraConf && extraConf.expectedCode) || defaultExpectedCode;
-    let contentFile = "/dev/null";
-    if (expectedContent) {
-      contentFile = `/dev/shm/${uuid.v4()}`;
-    }
+    // the body, when checked, comes back on stdout ahead of the write-out line. The upstream network
+    // decides its size, so maxBuffer kills curl past the cap, --max-filesize misses unsized bodies on old curl
+    let oversized = false;
     // testURL is caller supplied, pass argv so its path and query cannot reach a shell
     const output = await execFile("curl", ["-ksq", "-m3",
       "--resolve", `${hostname}:${port}:${dnsResult}`, "--interface", this.name,
-      "-o", contentFile, "-w", "%{http_code},%{redirect_url}", testURL]
-    ).then(output => output.stdout.trim()).catch((err) => {
+      "-o", expectedContent ? "-" : "/dev/null", "-w", "\n%{http_code},%{redirect_url}", testURL],
+      { maxBuffer: HTTP_CHECK_MAX_OUTPUT }
+    ).then(output => output.stdout).catch((err) => {
+      if (expectedContent && err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+        this.log.warn(`${testURL} on ${this.name} sent more than ${HTTP_CHECK_MAX_OUTPUT} bytes`);
+        oversized = true;
+        return "";
+      }
       this.log.error(`Failed to check http status on ${this.name} from ${testURL}`, err.message);
       return null;
     });
 
     delete this.isHttpTesting[defaultTestURL];
 
-    if (!output) {
-      if (contentFile !== "/dev/null")
-        await fs.unlinkAsync(contentFile).catch((err) => {});
+    if (output === null)
       return null;
-    }
-    const [statusCode, redirectURL] = output.split(',', 2);
+    const sep = output.lastIndexOf("\n");
+    const [statusCode, redirectURL] = output.slice(sep + 1).trim().split(',', 2);
+    if (!statusCode && !oversized)
+      return null;
 
     const result = {
       testURL,
@@ -1876,14 +1884,12 @@ class InterfaceBasePlugin extends Plugin {
       ts: Math.floor(new Date() / 1000)
     };
 
-    if (expectedContent && contentFile !== "/dev/null") {
-      const content = await fs.readFileAsync(contentFile, { encoding: "utf8"}).catch((err) => null);
-      result.contentMismatch = (content !== expectedContent);
+    if (expectedContent) {
+      result.contentMismatch = oversized || output.slice(0, Math.max(sep, 0)) !== expectedContent;
       if (result.contentMismatch && !result.redirectURL) { // HTTP request is redirected without using HTTP redirect, maybe from IP layer redirection
         result.statusCode = 302;
         result.redirectURL = testURL;
       }
-      await fs.unlinkAsync(contentFile).catch((err) => {});
     }
 
     if(this._wanStatus) {
