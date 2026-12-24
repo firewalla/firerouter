@@ -130,7 +130,7 @@ class ConfigTransaction {
         throw new Error(`the saved config could not be made durable before the transaction, nothing is applied: ${err.message}`);
       });
     }
-    await this._saveJournal({transID, seq, bootId, target, applied, staged: config});
+    await this._saveJournal({transID, seq, since, bootId, target, applied, staged: config});
     await this._saveRecord({transID, seq, state: STATE_PENDING, since, deadline: now + timeout, bootId});
   }
 
@@ -241,14 +241,16 @@ class ConfigTransaction {
 
   // errors of the apply, or of the LAN services or bridge ports that did not come back after it. Once applied, /active shows the
   // persisted config
-  async _applyAndCheck(config) {
-    const errors = await ncm.tryApplyConfig(config, false, false).catch((err) => [err.message]);
+  async _applyAndCheck(config, rebuild = false) {
+    const errors = await ncm.tryApplyConfig(config, false, false, rebuild).catch((err) => [err.message]);
     this.lastApplyErrors = errors || [];
     this.close();
-    if (!_.isEmpty(errors))
-      return errors;
-    const serviceErrors = await this._waitForServices();
-    return serviceErrors.concat(await this._checkBridges(config));
+    return _.isEmpty(errors) ? this._verify(config) : errors;
+  }
+
+  // after an apply without errors: the LAN services are up and every bridge has its members
+  async _verify(config) {
+    return (await this._waitForServices()).concat(await this._checkBridges(config));
   }
 
   // the bridge an interface is in: null if none, undefined if the interface is absent
@@ -258,11 +260,12 @@ class ConfigTransaction {
     return util.getBridgeMaster(intf);
   }
 
-  // the bridge plugin only logs a member it failed to attach, so a present member outside its bridge is looked for here; an AP
-  // interface is left to hostapd, which attaches it itself
+  // the bridge plugin only logs a member it failed to attach, so a present member outside its bridge is looked for here, and a
+  // VLAN member FireRouter creates must be present; an AP interface is left to hostapd, which attaches it itself
   async _checkBridges(config) {
     const errors = [];
     const aps = _.get(config, "hostapd") || {};
+    const vlans = _.get(config, ["interface", "vlan"]) || {};
     for (const [name, bridge] of Object.entries(_.get(config, ["interface", "bridge"]) || {})) {
       if (bridge.enabled === false)
         continue;
@@ -270,7 +273,7 @@ class ConfigTransaction {
         if (aps[member])
           continue;
         const master = await this._bridgeOf(member);
-        if (master !== undefined && master !== name)
+        if (master === undefined ? vlans[member] && vlans[member].enabled !== false : master !== name)
           errors.push(`bridge ${name} lacks its member ${member}`);
       }
     }
@@ -280,6 +283,10 @@ class ConfigTransaction {
   // an AP band paused for the uplink resumes under the config lock a rollback holds, so it is not waited for
   async _waitForServices() {
     return serviceStatus.waitUntilOk(SERVICE_WAIT, {ignorePausedAP: true});
+  }
+
+  async markPrepared() {
+    await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
   }
 
   async _markPrepared() {
@@ -296,7 +303,7 @@ class ConfigTransaction {
     }
     // a following init_network_config, e.g. of an upgrade, need not prepare again, which would empty the chains under plugins
     // that remember what they added there
-    await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
+    await this.markPrepared();
     return [];
   }
 
@@ -312,7 +319,7 @@ class ConfigTransaction {
       return errors;
     }
     this.lastApplyErrors = errors || [];
-    const firstErrors = _.isEmpty(errors) ? (await this._waitForServices()).concat(await this._checkBridges(config)) : errors;
+    const firstErrors = _.isEmpty(errors) ? await this._verify(config) : errors;
     await this._revert(config, "reboot", {firstErrors});
     this._setBootRevert(false);
     return this.lastApplyErrors;
@@ -348,8 +355,7 @@ class ConfigTransaction {
       await util.delay(REVERT_RETRY_DELAY);
       if (!_.isEmpty(notPrepared))
         notPrepared = await this._prepare();
-      pl.markAllForRebuild();
-      errors = await this._applyAndCheck(config);
+      errors = await this._applyAndCheck(config, true);
     }
     errors = notPrepared.concat(extraErrors, errors);
     if (_.isEmpty(errors))
@@ -399,7 +405,12 @@ class ConfigTransaction {
       return false;
     }
     this.journal = journal;
-    this.record = record && record.transID === journal.transID ? record : {transID: journal.transID, state: STATE_PENDING};
+    if (record && record.transID === journal.transID && (record.seq || 0) === (journal.seq || 0)) {
+      this.record = record;
+    } else {
+      // redis lost the pending record of this attempt, it may hold an earlier one with the same transID
+      await this._saveRecord(_.pickBy({transID: journal.transID, seq: journal.seq, state: STATE_PENDING, since: journal.since, bootId: journal.bootId}, (v) => v !== undefined));
+    }
     const persisted = await ncm.getActiveConfig(false);
     if (journal.applied && persisted && journal.applied.ncid && journal.applied.ncid === persisted.ncid && !journal.staged) {
       log.info("Config change transaction was committed before the restart, ncid", persisted.ncid);

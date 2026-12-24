@@ -130,13 +130,12 @@ class ServiceStatus {
   // polls until ok or the timeout; returns what is still not up, empty once ok
   async waitUntilOk(timeout, options = {}) {
     // monotonic, as the clock may be stepped once the network is back
-    const nowMs = () => { const [sec, ns] = process.hrtime(); return sec * 1000 + ns / 1000000; };
-    const deadline = nowMs() + timeout;
+    const deadline = util.monotonicMs() + timeout;
     while (true) {
       const status = await this.getStatus(options).catch((err) => ({ok: false, error: err.message, services: []}));
       if (status.ok)
         return [];
-      if (nowMs() >= deadline) {
+      if (util.monotonicMs() >= deadline) {
         const problems = status.services.filter(s => !s.healthy).map(s => `service ${s.name} is ${s.state}${s.state === "active" ? ` for only ${s.activeSec}s` : ""}`);
         if (status.error)
           problems.push(`service status unavailable: ${status.error}`);

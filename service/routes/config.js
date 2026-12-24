@@ -387,25 +387,33 @@ router.post('/prepare_env',
   jsonParser,
   async (req, res, next) => {
     const t1 = Date.now() / 1000;
-    const started = process.hrtime();
-    const elapsed = () => { const [s, ns] = process.hrtime(started); return s + ns / 1e9; };
+    const started = util.monotonicMs();
+    const elapsed = () => (util.monotonicMs() - started) / 1000;
     let error = await ns.prepareEnvironment().then(() => null, (err) => err);
     // the rollback of a transaction cut off by a reboot runs in the apply after this, so a failure gets one more try if it fits
-    // in fireboot's wait, and the transaction ends if the apply won't come
+    // in fireboot's wait, and the transaction ends if the environment stays unprepared
     if (error && txn.isBootRevert() && 2 * elapsed() + 2 < BOOT_PREPARE_WAIT - 5) {
       log.error("Failed to prepare network environment, trying once more for the rollback of the transaction cut off by a reboot", error.message);
       await util.delay(2000);
       error = await ns.prepareEnvironment().then(() => null, (err) => err);
     }
-    if (txn.isBootRevert() && (error || elapsed() > BOOT_PREPARE_WAIT))
-      await txn.bootPrepareFailed([error ? `network environment is not prepared: ${error.message}` : `network environment took over ${BOOT_PREPARE_WAIT} seconds to prepare, boot stopped waiting`]);
+    if (error && txn.isBootRevert())
+      await txn.bootPrepareFailed([`network environment is not prepared: ${error.message}`]);
     if (error) {
       log.error(req.url, error);
       res.status(500).json({errors: [error.message]});
-    } else {
-      const t2 = Date.now() / 1000;
-      log.info(`prepareEnvironment took ${t2 - t1} seconds`);
-      res.status(200).json({errors: []});
+      return;
+    }
+    const t2 = Date.now() / 1000;
+    log.info(`prepareEnvironment took ${t2 - t1} seconds`);
+    res.status(200).json({errors: []});
+    // fireboot stopped waiting and skips apply_current_config, so the rollback applies the persisted config itself
+    if (txn.isBootRevert() && elapsed() > BOOT_PREPARE_WAIT) {
+      log.warn(`Network environment took over ${BOOT_PREPARE_WAIT} seconds to prepare, applying the persisted config for the rollback the boot no longer waits for`);
+      await txn.markPrepared();
+      const result = await ncm.acquireConfigRWLock(applyCurrentConfig).catch((err) => ({status: 500, errors: [err.message]}));
+      if (result.status !== 200)
+        log.error("Failed to apply the persisted config after a late preparation", result.errors || result.text);
     }
   })
 
@@ -430,41 +438,46 @@ router.get('/services', async (req, res, next) => {
   });
 });
 
+// under the config lock: applies the config that should run, {status, errors} or {status, text}
+async function applyCurrentConfig() {
+  // during a transaction its candidate is what runs: it is applied again and stays the transaction's, never saved as the
+  // persisted config. A refusal would fail init_network_config, and a boot with it
+  const inTransaction = txn.isOpen();
+  // the first apply of the boot after a reboot cut off a transaction: its checked rollback decides what the boot hears
+  const bootRevert = txn.isBootRevert();
+  const currentConfig = await txn.getEffectiveConfig();
+  if (!currentConfig)
+    return {status: 404, text: "Network config is not set."};
+  let errors = await ncm.validateConfig(currentConfig);
+  if (errors && errors.length != 0) {
+    log.error("Invalid network config", errors);
+    await txn.bootApplied(currentConfig, errors, false);
+    return {status: 400, errors};
+  }
+  // a candidate that fails is rolled back the checked way, the errors are then those of the rollback
+  if (inTransaction)
+    errors = await txn.reapplyEffectiveConfig(currentConfig);
+  else
+    errors = await txn.bootApplied(currentConfig, await ncm.tryApplyConfig(currentConfig, false, !bootRevert));
+  if (errors && errors.length != 0) {
+    log.error("Failed to apply current network config", errors);
+    return {status: 400, errors};
+  }
+  log.info("Current config is applied with no error");
+  if (!inTransaction)
+    await ncm.saveConfig(currentConfig);
+  return {status: 200, errors: errors || []};
+}
+
 router.post('/apply_current_config',
   jsonParser,
   async (req, res, next) => {
     await ncm.acquireConfigRWLock(async () => {
-      // during a transaction its candidate is what runs: it is applied again and stays the transaction's, never saved as the
-      // persisted config. A refusal would fail init_network_config, and a boot with it
-      const inTransaction = txn.isOpen();
-      // the first apply of the boot after a reboot cut off a transaction: its checked rollback decides what the boot hears
-      const bootRevert = txn.isBootRevert();
-      const currentConfig = await txn.getEffectiveConfig();
-      if (currentConfig) {
-        let errors = await ncm.validateConfig(currentConfig);
-        if (errors && errors.length != 0) {
-          log.error("Invalid network config", errors);
-          await txn.bootApplied(currentConfig, errors, false);
-          res.status(400).json({errors: errors});
-        } else {
-          // a candidate that fails is rolled back the checked way, the errors are then those of the rollback
-          if (inTransaction)
-            errors = await txn.reapplyEffectiveConfig(currentConfig);
-          else
-            errors = await txn.bootApplied(currentConfig, await ncm.tryApplyConfig(currentConfig, false, !bootRevert));
-          if (errors && errors.length != 0) {
-            log.error("Failed to apply current network config", errors);
-            res.status(400).json({errors: errors});
-          } else {
-            log.info("Current config is applied with no error");
-            if (!inTransaction)
-              await ncm.saveConfig(currentConfig);
-            res.status(200).json({errors: errors});
-          }
-        }
-      } else {
-        res.status(404).send("Network config is not set.");
-      }
+      const result = await applyCurrentConfig();
+      if (result.text !== undefined)
+        res.status(result.status).send(result.text);
+      else
+        res.status(result.status).json({errors: result.errors});
     }).catch((err) => {
       log.error("Failed to apply current config", err.message);
       res.status(500).json({errors: [err.message]});

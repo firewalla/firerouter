@@ -555,9 +555,8 @@ class NetworkConfigManager {
     return result;
   }
 
-  // a monotonic clock, unlike Date.now() not moved by a clock correction
   _now() {
-    return Number(process.hrtime.bigint() / 1000000n);
+    return util.monotonicMs();
   }
 
   getWanTestResult() {
@@ -1224,14 +1223,15 @@ class NetworkConfigManager {
   }
 
   // rollback: on errors the persisted config is applied again, a caller that checks and retries the apply itself turns it off
-  async tryApplyConfig(config, dryRun = false, rollback = true) {
+  // rebuild: flush and apply every plugin again, also those whose config did not change
+  async tryApplyConfig(config, dryRun = false, rollback = true, rebuild = false) {
     const currentConfig = (await this.getActiveConfig()) || (await this.getDefaultConfig());
     // convert new config to integrated AP config
     const convertedConfig = await this.convertIntegratedAPConfig(config).catch((err) => {
       log.error(`Failed to convert effective config`, err.message);
       return config;
     });
-    const errors = await ns.setup(convertedConfig, dryRun);
+    const errors = await ns.setup(convertedConfig, dryRun, rebuild);
     if (errors && errors.length != 0 && rollback) {
       log.error("Failed to apply network config, rollback to previous setup", errors);
       // convert current config to integrated AP config
@@ -1341,13 +1341,16 @@ class NetworkConfigManager {
   }
 
   async _saveRedisToDisk(client, isLate) {
-    const saving = async () => /rdb_bgsave_in_progress:1/.test(await client.infoAsync("persistence"));
+    // nothing new is started once the caller has given up
+    const late = () => { if (isLate()) throw new Error("redis save to disk abandoned after its deadline"); };
+    const saving = async () => { late(); return /rdb_bgsave_in_progress:1/.test(await client.infoAsync("persistence")); };
     const waitIdle = async () => {
-      while (!isLate() && await saving())
+      while (await saving())
         await util.delay(100);
     };
     for (let attempt = 0; ; attempt++) {
       await waitIdle();
+      late();
       try {
         await client.bgsaveAsync();
         break;
@@ -1358,8 +1361,10 @@ class NetworkConfigManager {
       }
     }
     await waitIdle();
+    late();
     if (!/rdb_last_bgsave_status:ok/.test(await client.infoAsync("persistence")))
       throw new Error("redis save to disk failed");
+    late();
     await execFile("sync", []);
   }
 

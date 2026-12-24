@@ -436,6 +436,11 @@ function findControlChar(obj, path = "") {
   return null;
 }
 
+// milliseconds on a monotonic clock, unlike Date.now() not moved by a clock correction
+function monotonicMs() {
+  return Number(process.hrtime.bigint() / 1000000n);
+}
+
 // the bridge an interface is a port of, from sysfs, or null
 async function getBridgeMaster(intf) {
   return require('fs').promises.readlink(`/sys/class/net/${intf}/master`).then((p) => p.split('/').pop(), () => null);
@@ -472,6 +477,7 @@ module.exports = {
   wpaCliFailureMessage: wpaCliFailureMessage,
   writeFileAtomic: writeFileAtomic,
   getBridgeMaster: getBridgeMaster,
+  monotonicMs: monotonicMs,
   extend: extend,
   delay: delay,
   wrapIptables: wrapIptables,

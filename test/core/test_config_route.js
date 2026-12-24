@@ -312,6 +312,11 @@ describe('Test config service routes', function() {
       };
       ncm.validateConfig = async (config) => { validated.push(JSON.parse(JSON.stringify(config))); return []; };
       ncm.validateNcidOrReqId = async () => [];
+      // each case sets its own tryApplyConfig; an apply asking for a full rebuild is counted in markedAll
+      let tryApplyImpl = null;
+      Object.defineProperty(ncm, 'tryApplyConfig', { configurable: true, enumerable: true,
+        get: () => { const impl = tryApplyImpl; return async (...args) => { if (args[3]) markedAll++; return impl(...args); }; },
+        set: (fn) => { tryApplyImpl = fn; } });
       ncm.tryApplyConfig = async (config) => { applied.push(JSON.parse(JSON.stringify(config))); return []; };
       ncm.saveConfig = async (config, inTransaction) => {
         const copy = JSON.parse(JSON.stringify(config));
@@ -331,6 +336,7 @@ describe('Test config service routes', function() {
       await post({ transactionOp: 'revert', transID: 't1' });
       global.setTimeout = originalSetTimeout;
       global.clearTimeout = originalClearTimeout;
+      delete ncm.tryApplyConfig;
       for (const m of methods)
         ncm[m] = originals[m];
       for (const m of plMethods)
@@ -647,6 +653,11 @@ describe('Test config service routes', function() {
         hostapd: { wlan0: {} }, persisted: true };
       const originalBridgeOf = txn._bridgeOf;
       const masters = [{ eth1: 'br0', eth2: null, eth9: undefined, wlan0: null, eth5: null }, { eth1: 'br0', eth2: 'br0', eth9: undefined, wlan0: null, eth5: null }];
+      // a VLAN member FireRouter creates must exist, an absent physical port may be hotplug
+      store[false].interface.vlan = { 'eth1.5': { enabled: true, intf: 'eth1', vid: 5 } };
+      store[false].interface.bridge.br0.intf.push('eth1.5');
+      masters[0]['eth1.5'] = undefined;
+      masters[1]['eth1.5'] = 'br0';
       let round = -1;
       ncm.tryApplyConfig = async (config) => { applied.push(config); round++; return []; };
       txn._bridgeOf = async (intf) => masters[Math.min(round, 1)][intf];
@@ -657,6 +668,8 @@ describe('Test config service routes', function() {
         expect(markedAll).to.equal(1, 'eth2 outside br0 sent the rollback to its retry');
         expect(last()).to.deep.include({ state: 'reverted', reason: 'timeout', errors: [] });
         expect(await txn._checkBridges(store[false])).to.deep.equal([]);
+        round = 0;
+        expect(await txn._checkBridges(store[false])).to.deep.equal(['bridge br0 lacks its member eth2', 'bridge br0 lacks its member eth1.5']);
       } finally {
         txn._bridgeOf = originalBridgeOf;
       }
@@ -1104,30 +1117,45 @@ describe('Test config service routes', function() {
         expect(txn.isBootRevert()).to.equal(false, 'writes no longer wait');
       });
 
-      it('should end a reboot-cut transaction when the boot would stop waiting for the environment', async () => {
-        const hrtime = process.hrtime;
-        let seconds = 40;
-        process.hrtime = (start) => start ? [seconds, 0] : hrtime();
+      it('should not retry a preparation the boot would stop waiting for, and apply the rollback itself after a late one', async () => {
+        const monotonicMs = util.monotonicMs;
+        let now = 0;
+        util.monotonicMs = () => now;
         try {
           cut({ bootId: 'boot-0' });
           expect(await txn.recover(activeConfig)).to.equal(true);
           let attempts = 0;
-          ns.prepareEnvironment = async () => { attempts++; throw new Error('slow'); };
+          ns.prepareEnvironment = async () => { attempts++; now += 40000; throw new Error('slow'); };
           let res = createResponse();
           await getHandler('/prepare_env')({ body: {}, url: '/prepare_env' }, res, () => {});
           expect(attempts).to.equal(1, 'no retry the boot would not wait for');
           expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['network environment is not prepared: slow'] });
           cut({ bootId: 'boot-0' });
           expect(await txn.recover(activeConfig)).to.equal(true);
-          seconds = 61;
-          ns.prepareEnvironment = async () => {};
+          ns.prepareEnvironment = async () => { now += 61000; };
+          let marked = 0;
+          txn._markPrepared = async () => { marked++; };
+          applied.length = 0;
           res = createResponse();
           await getHandler('/prepare_env')({ body: {}, url: '/prepare_env' }, res, () => {});
-          expect(last()).to.deep.include({ state: 'revert_failed', errors: ['network environment took over 60 seconds to prepare, boot stopped waiting'] });
+          expect(res.statusCalls).to.deep.equal([200]);
+          expect(marked).to.equal(1, 'a later init_network_config does not prepare again');
+          expect(applied).to.deep.equal([activeConfig], 'fireboot skips apply_current_config, so the rollback applies itself');
+          expect(last()).to.deep.include({ state: 'reverted', reason: 'reboot', errors: [] });
           expect(txn.isBootRevert()).to.equal(false);
         } finally {
-          process.hrtime = hrtime;
+          util.monotonicMs = monotonicMs;
         }
+      });
+
+      it('should rebuild the pending record from the journal when redis holds an earlier attempt with the same transID', async () => {
+        journal = { transID: 't1', seq: 7, since: 5, bootId: 'boot-0', applied: null, staged: clone(cand) };
+        records.push({ transID: 't1', seq: 6, state: 'committed', reason: 'commit', endedAt: 4, errors: [] });
+        expect(await txn.recover(activeConfig)).to.equal(true);
+        expect(last()).to.deep.equal({ transID: 't1', seq: 7, state: 'pending', since: 5, bootId: 'boot-0' });
+        const res = createResponse();
+        await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+        expect(last()).to.deep.include({ transID: 't1', seq: 7, state: 'reverted', reason: 'reboot' });
       });
 
       it('should retry the cleanup of the first candidate, and report it when it keeps failing', async () => {

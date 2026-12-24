@@ -90,8 +90,8 @@ class NetworkSetup {
     }
   }
 
-  async setup(config, dryRun = false) {
-    const errors = await pl.reapply(config, dryRun);
+  async setup(config, dryRun = false, rebuild = false) {
+    const errors = await pl.reapply(config, dryRun, rebuild);
     if (!dryRun)
       await ntpViaDHCP.reconcile(config);
     await this.post_setup(dryRun);

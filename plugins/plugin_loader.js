@@ -310,12 +310,15 @@ async function publishChangeFlags() {
   CHANGE_FLAGS = 0;
 }
 
-async function reapply(config, dryRun = false) {
+// rebuild: marks every instance for a full flush and apply inside the apply lock, so no other reapply takes the marks
+async function reapply(config, dryRun = false, rebuild = false) {
   let t1, t2;
   return await lock.acquire(LOCK_REAPPLY, async () => {
    try {
     t1 = Date.now() / 1000;
     applyInProgress = true;
+    if (rebuild && !dryRun)
+      markAllForRebuild();
     const errors = [];
 
     const country = _.get(config, ['apc', 'globalSysConfig', 'country']);
