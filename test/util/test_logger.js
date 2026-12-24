@@ -57,6 +57,24 @@ describe('Test logger redaction', function() {
     expect(out).to.include("wps_state");
   });
 
+  it('should redact credentials carried among the options of one value, and padded key names', () => {
+    const config = {
+      params: { ssid: "home", auth_server_private_key_passwd: "S3cret-radsec", acct_server_private_key_passwd: "S3cret-radsec2" },
+      wpaSupplicant: {
+        networks: [
+          { ssid: "wps", key_mgmt: "WPS", phase1: "pin=S3cret0001 new_key=S3cret-newkey dev_pw_id=4" },
+          { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0" },
+          { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" }
+        ]
+      }
+    };
+    const out = logged("Network config of interface-->wlan0 changed", config);
+    expect(out).to.not.match(/S3cret/);
+    expect(out).to.include("dev_pw_id=4");
+    expect(out).to.include("peaplabel=0");
+    expect(out).to.include("pkcs11:token=box;object=key;pin-value=*** redacted ***");
+  });
+
   it('should redact wpa_supplicant network secrets in a plugin config', () => {
     const config = {
       wpaSupplicant: {
