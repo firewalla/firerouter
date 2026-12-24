@@ -43,6 +43,6 @@ describe('Test Orange hostapd restart reason', function() {
     for (const key of ["ap_pin", "wpa_passphrase", "r0kh", "radius_das_client"])
       expect(reason).to.include(`${key}: (hidden)`);
     expect(reason).to.include("ssid: home -> office");
-    expect(reason).to.include("auth_server_client_cert: pkcs11:token=ap;pin-value=*** redacted *** -> pkcs11:token=ap;pin-value=*** redacted ***");
+    expect(reason).to.include("auth_server_client_cert: *** redacted *** -> *** redacted ***");
   });
 });

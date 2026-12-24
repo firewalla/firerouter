@@ -69,13 +69,22 @@ function isSecretKey(key) {
   return keysToRedact.has(_.isString(key) ? key.trim() : key);
 }
 
-// a credential among other options of one value: WPS's pin= and new_key= in an EAP phase1, a PKCS#11 URI's pin-value=
+// a PKCS#11 URI carrying its token PIN, also hex encoded, as wpa_supplicant takes any string setting
+function hasTokenPin(value) {
+  if (/pin-value=/i.test(value))
+    return true;
+  return value.length >= 20 && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value)
+    && /pin-value=/i.test(Buffer.from(value, "hex").toString("latin1"));
+}
+
+// a credential among the options of one value: WPS's pin= and new_key= in an EAP phase1. A value with a PKCS#11 token PIN is
+// masked whole, since libp11 takes spaces and the rest of the URI into the PIN
 function maskSecretOptions(key, value) {
-  // a query attribute of the URI runs to the next & (RFC 7512), a ? inside it included
-  let masked = value.replace(/(pin-value=)[^&\s"]*/gi, "$1*** redacted ***");
+  if (hasTokenPin(value))
+    return "*** redacted ***";
   if (_.isString(key) && key.trim() === "phase1")
-    masked = masked.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
-  return masked;
+    return value.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
+  return value;
 }
 
 function redactLog(obj, redactRequired = false, depth) {

@@ -66,6 +66,7 @@ describe('Test logger redaction', function() {
           { ssid: "wps", key_mgmt: "WPS", phase1: "pin=S3cret0001 new_key=S3cret-newkey dev_pw_id=4" },
           { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0" },
           { ssid: "token2", cert_id: "pkcs11:token=box?pin-value=S3cret?pin2&module-name=p11" },
+          { ssid: "token3", key_id: "706b637331313a746f6b656e3d626f783b6f626a6563743d6b65793f70696e2d76616c75653d5333637265742d686578", ca_cert_id: "pkcs11:token=box?pin-value=S3cret with spaces" },
           { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" }
         ]
       }
@@ -74,8 +75,8 @@ describe('Test logger redaction', function() {
     expect(out).to.not.match(/S3cret/);
     expect(out).to.include("dev_pw_id=4");
     expect(out).to.include("peaplabel=0");
-    expect(out).to.include("pkcs11:token=box;object=key;pin-value=*** redacted ***");
-    expect(out).to.include("pin-value=*** redacted ***&module-name=p11");
+    expect(out).to.not.match(/pkcs11|706b637331313a74/);
+    expect(out).to.include("key_id: '*** redacted ***'");
   });
 
   it('should redact wpa_supplicant network secrets in a plugin config', () => {
