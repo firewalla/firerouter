@@ -881,6 +881,13 @@ describe('Test config service routes', function() {
         expect(applied).to.have.length(0);
       });
 
+      it('should put back the newer outcome when a client reused its transID', async () => {
+        journal = { transID: 't1', outcome: { transID: 't1', state: 'committed', reason: 'commit', endedAt: 20 } };
+        records.push({ transID: 't1', state: 'reverted', reason: 'timeout', endedAt: 10, errors: [] });
+        expect(await txn.recover(activeConfig)).to.equal(false);
+        expect(last()).to.include({ state: 'committed', endedAt: 20 });
+      });
+
       it('should put the outcome kept in the journal back into redis', async () => {
         journal = { transID: 't1', outcome: { transID: 't1', state: 'revert_failed', reason: 'timeout', errors: ['x'] } };
         records.push(pending());

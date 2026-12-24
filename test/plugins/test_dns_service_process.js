@@ -56,6 +56,11 @@ describe('DNSPlugin service process for the LAN service status', function() {
     expect(await plugin.getServiceProcess()).to.deep.equal({ pid: null });
   });
 
+  it('should need one for an enabled LAN with a delegated IPv6 prefix only', async () => {
+    intf = lan({ enabled: true, ipv6DelegateFrom: "eth0" });
+    expect(await plugin.getServiceProcess()).to.deep.equal({ pid: null });
+  });
+
   it('should need none for a disabled interface, one without an address, a WAN, or no interface', async () => {
     expect(await plugin.getServiceProcess()).to.equal(null);
     intf = lan({ enabled: false, ipv4: "192.0.2.1/24" });

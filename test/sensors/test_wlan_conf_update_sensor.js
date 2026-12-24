@@ -63,4 +63,15 @@ describe('Test wlan conf update sensor during a config change transaction', func
     await txn.deferred.get('wlan_conf_update:wlan0')();
     expect(calls).to.deep.equal(['wlan0'], 'the deferred update runs the check again');
   });
+
+  it('should also wait during the rollback of a transaction a reboot cut off', async () => {
+    txn.bootRevert = true;
+    try {
+      await new WlanConfUpdateSensor({}).checkAndUpdateNetworkConfig('wlan0');
+      expect(applied).to.have.length(0);
+      expect([...txn.deferred.keys()]).to.deep.equal(['wlan_conf_update:wlan0']);
+    } finally {
+      txn.bootRevert = false;
+    }
+  });
 });

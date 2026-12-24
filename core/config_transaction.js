@@ -339,7 +339,8 @@ class ConfigTransaction {
     const record = await ncm.getTransactionRecord();
     if (journal && journal.outcome) {
       // redis may have lost the record of the last transaction, the journal keeps it
-      if (!record || record.transID !== journal.outcome.transID || record.state === STATE_PENDING)
+      // a client may reuse its transID, so the end time tells which attempt redis kept
+      if (!record || record.transID !== journal.outcome.transID || record.state === STATE_PENDING || (record.endedAt || 0) < journal.outcome.endedAt)
         await this._saveRecord(journal.outcome);
       return false;
     }

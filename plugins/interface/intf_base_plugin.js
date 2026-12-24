@@ -400,7 +400,7 @@ class InterfaceBasePlugin extends Plugin {
   // an enabled LAN with an address, which the DHCP and DNS on it serve
   isServedLAN() {
     const c = this.networkConfig;
-    return Boolean(c && c.enabled && this.isLAN() && (c.ipv4 || c.ipv4s || c.ipv6));
+    return Boolean(c && c.enabled && this.isLAN() && (c.ipv4 || c.ipv4s || this.isIPv6Enabled()));
   }
 
   isLAN() {

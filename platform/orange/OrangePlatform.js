@@ -72,6 +72,11 @@ let errCounter = 0;
 const maxErrCounter = 100; // do not try to set mac address again if too many errors.
 
 const hostapdRestartTasks = {};
+
+// the band hostapd params put an AP on, for the apply, the AP state automata and the service check alike
+function hostapdBand(params) {
+  return _.get(params, "hw_mode") === "g" ? BAND_24G : BAND_5G;
+}
 let hostapdRestartsRunning = 0;
 
 // the first join of a new uplink is held to its 5G BSS this long, then any of its BSSes may be joined
@@ -740,7 +745,7 @@ class OrangePlatform extends Platform {
   }
 
   async enableHostapd(iface, parameters) {
-    const band = parameters.hw_mode === "g" ? BAND_24G : BAND_5G;
+    const band = hostapdBand(parameters);
     await fsp.writeFile(`${r.getUserConfigFolder()}/hostapd/band_${band}/${iface}.conf`, Object.keys(parameters).map(k => `${k}=${parameters[k]}`).join("\n"), {encoding: 'utf8'});
     this.scheduleHostapdRestart(band);
   }
@@ -856,7 +861,7 @@ class OrangePlatform extends Platform {
     const pl = require('../../plugins/plugin_loader.js');
     const bands = Object.values(pl.getPluginInstances("hostapd") || {})
       .filter(instance => instance.networkConfig && instance.networkConfig.enabled !== false)
-      .map(instance => _.get(instance.networkConfig, ["params", "hw_mode"]) === "g" ? BAND_24G : BAND_5G);
+      .map(instance => hostapdBand(instance.networkConfig.params));
     return [BAND_24G, BAND_5G].filter(band => bands.includes(band) && !this.apPause[band]).map(band => `firerouter_hostapd@band_${band}`);
   }
 
@@ -1645,7 +1650,7 @@ class OrangePlatform extends Platform {
               for (const key of Object.keys(hostapds)) {
                 const hostapd = hostapds[key];
                 const parameters = _.get(hostapd, 'networkConfig.params', {});
-                const hostapd_band = parameters.hw_mode === "g" ? BAND_24G : BAND_5G;
+                const hostapd_band = hostapdBand(parameters);
                 if (hostapd_band !== band) {
                   continue;
                 } else {
