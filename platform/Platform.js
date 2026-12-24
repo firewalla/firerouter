@@ -685,6 +685,19 @@ class Platform {
     return false;
   }
 
+  // an AP held off while the box's own Wi-Fi uplink settles
+  isAPPaused() {
+    return false;
+  }
+
+  // the hostapd units the config needs running, one per enabled AP interface here
+  getRequiredHostapdUnits() {
+    const pl = require('../plugins/plugin_loader.js');
+    return Object.values(pl.getPluginInstances("hostapd") || {})
+      .filter(instance => instance.networkConfig && instance.networkConfig.enabled !== false)
+      .map(instance => `firerouter_hostapd@${instance.name}`);
+  }
+
   // whether installer-provisioned onboard-config.json drives the first network config
   isOnboardConfigSupported() {
     return false;

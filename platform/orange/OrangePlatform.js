@@ -841,9 +841,19 @@ class OrangePlatform extends Platform {
     hostapdRestartTasks[band] = task;
   }
 
-  // a paused band comes back with a restart of its own
   isHostapdRestartPending() {
-    return Object.keys(hostapdRestartTasks).length > 0 || hostapdRestartsRunning > 0 || Object.keys(this.apPause).length > 0;
+    return Object.keys(hostapdRestartTasks).length > 0 || hostapdRestartsRunning > 0;
+  }
+
+  // a paused band comes back with a restart of its own
+  isAPPaused() {
+    return Object.keys(this.apPause).length > 0;
+  }
+
+  // one unit per band with BSSes to serve, a paused band is stopped on purpose
+  getRequiredHostapdUnits() {
+    return [BAND_24G, BAND_5G].filter(band => !this.apPause[band] && fs.existsSync(`${r.getUserConfigFolder()}/hostapd/band_${band}.conf`))
+      .map(band => `firerouter_hostapd@band_${band}`);
   }
 
   // whether the AP can start on the chandef without a CAC
@@ -1185,8 +1195,10 @@ class OrangePlatform extends Platform {
     const silent = [BAND_24G, BAND_5G].some(band => this.apStateAutomata.bands[band].state === STATE_AP_SILENCE);
     if (!silent) {
       const ncm = require('../../core/network_config_mgr.js');
+      const txn = require('../../core/config_transaction.js');
       await ncm.acquireConfigRWLock(async () => {
-        const currentConfig = await ncm.getActiveConfig();
+        // the candidate of an open transaction is what runs, the persisted config would undo it
+        const currentConfig = await txn.getEffectiveConfig();
         if (!currentConfig)
           return;
         // the AP already runs on the STA's channel and width after a channel switch or widening, its config only catches up
@@ -1645,7 +1657,7 @@ class OrangePlatform extends Platform {
             }
             if (needReapplyConfig) {
               await ncm.acquireConfigRWLock(async () => {
-                const currentConfig = await ncm.getActiveConfig();
+                const currentConfig = await require('../../core/config_transaction.js').getEffectiveConfig();
                 if (!currentConfig)
                   return;
                 // only the AP channel follows the STA here, a full reapply would also rebuild unrelated plugins and LAN DNS

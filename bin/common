@@ -13,7 +13,8 @@ init_network_config() {
   redis-cli set "fireboot:status" "apply_network"
   echo "Awaiting FireRouter API available ..."
   sleep 3
-  timeout=60
+  # FireRouter rolls back a config change transaction cut off by a restart before it listens, which takes minutes at most
+  timeout=150
   api_ready=0
   while [[ timeout -gt 0 && api_ready -eq 0 ]]
   do

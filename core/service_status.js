@@ -69,9 +69,11 @@ class ServiceStatus {
     return states;
   }
 
-  _pending() {
+  // ignorePausedAP: an AP band paused for the uplink is not waited for
+  _pending(options) {
+    const platform = platformLoader.getPlatform();
     return pl.isApplyInProgress() || pl.isReapplyPending() || getRestarter("firerouter_dhcp").isPending()
-      || getRestarter("firerouter_dns").isPending() || platformLoader.getPlatform().isHostapdRestartPending();
+      || getRestarter("firerouter_dns").isPending() || platform.isHostapdRestartPending() || (!options.ignorePausedAP && platform.isAPPaused());
   }
 
   // changes when an apply or a restart starts, so a sample taken across one is not trusted
@@ -85,8 +87,8 @@ class ServiceStatus {
   }
 
   // ok: no apply or service restart is pending and every service has stayed up, or is stopped where nothing needs it
-  async getStatus() {
-    const pendingBefore = this._pending();
+  async getStatus(options = {}) {
+    const pendingBefore = this._pending(options);
     const activityBefore = this._activity();
     const now = await this._uptime();
     // the launcher unit stays active while one of its dnsmasq instances fails, so each instance is checked by its process
@@ -97,7 +99,8 @@ class ServiceStatus {
         dnsProcesses.push(Object.assign({name: `firerouter_dns:${instance.name}`}, proc));
     }
     const dhcpRequired = !_.isEmpty(pl.getPluginInstances("dhcp")) || !_.isEmpty(pl.getPluginInstances("dhcp6"));
-    const hostapdUnits = await this._hostapdUnits();
+    const requiredHostapdUnits = platformLoader.getPlatform().getRequiredHostapdUnits();
+    const hostapdUnits = _.union(await this._hostapdUnits(), requiredHostapdUnits);
     const units = await this._unitStates(["firerouter_dhcp", "firerouter_dns", ...hostapdUnits], now);
 
     const services = [
@@ -108,19 +111,19 @@ class ServiceStatus {
       const startSec = proc.pid ? await this._processStartSec(proc.pid) : null;
       services.push(this._entry(proc.name, startSec !== null ? {state: "active", activeSec: Math.max(0, Math.floor(now - startSec))} : {state: "inactive"}, true));
     }
-    // a stopped hostapd is a radio or band with nothing to serve
+    // a stopped hostapd the config does not need is a radio or band with nothing to serve
     for (const unit of hostapdUnits)
-      services.push(this._entry(unit, units[unit], false));
+      services.push(this._entry(unit, units[unit], requiredHostapdUnits.includes(unit)));
 
-    const pending = pendingBefore || this._pending() || !_.isEqual(activityBefore, this._activity());
+    const pending = pendingBefore || this._pending(options) || !_.isEqual(activityBefore, this._activity());
     return {ok: !pending && services.every(s => s.healthy), pending, services};
   }
 
   // polls until ok or the timeout; returns what is still not up, empty once ok
-  async waitUntilOk(timeout) {
+  async waitUntilOk(timeout, options = {}) {
     const deadline = Date.now() + timeout;
     while (true) {
-      const status = await this.getStatus().catch((err) => ({ok: false, error: err.message, services: []}));
+      const status = await this.getStatus(options).catch((err) => ({ok: false, error: err.message, services: []}));
       if (status.ok)
         return [];
       if (Date.now() >= deadline) {

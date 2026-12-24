@@ -27,6 +27,7 @@ const _ = require('lodash');
 const T_REVERT_TIMEOUT = 120 * 1000; // revert back to previous persisted config in 2 minutes
 const REVERT_RETRY_DELAY = 10 * 1000;
 const SERVICE_WAIT = 60 * 1000;
+const PREPARED_MARKER = "/dev/shm/firerouter.prepared"; // init_network_config prepares the environment once per boot unless it exists
 
 const STATE_PENDING = "pending";
 const STATE_COMMITTED = "committed";
@@ -42,6 +43,7 @@ class ConfigTransaction {
     this.task = null;
     this.gen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
     this.record = null;
+    this.bootRevert = false; // a transaction cut off by a reboot ends once the boot has applied the persisted config
   }
 
   isOpen() {
@@ -50,6 +52,11 @@ class ConfigTransaction {
 
   getTransID() {
     return this.transID;
+  }
+
+  // the config the network should run: the candidate while a transaction is open, else the persisted one
+  async getEffectiveConfig() {
+    return ncm.getActiveConfig(this.open);
   }
 
   async _bootId() {
@@ -65,6 +72,7 @@ class ConfigTransaction {
   async begin(transID, config, timeout = T_REVERT_TIMEOUT) {
     const now = Date.now();
     const since = this.open && this.record ? this.record.since : now;
+    this.bootRevert = false;
     await ncm.saveConfig(config, true);
     await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId: await this._bootId()});
   }
@@ -131,7 +139,27 @@ class ConfigTransaction {
     const errors = await ncm.tryApplyConfig(config, false, false).catch((err) => [err.message]);
     if (!_.isEmpty(errors))
       return errors;
-    return serviceStatus.waitUntilOk(SERVICE_WAIT);
+    return this._waitForServices();
+  }
+
+  // an AP band paused for the uplink resumes under the config lock a rollback holds, so it is not waited for
+  async _waitForServices() {
+    return serviceStatus.waitUntilOk(SERVICE_WAIT, {ignorePausedAP: true});
+  }
+
+  async _markPrepared() {
+    await fsp.writeFile(PREPARED_MARKER, "");
+  }
+
+  // apply_current_config of the boot has applied the persisted config, or failed to, with these errors
+  async bootApplied(errors) {
+    if (!this.bootRevert)
+      return;
+    this.bootRevert = false;
+    if (_.isEmpty(errors))
+      errors = await this._waitForServices();
+    log.info(`Config change transaction ended by a reboot is ${_.isEmpty(errors) ? "reverted" : "not reverted cleanly"}`, errors);
+    await this._finish(_.isEmpty(errors) ? STATE_REVERTED : STATE_REVERT_FAILED, "reboot", errors);
   }
 
   // applies the persisted config again, on errors once more as a full reapply, the repair a restart of FireRouter does
@@ -170,18 +198,21 @@ class ConfigTransaction {
     if (candidate)
       await ncm.tryApplyConfig(candidate, true, false);
     if (record.bootId !== await this._bootId()) {
-      log.info("Config change transaction is ended by a reboot, the boot applies the persisted config");
-      await this._finish(STATE_REVERTED, "reboot");
+      log.info("Config change transaction is cut off by a reboot, it ends once the boot applies the persisted config");
+      this.bootRevert = true;
       return true;
     }
     log.info("Reverting config change transaction left open by a restart of FireRouter, the network may still run its config");
-    // the new process does not know the rules the old one added, preparing the environment starts them afresh, as an upgrade does
-    await ns.prepareEnvironment().catch((err) => {
+    // the new process does not know the rules the old one added, preparing the environment starts them afresh, as an upgrade does.
+    // A following init_network_config, e.g. of an upgrade, then need not prepare again, which would empty the chains under
+    // plugins that remember what they added there
+    const prepared = await ns.prepareEnvironment().then(() => true).catch((err) => {
       log.error("Failed to prepare network environment", err.message);
+      return false;
     });
+    if (prepared)
+      await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
     await this._revert(activeConfig, "restart");
-    // as after the dry run of a normal start, a following apply_current_config, e.g. of an upgrade, applies everything again
-    pl.markAllForReapply();
     return true;
   }
 }

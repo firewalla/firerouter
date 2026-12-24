@@ -51,7 +51,7 @@ const T_REVERT_TIMEOUT_MAX_SEC = 1200; // non-transaction changes are rejected w
 
 
 router.get('/active', async (req, res, next) => {
-  const config = await ncm.getActiveConfig(txn.isOpen());
+  const config = await txn.getEffectiveConfig();
   if(config) {
     res.json(config);
   } else {
@@ -428,6 +428,8 @@ router.post('/apply_current_config',
             res.status(200).json({errors: errors});
           }
         }
+        // after the answer, so the boot goes on while the services of a transaction cut off by a reboot are checked
+        await txn.bootApplied(errors);
       } else {
         res.status(404).send("Network config is not set.");
       }

@@ -31,7 +31,7 @@ const { getRestarter } = require('../../util/service_restarter.js');
 describe('Test LAN service status', function() {
   const NOW = 1000;
   const originals = {};
-  let instances, procStarts, hostapdPending, applyInProgress, reapplyPending;
+  let instances, procStarts, hostapdPending, applyInProgress, reapplyPending, apPaused, requiredHostapd;
 
   // systemctl show output for units given as [name, ActiveState, seconds active]
   const show = (units) => units.map(([name, state, up]) =>
@@ -51,10 +51,13 @@ describe('Test LAN service status', function() {
     hostapdPending = false;
     applyInProgress = false;
     reapplyPending = false;
+    apPaused = false;
+    requiredHostapd = [];
     pl.getPluginInstances = (category) => instances[category];
     pl.isApplyInProgress = () => applyInProgress;
     pl.isReapplyPending = () => reapplyPending;
-    platformLoader.getPlatform = () => ({ isHostapdRestartPending: () => hostapdPending });
+    platformLoader.getPlatform = () => ({ isHostapdRestartPending: () => hostapdPending, isAPPaused: () => apPaused,
+      getRequiredHostapdUnits: () => requiredHostapd });
     serviceStatus._uptime = async () => NOW;
     serviceStatus._processStartSec = async (pid) => procStarts[pid] === undefined ? null : procStarts[pid];
     stub.outputFor("systemctl list-units", "");
@@ -136,6 +139,24 @@ describe('Test LAN service status', function() {
     expect(byName(status)["firerouter_hostapd@wlan0"].healthy).to.equal(true);
     expect(byName(status)["firerouter_hostapd@wlan1"]).to.deep.equal({ name: "firerouter_hostapd@wlan1", state: "activating", healthy: false });
     expect(status.ok).to.equal(false);
+  });
+
+  it('should require the hostapd units the config needs, loaded or not', async () => {
+    requiredHostapd = ["firerouter_hostapd@wlan0", "firerouter_hostapd@wlan1"];
+    stub.outputFor("systemctl list-units", "firerouter_hostapd@wlan0.service loaded inactive dead x\n");
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"],
+      ["firerouter_hostapd@wlan0", "inactive"], ["firerouter_hostapd@wlan1", "inactive"]]));
+    const status = await serviceStatus.getStatus();
+    expect(status.ok).to.equal(false);
+    expect(byName(status)["firerouter_hostapd@wlan0"].healthy).to.equal(false);
+    expect(byName(status)["firerouter_hostapd@wlan1"]).to.deep.equal({ name: "firerouter_hostapd@wlan1", state: "inactive", healthy: false });
+  });
+
+  it('should count a paused AP band as pending, unless asked not to wait for it', async () => {
+    stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"]]));
+    apPaused = true;
+    expect((await serviceStatus.getStatus()).pending).to.equal(true);
+    expect((await serviceStatus.getStatus({ ignorePausedAP: true })).ok).to.equal(true);
   });
 
   for (const [what, set] of [

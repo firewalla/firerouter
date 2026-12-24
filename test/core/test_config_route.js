@@ -245,6 +245,7 @@ describe('Test config service routes', function() {
     const originalMarkAll = pl.markAllForReapply;
     const originalWait = serviceStatus.waitUntilOk;
     const originalPrepare = ns.prepareEnvironment;
+    const originalMarkPrepared = txn._markPrepared;
     let timers, callbacks, validated, applied, saved, store, lockTail, records, delays, markedAll, serviceResults, prepared;
 
     beforeEach(() => {
@@ -262,6 +263,7 @@ describe('Test config service routes', function() {
       serviceStatus.waitUntilOk = async () => serviceResults.shift() || [];
       prepared = 0;
       ns.prepareEnvironment = async () => { prepared++; };
+      txn._markPrepared = async () => {};
       timers = [];
       callbacks = [];
       validated = [];
@@ -303,6 +305,8 @@ describe('Test config service routes', function() {
       pl.markAllForReapply = originalMarkAll;
       serviceStatus.waitUntilOk = originalWait;
       ns.prepareEnvironment = originalPrepare;
+      txn._markPrepared = originalMarkPrepared;
+      txn.bootRevert = false;
     });
 
     const post = async (body) => {
@@ -671,13 +675,42 @@ describe('Test config service routes', function() {
         expect(applied).to.have.length(0);
       });
 
-      it('should dry-run the candidate after a reboot and leave the apply to the boot', async () => {
+      it('should dry-run the candidate after a reboot and end the transaction once the boot has applied', async () => {
         records.push(pending({ bootId: 'boot-0' }));
         expect(await txn.recover(active)).to.equal(true);
-        expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'reboot', errors: [] });
+        expect(last()).to.include({ transID: 't1', state: 'pending' }, 'not reverted before the boot applies');
         expect(dryRuns).to.deep.equal([{ interface: {}, candidate: true, ncid: 'n-new' }]);
         expect(applied).to.have.length(0);
         expect(prepared).to.equal(0);
+        const res = createResponse();
+        await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+        expect(res.statusCalls).to.deep.equal([200]);
+        expect(applied).to.deep.equal([{ interface: {}, persisted: true, ncid: 'n-old' }]);
+        expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'reboot', errors: [] });
+        await txn.bootApplied([]);
+        expect(records.filter(r => r.reason === 'reboot')).to.have.length(1, 'only the boot apply ends it');
+      });
+
+      it('should record a reboot whose boot apply or services fail', async () => {
+        records.push(pending({ bootId: 'boot-0' }));
+        expect(await txn.recover(active)).to.equal(true);
+        await txn.bootApplied(['wan failed']);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['wan failed'] });
+        records.push(pending({ bootId: 'boot-0' }));
+        expect(await txn.recover(active)).to.equal(true);
+        serviceResults = [['service firerouter_dhcp is failed']];
+        await txn.bootApplied([]);
+        expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['service firerouter_dhcp is failed'] });
+      });
+
+      it('should let a new transaction replace one cut off by a reboot', async () => {
+        records.push(pending({ bootId: 'boot-0' }));
+        expect(await txn.recover(active)).to.equal(true);
+        ncm.tryApplyConfig = async (config) => { applied.push(config); return []; };
+        expect((await append({ transID: 't2' })).statusCalls).to.deep.equal([200]);
+        await txn.bootApplied([]);
+        expect(last()).to.include({ transID: 't2', state: 'pending' });
+        expect((await post({ transactionOp: 'commit', transID: 't2' })).statusCalls).to.deep.equal([200]);
       });
 
       it('should dry-run the candidate, prepare and apply the persisted config after a restart in the same boot', async () => {
@@ -689,13 +722,24 @@ describe('Test config service routes', function() {
           order.push(`${dryRun ? 'dry run' : 'apply'} ${config.ncid} rollback=${rollback}`);
           return tryApply(config, dryRun);
         };
+        txn._markPrepared = async () => { order.push('mark prepared'); };
         pl.markAllForReapply = () => { order.push('mark all'); };
         expect(await txn.recover(active)).to.equal(true);
-        expect(order).to.deep.equal(['dry run n-new rollback=false', 'prepare', 'apply n-old rollback=false', 'mark all']);
+        expect(order).to.deep.equal(['dry run n-new rollback=false', 'prepare', 'mark prepared', 'apply n-old rollback=false']);
         expect(dryRuns).to.deep.equal([{ interface: {}, candidate: true, ncid: 'n-new' }]);
         expect(applied).to.deep.equal([active]);
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'restart', errors: [] });
         expect(txn.isOpen()).to.equal(false);
+      });
+
+      it('should not mark the environment prepared when preparing it fails', async () => {
+        records.push(pending());
+        let marked = 0;
+        txn._markPrepared = async () => { marked++; };
+        ns.prepareEnvironment = async () => { throw new Error('prepare failed'); };
+        expect(await txn.recover(active)).to.equal(true);
+        expect(marked).to.equal(0);
+        expect(applied).to.deep.equal([active]);
       });
 
       it('should record a restart revert that fails after the retry', async () => {
@@ -706,7 +750,7 @@ describe('Test config service routes', function() {
         };
         expect(await txn.recover(active)).to.equal(true);
         expect(applied).to.have.length(2);
-        expect(markedAll).to.equal(2, 'once for the retry, once to leave the plugins as a normal start does');
+        expect(markedAll).to.equal(1, 'for the retry');
         expect(last()).to.deep.include({ state: 'revert_failed', reason: 'restart', errors: ['wan failed'] });
       });
     });
