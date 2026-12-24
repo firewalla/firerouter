@@ -647,9 +647,7 @@ class BridgePortStateSync {
   // Returns the STP port state number, null if physicalIntf has no native bridge master,
   // or undefined if the state file exists but could not be read (caller should skip).
   static async getNativeBridgePortState(physicalIntf) {
-    const nativeBridge = await fsp.readlink(`/sys/class/net/${physicalIntf}/master`)
-      .then(p => p.split('/').pop())
-      .catch(() => null);
+    const nativeBridge = await util.getBridgeMaster(physicalIntf);
     if (!nativeBridge) return null;
     return BridgePortStateSync.readBrifState(nativeBridge, physicalIntf);
   }
@@ -671,7 +669,7 @@ class BridgePortStateSync {
     const allIntfs = await fsp.readdir('/sys/class/net/').catch(() => []);
     const vlanIntfs = allIntfs.filter(i => i.startsWith(`${physicalIntf}.`));
     for (const vlanIntf of vlanIntfs) {
-      const vlanMaster = await fsp.readlink(`/sys/class/net/${vlanIntf}/master`).then(p => p.split('/').pop()).catch(() => null);
+      const vlanMaster = await util.getBridgeMaster(vlanIntf);
       const current = vlanMaster ? await BridgePortStateSync.readBrifState(vlanMaster, vlanIntf) : undefined;
       if (current === targetNum) continue;
       await execFile("sudo", ["bridge", "link", "set", "dev", vlanIntf, "state", targetState])

@@ -1325,16 +1325,26 @@ class NetworkConfigManager {
   }
 
   // waits for a redis save to disk begun after the writes so far, so they survive a power cut; throws if it fails or takes longer
-  // than timeout. Transactions use it, ordinary saves keep the deferred background save
+  // than timeout, counting every redis call and the sync. Transactions use it, ordinary saves keep the deferred background save
   async saveRedisToDisk(timeout = 15000, client = rclient) {
-    const started = Date.now();
+    let timer = null;
+    let late = false;
+    const deadline = new Promise((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`redis save to disk did not finish in ${timeout / 1000} seconds`)), timeout);
+    });
+    try {
+      await Promise.race([this._saveRedisToDisk(client, () => late), deadline]);
+    } finally {
+      late = true;
+      clearTimeout(timer);
+    }
+  }
+
+  async _saveRedisToDisk(client, isLate) {
     const saving = async () => /rdb_bgsave_in_progress:1/.test(await client.infoAsync("persistence"));
     const waitIdle = async () => {
-      while (await saving()) {
-        if (Date.now() - started > timeout)
-          throw new Error(`redis save to disk did not finish in ${timeout / 1000} seconds`);
+      while (!isLate() && await saving())
         await util.delay(100);
-      }
     };
     for (let attempt = 0; ; attempt++) {
       await waitIdle();

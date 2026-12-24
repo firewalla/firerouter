@@ -436,6 +436,11 @@ function findControlChar(obj, path = "") {
   return null;
 }
 
+// the bridge an interface is a port of, from sysfs, or null
+async function getBridgeMaster(intf) {
+  return require('fs').promises.readlink(`/sys/class/net/${intf}/master`).then((p) => p.split('/').pop(), () => null);
+}
+
 // written to a temp file and renamed, so a reader never sees the file missing or half written. durable: on disk, the rename
 // included, before it returns
 async function writeFileAtomic(path, content, {mode, durable = false} = {}) {
@@ -466,6 +471,7 @@ module.exports = {
   expectWpaCliOK: expectWpaCliOK,
   wpaCliFailureMessage: wpaCliFailureMessage,
   writeFileAtomic: writeFileAtomic,
+  getBridgeMaster: getBridgeMaster,
   extend: extend,
   delay: delay,
   wrapIptables: wrapIptables,

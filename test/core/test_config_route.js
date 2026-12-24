@@ -604,6 +604,16 @@ describe('Test config service routes', function() {
       expect(journal.committed).to.include({ second: 1 });
     });
 
+    it('should not acknowledge a commit that reached no disk, neither the journal nor redis', async () => {
+      expect((await append({ second: 1 })).statusCalls).to.deep.equal([200]);
+      diskError = 'redis save to disk failed';
+      ncm.saveTransactionJournal = async () => { throw new Error('ENOSPC'); };
+      const res = await commit();
+      expect(res.statusCalls).to.deep.equal([500]);
+      expect(res.jsonCalls[0].errors).to.deep.equal(['the commit is not on disk, a power cut would lose it: redis save to disk failed']);
+      expect(last()).to.deep.include({ state: 'committed', errors: ['the commit is not on disk, a power cut would lose it: redis save to disk failed'] });
+    });
+
     // a power cut leaves redis with what it last saved to disk, the journal is synced on every write
     const powerCut = () => { store = clone(disk); };
 
@@ -971,11 +981,15 @@ describe('Test config service routes', function() {
         expect(applied).to.have.length(0);
       });
 
-      it('should put back the newer outcome when a client reused its transID', async () => {
-        journal = { transID: 't1', outcome: { transID: 't1', state: 'committed', reason: 'commit', endedAt: 20 } };
-        records.push({ transID: 't1', state: 'reverted', reason: 'timeout', endedAt: 10, errors: [] });
+      it('should put back the newer outcome when a client reused its transID, even after the clock stepped back', async () => {
+        txn.seq = 0;
+        journal = { transID: 't1', seq: 3, outcome: { transID: 't1', seq: 3, state: 'reverted', reason: 'revert', endedAt: 10 } };
+        records.push({ transID: 't1', seq: 2, state: 'committed', reason: 'commit', endedAt: 20, errors: [] });
         expect(await txn.recover(activeConfig)).to.equal(false);
-        expect(last()).to.include({ state: 'committed', endedAt: 20 });
+        expect(last()).to.include({ state: 'reverted', seq: 3 });
+        records.length = 0;
+        expect((await append({ transID: 't1' })).statusCalls).to.deep.equal([200]);
+        expect(last()).to.include({ seq: 4 }, 'the next attempt follows both');
       });
 
       it('should put the outcome kept in the journal back into redis', async () => {
@@ -1003,6 +1017,25 @@ describe('Test config service routes', function() {
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'reboot', errors: [] });
         expect(await txn.bootApplied(activeConfig, [])).to.deep.equal([]);
         expect(records.filter(r => r.reason === 'reboot')).to.have.length(1, 'only the boot apply ends it');
+      });
+
+      it('should check the bridges on the first apply after a reboot, retrying when a member is left out', async () => {
+        cut({ bootId: 'boot-0' });
+        store[false] = { interface: { bridge: { br0: { enabled: true, intf: ['eth1', 'eth2'] } } }, persisted: true, ncid: 'n-old' };
+        expect(await txn.recover(store[false])).to.equal(true);
+        const originalBridgeOf = txn._bridgeOf;
+        let round = 0;
+        ncm.tryApplyConfig = async (config, dryRun) => { if (!dryRun) { applied.push(clone(config)); round++; } return []; };
+        txn._bridgeOf = async (intf) => intf === 'eth2' && round < 2 ? null : 'br0';
+        try {
+          const res = createResponse();
+          await getHandler('/apply_current_config')({ body: {}, url: '/apply_current_config' }, res, () => {});
+          expect(res.statusCalls).to.deep.equal([200]);
+          expect(markedAll).to.equal(1, 'eth2 outside br0 sent the rollback to its retry');
+          expect(last()).to.deep.include({ state: 'reverted', reason: 'reboot', errors: [] });
+        } finally {
+          txn._bridgeOf = originalBridgeOf;
+        }
       });
 
       it('should answer the boot with the checked rollback, so a first apply its retry repairs keeps the boot going', async () => {
@@ -1071,6 +1104,32 @@ describe('Test config service routes', function() {
         expect(txn.isBootRevert()).to.equal(false, 'writes no longer wait');
       });
 
+      it('should end a reboot-cut transaction when the boot would stop waiting for the environment', async () => {
+        const hrtime = process.hrtime;
+        let seconds = 40;
+        process.hrtime = (start) => start ? [seconds, 0] : hrtime();
+        try {
+          cut({ bootId: 'boot-0' });
+          expect(await txn.recover(activeConfig)).to.equal(true);
+          let attempts = 0;
+          ns.prepareEnvironment = async () => { attempts++; throw new Error('slow'); };
+          let res = createResponse();
+          await getHandler('/prepare_env')({ body: {}, url: '/prepare_env' }, res, () => {});
+          expect(attempts).to.equal(1, 'no retry the boot would not wait for');
+          expect(last()).to.deep.include({ state: 'revert_failed', reason: 'reboot', errors: ['network environment is not prepared: slow'] });
+          cut({ bootId: 'boot-0' });
+          expect(await txn.recover(activeConfig)).to.equal(true);
+          seconds = 61;
+          ns.prepareEnvironment = async () => {};
+          res = createResponse();
+          await getHandler('/prepare_env')({ body: {}, url: '/prepare_env' }, res, () => {});
+          expect(last()).to.deep.include({ state: 'revert_failed', errors: ['network environment took over 60 seconds to prepare, boot stopped waiting'] });
+          expect(txn.isBootRevert()).to.equal(false);
+        } finally {
+          process.hrtime = hrtime;
+        }
+      });
+
       it('should retry the cleanup of the first candidate, and report it when it keeps failing', async () => {
         cut({ applied: first, staged: second });
         let cleanupAttempts = 0;
@@ -1085,16 +1144,13 @@ describe('Test config service routes', function() {
         expect(last()).to.deep.include({ state: 'revert_failed', reason: 'restart', errors: ['first candidate not removed: vlan busy'] });
       });
 
-      it('should put back the config to roll back to when redis lost it', async () => {
+      it('should keep a saved config that differs from the pending target, as a release without the journal saved it', async () => {
         cut({ target: { interface: {}, persisted: true, ncid: 'n-old' } });
-        store[false] = { interface: {}, older: true, ncid: 'n-older' };
-        await txn.restorePersisted();
-        expect(store[false]).to.deep.equal({ interface: {}, persisted: true, ncid: 'n-old' });
-        store[false] = { interface: {}, candidate: true, ncid: 'n-new' };
-        journal.applied = clone(cand);
+        store[false] = { interface: {}, downgraded: true, ncid: 'n-older-release' };
         const savedCount = saved.length;
         await txn.restorePersisted();
-        expect(saved).to.have.length(savedCount, 'a commit that reached redis is left alone');
+        expect(saved).to.have.length(savedCount);
+        expect(store[false]).to.include({ downgraded: true });
       });
 
       it('should put back a committed config that redis lost, and leave a later save alone', async () => {

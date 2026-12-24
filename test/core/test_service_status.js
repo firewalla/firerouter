@@ -343,5 +343,8 @@ describe('Test the redis save to disk of a transaction', function() {
     client = { infoAsync: async () => 'rdb_bgsave_in_progress:1', bgsaveAsync: async () => {} };
     error = await ncm.saveRedisToDisk(300, client).then(() => null, (err) => err.message);
     expect(error).to.equal('redis save to disk did not finish in 0.3 seconds');
+    client = { infoAsync: () => new Promise(() => {}), bgsaveAsync: async () => {} };
+    error = await ncm.saveRedisToDisk(300, client).then(() => null, (err) => err.message);
+    expect(error).to.equal('redis save to disk did not finish in 0.3 seconds', 'a redis call that never answers counts too');
   });
 });

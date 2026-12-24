@@ -121,6 +121,8 @@ class ConfigTransaction {
     const target = extending ? this.journal.target : await ncm.getActiveConfig(false);
     const applied = extending ? this.journal.applied : null;
     const bootId = await this._bootId();
+    // orders attempts that reuse a transID without trusting the clock
+    const seq = extending && this.record && this.record.seq ? this.record.seq : (this.seq = (this.seq || 0) + 1);
     // the saved config to roll back to reaches the disk before anything changes, so a power cut cannot leave redis with an older
     // one; the journal and the record saved below need not wait, they are synced or kept in the journal
     if (!extending) {
@@ -128,8 +130,8 @@ class ConfigTransaction {
         throw new Error(`the saved config could not be made durable before the transaction, nothing is applied: ${err.message}`);
       });
     }
-    await this._saveJournal({transID, bootId, target, applied, staged: config});
-    await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId});
+    await this._saveJournal({transID, seq, bootId, target, applied, staged: config});
+    await this._saveRecord({transID, seq, state: STATE_PENDING, since, deadline: now + timeout, bootId});
   }
 
   // opens the transaction once its config is applied, or extends it with a new window; only now /active shows the candidate
@@ -168,14 +170,19 @@ class ConfigTransaction {
 
   // saves the applied candidate as the persisted config; the journal keeps it until then and after, as redis saves to disk only
   // seconds later
+  // returns errors if the commit reached no disk at all, neither through the journal nor through redis
   async commit(config) {
-    await this._finish(STATE_COMMITTED, "commit", [], {committed: config, target: this.journal && this.journal.target});
+    const journalSaved = await this._finish(STATE_COMMITTED, "commit", [], {committed: config, target: this.journal && this.journal.target});
     await ncm.saveConfig(config, false);
     // on disk before the client hears of the commit; if not, the journal keeps the committed config for the next start
-    await ncm.saveRedisToDisk().catch(async (err) => {
-      log.error("Failed to save the committed config to disk, the transaction journal keeps it", err.message);
-      await this._saveRecord(Object.assign({}, this.record, {errors: [`the committed config is not on disk yet, the journal keeps it: ${err.message}`]}));
-    });
+    const diskError = await ncm.saveRedisToDisk().then(() => null, (err) => err);
+    if (!diskError)
+      return [];
+    const errors = [journalSaved ? `the committed config is not on disk yet, the journal keeps it: ${diskError.message}`
+      : `the commit is not on disk, a power cut would lose it: ${diskError.message}`];
+    log.error("Failed to save the committed config to disk", errors);
+    await this._saveRecord(Object.assign({}, this.record, {errors}));
+    return journalSaved ? [] : errors;
   }
 
   async committed() {
@@ -211,9 +218,11 @@ class ConfigTransaction {
     const record = Object.assign(_.omit(this.record, ["deadline"]), {state, reason, endedAt: Date.now()});
     if (state !== STATE_COMMITTED)
       record.errors = errors;
-    await this._saveJournal(Object.assign({transID: record.transID, outcome: record}, journalExtra)).catch((err) => {
-      log.error("Failed to save the outcome of the config transaction to its journal", err.message);
-    });
+    const journalSaved = await this._saveJournal(Object.assign({transID: record.transID, seq: record.seq, outcome: record}, journalExtra))
+      .then(() => true, (err) => {
+        log.error("Failed to save the outcome of the config transaction to its journal", err.message);
+        return false;
+      });
     this.journal = null;
     await this._saveRecord(record);
     if (state !== STATE_COMMITTED) {
@@ -227,6 +236,7 @@ class ConfigTransaction {
     // after the config lock this runs under is released, as the deferred work takes it itself
     for (const fn of deferred)
       setImmediate(() => Promise.resolve().then(fn).catch((err) => log.error("Failed to run work deferred by a config transaction", err.message)));
+    return journalSaved;
   }
 
   // errors of the apply, or of the LAN services or bridge ports that did not come back after it. Once applied, /active shows the
@@ -245,7 +255,7 @@ class ConfigTransaction {
   async _bridgeOf(intf) {
     if (!await fsp.access(`/sys/class/net/${intf}`).then(() => true, () => false))
       return undefined;
-    return fsp.readlink(`/sys/class/net/${intf}/master`).then((link) => link.split("/").pop(), () => null);
+    return util.getBridgeMaster(intf);
   }
 
   // the bridge plugin only logs a member it failed to attach, so a present member outside its bridge is looked for here; an AP
@@ -302,7 +312,8 @@ class ConfigTransaction {
       return errors;
     }
     this.lastApplyErrors = errors || [];
-    await this._revert(config, "reboot", {firstErrors: _.isEmpty(errors) ? await this._waitForServices() : errors});
+    const firstErrors = _.isEmpty(errors) ? (await this._waitForServices()).concat(await this._checkBridges(config)) : errors;
+    await this._revert(config, "reboot", {firstErrors});
     this._setBootRevert(false);
     return this.lastApplyErrors;
   }
@@ -312,23 +323,17 @@ class ConfigTransaction {
     await this.bootApplied(null, errors, false);
   }
 
-  // at start, before anything reads the persisted config: puts back what redis lost in a power cut, the config the transaction
-  // rolls back to, or the committed one
+  // at start, before anything reads the persisted config: puts back a committed config whose save to disk failed. The config a
+  // transaction rolls back to is on disk before it applies anything, so redis holding something else is a later save, kept
   async restorePersisted() {
     const journal = await ncm.getTransactionJournal();
-    if (!journal || !journal.target)
+    if (!journal || !journal.outcome || !journal.committed || !journal.target)
       return;
     const persisted = await ncm.getActiveConfig(false);
     const ncid = persisted && persisted.ncid;
-    if (journal.outcome) {
-      // the commit, whose outcome the journal has, did not reach the disk with redis
-      if (journal.committed && ncid === journal.target.ncid && journal.committed.ncid !== ncid) {
-        log.info("Restore the committed config redis lost, ncid", journal.committed.ncid);
-        await ncm.saveConfig(journal.committed, false);
-      }
-    } else if (ncid !== journal.target.ncid && !(journal.applied && ncid === journal.applied.ncid)) {
-      log.info("Restore the config the transaction rolls back to, which redis lost, ncid", journal.target.ncid);
-      await ncm.saveConfig(journal.target, false);
+    if (ncid === journal.target.ncid && journal.committed.ncid !== ncid) {
+      log.info("Restore the committed config redis lost, ncid", journal.committed.ncid);
+      await ncm.saveConfig(journal.committed, false);
     }
   }
 
@@ -377,10 +382,11 @@ class ConfigTransaction {
   async recover(activeConfig) {
     const journal = await ncm.getTransactionJournal();
     const record = await ncm.getTransactionRecord();
+    this.seq = Math.max(this.seq || 0, (journal && journal.seq) || 0, (record && record.seq) || 0);
     if (journal && journal.outcome) {
-      // redis may have lost the record of the last transaction, the journal keeps it
-      // a client may reuse its transID, so the end time tells which attempt redis kept
-      if (!record || record.transID !== journal.outcome.transID || record.state === STATE_PENDING || (record.endedAt || 0) < journal.outcome.endedAt)
+      // redis may have lost the record of the last transaction, the journal keeps it; a client may reuse its transID, so the
+      // sequence tells which attempt redis kept
+      if (!record || record.transID !== journal.outcome.transID || record.state === STATE_PENDING || (record.seq || 0) < (journal.outcome.seq || 0))
         await this._saveRecord(journal.outcome);
       return false;
     }

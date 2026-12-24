@@ -309,9 +309,9 @@ router.post('/set',
         switch (transactionOp) {
           case T_OP_COMMIT:
             newConfig = await ncm.getActiveConfig(true);
-            await txn.commit(newConfig); // save transaction config to persisted config
+            const commitErrors = await txn.commit(newConfig); // save transaction config to persisted config
             log.info("Commit config change transaction, ncid", newConfig.ncid);
-            res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
+            res.status(_.isEmpty(commitErrors) ? 200 : 500).json({errors: commitErrors, "ncid": newConfig.ncid || ""});
             return;
           case T_OP_REVERT: {
             log.info("Manually revert back to previous persisted config");
@@ -380,20 +380,25 @@ router.post('/set',
     });
   });
 
+// fireboot gives up on prepare_env after this many seconds and then skips apply_current_config
+const BOOT_PREPARE_WAIT = 60;
+
 router.post('/prepare_env',
   jsonParser,
   async (req, res, next) => {
     const t1 = Date.now() / 1000;
+    const started = process.hrtime();
+    const elapsed = () => { const [s, ns] = process.hrtime(started); return s + ns / 1e9; };
     let error = await ns.prepareEnvironment().then(() => null, (err) => err);
-    // the rollback of a transaction cut off by a reboot runs in the apply after this, so a failure gets one more try, and
-    // ends the transaction if it stays
-    if (error && txn.isBootRevert()) {
+    // the rollback of a transaction cut off by a reboot runs in the apply after this, so a failure gets one more try if it fits
+    // in fireboot's wait, and the transaction ends if the apply won't come
+    if (error && txn.isBootRevert() && 2 * elapsed() + 2 < BOOT_PREPARE_WAIT - 5) {
       log.error("Failed to prepare network environment, trying once more for the rollback of the transaction cut off by a reboot", error.message);
       await util.delay(2000);
       error = await ns.prepareEnvironment().then(() => null, (err) => err);
-      if (error)
-        await txn.bootPrepareFailed([`network environment is not prepared: ${error.message}`]);
     }
+    if (txn.isBootRevert() && (error || elapsed() > BOOT_PREPARE_WAIT))
+      await txn.bootPrepareFailed([error ? `network environment is not prepared: ${error.message}` : `network environment took over ${BOOT_PREPARE_WAIT} seconds to prepare, boot stopped waiting`]);
     if (error) {
       log.error(req.url, error);
       res.status(500).json({errors: [error.message]});

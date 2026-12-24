@@ -911,8 +911,7 @@ class OrangePlatform extends Platform {
       if (!bridge)
         continue;
       const intf = header.substring(header.indexOf("=") + 1);
-      const master = await fsp.readlink(`/sys/class/net/${intf}/master`).catch(() => null);
-      if (!master || master.split("/").pop() !== bridge)
+      if (await util.getBridgeMaster(intf) !== bridge)
         return false;
     }
     return true;
