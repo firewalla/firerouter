@@ -308,3 +308,40 @@ describe('Test the config transaction journal', function() {
     expect(fs.readdirSync(dir)).to.deep.equal(['plain.json']);
   });
 });
+
+describe('Test the redis save to disk of a transaction', function() {
+  const ncm = require('../../core/network_config_mgr.js');
+  const fakeRedis = (script) => {
+    const calls = [];
+    return {
+      calls,
+      infoAsync: async () => { calls.push('info'); return script.info.shift() || 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok'; },
+      bgsaveAsync: async () => { calls.push('bgsave'); const r = script.bgsave.shift(); if (r instanceof Error) throw r; return 'Background saving started'; }
+    };
+  };
+
+  it('should wait for a save running before it, start its own and wait for it to finish', async () => {
+    const client = fakeRedis({ info: ['rdb_bgsave_in_progress:1', 'rdb_bgsave_in_progress:0', 'rdb_bgsave_in_progress:1', 'rdb_bgsave_in_progress:0',
+      'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:ok'], bgsave: [] });
+    await ncm.saveRedisToDisk(5000, client);
+    expect(client.calls).to.deep.equal(['info', 'info', 'bgsave', 'info', 'info', 'info']);
+  });
+
+  it('should start another save when one was already in progress', async () => {
+    const client = fakeRedis({ info: [], bgsave: [new Error('ERR Background save already in progress')] });
+    await ncm.saveRedisToDisk(5000, client);
+    expect(client.calls.filter(c => c === 'bgsave')).to.have.length(2);
+  });
+
+  it('should fail when the save fails, cannot start, or takes too long', async () => {
+    let client = fakeRedis({ info: ['rdb_bgsave_in_progress:0', 'rdb_bgsave_in_progress:0', 'rdb_bgsave_in_progress:0\r\nrdb_last_bgsave_status:err'], bgsave: [] });
+    let error = await ncm.saveRedisToDisk(5000, client).then(() => null, (err) => err.message);
+    expect(error).to.equal('redis save to disk failed');
+    client = fakeRedis({ info: [], bgsave: [new Error('ERR MISCONF')] });
+    error = await ncm.saveRedisToDisk(5000, client).then(() => null, (err) => err.message);
+    expect(error).to.equal('redis save to disk could not start: ERR MISCONF');
+    client = { infoAsync: async () => 'rdb_bgsave_in_progress:1', bgsaveAsync: async () => {} };
+    error = await ncm.saveRedisToDisk(300, client).then(() => null, (err) => err.message);
+    expect(error).to.equal('redis save to disk did not finish in 0.3 seconds');
+  });
+});

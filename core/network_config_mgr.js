@@ -1324,6 +1324,35 @@ class NetworkConfigManager {
     }
   }
 
+  // waits for a redis save to disk begun after the writes so far, so they survive a power cut; throws if it fails or takes longer
+  // than timeout. Transactions use it, ordinary saves keep the deferred background save
+  async saveRedisToDisk(timeout = 15000, client = rclient) {
+    const started = Date.now();
+    const saving = async () => /rdb_bgsave_in_progress:1/.test(await client.infoAsync("persistence"));
+    const waitIdle = async () => {
+      while (await saving()) {
+        if (Date.now() - started > timeout)
+          throw new Error(`redis save to disk did not finish in ${timeout / 1000} seconds`);
+        await util.delay(100);
+      }
+    };
+    for (let attempt = 0; ; attempt++) {
+      await waitIdle();
+      try {
+        await client.bgsaveAsync();
+        break;
+      } catch (err) {
+        // a save already running may have started before the latest writes, so another one follows it
+        if (attempt > 0 || !/in progress/i.test(err.message))
+          throw new Error(`redis save to disk could not start: ${err.message}`);
+      }
+    }
+    await waitIdle();
+    if (!/rdb_last_bgsave_status:ok/.test(await client.infoAsync("persistence")))
+      throw new Error("redis save to disk failed");
+    await execFile("sync", []);
+  }
+
   _scheduleRedisBackgroundSave() {
     if (this.bgsaveTask)
       clearTimeout(this.bgsaveTask);

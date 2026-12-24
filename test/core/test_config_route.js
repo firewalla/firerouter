@@ -175,7 +175,7 @@ describe('Test config service routes', function() {
   // config at boot or on revert
   describe('validateConfig incoming option', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
-      'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'saveTransactionJournal'];
+      'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'saveTransactionJournal', 'saveRedisToDisk'];
     const plMethods = ['publishChangeApplied', 'publishIfaceChangeApplied'];
     const originals = {};
     const originalBootId = txn._bootId;
@@ -190,6 +190,7 @@ describe('Test config service routes', function() {
       validateCalls = [];
       ncm.saveTransactionRecord = async () => {};
       ncm.saveTransactionJournal = async () => {};
+      ncm.saveRedisToDisk = async () => {};
       pl.publishChangeApplied = async () => {};
       pl.publishIfaceChangeApplied = async () => {};
       txn._bootId = async () => "boot-1";
@@ -245,7 +246,7 @@ describe('Test config service routes', function() {
   describe('transactionTimeout', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
       'saveConfig', 'getActiveConfig', 'saveTransactionRecord', 'getTransactionRecord', 'saveTransactionJournal',
-      'getTransactionJournal'];
+      'getTransactionJournal', 'saveRedisToDisk'];
     const plMethods = ['publishChangeApplied', 'publishIfaceChangeApplied'];
     const originals = {};
     const originalSetTimeout = global.setTimeout;
@@ -257,7 +258,7 @@ describe('Test config service routes', function() {
     const originalPrepare = ns.prepareEnvironment;
     const originalMarkPrepared = txn._markPrepared;
     let timers, callbacks, validated, applied, saved, store, lockTail, records, delays, markedAll, serviceResults, prepared,
-      journals, journal, published;
+      journals, journal, published, disk, diskSaves, diskError;
     const clone = (o) => JSON.parse(JSON.stringify(o));
 
     beforeEach(() => {
@@ -270,6 +271,16 @@ describe('Test config service routes', function() {
       published = 0;
       ncm.saveTransactionJournal = async (j) => { journals.push(clone(j)); journal = clone(j); };
       ncm.getTransactionJournal = async () => journal ? clone(journal) : null;
+      // redis in memory is store, on disk is disk: a completed save copies one to the other
+      disk = null;
+      diskSaves = [];
+      diskError = null;
+      ncm.saveRedisToDisk = async () => {
+        diskSaves.push(applied.length);
+        if (diskError)
+          throw new Error(diskError);
+        disk = clone(store);
+      };
       pl.publishChangeApplied = async () => { published++; };
       pl.publishIfaceChangeApplied = async () => {};
       records = [];
@@ -560,6 +571,85 @@ describe('Test config service routes', function() {
       expect((await append({})).statusCalls).to.deep.equal([200]);
       expect((await commit()).statusCalls).to.deep.equal([200]);
       expect(published).to.equal(1, 'a commit changes nothing on the network');
+    });
+
+    it('should wait for redis to save to disk before the first apply and after a commit, not before an extension', async () => {
+      let journalsAtFirstSave = null;
+      ncm.saveRedisToDisk = async () => { diskSaves.push(applied.length); journalsAtFirstSave = journalsAtFirstSave || journals.length; };
+      expect((await append({ first: 1 })).statusCalls).to.deep.equal([200]);
+      expect(diskSaves).to.deep.equal([0], 'saved before anything is applied');
+      expect(journalsAtFirstSave).to.equal(0, 'before the journal');
+      expect((await append({ second: 1 })).statusCalls).to.deep.equal([200]);
+      expect(diskSaves).to.deep.equal([0], 'the target is on disk already');
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      expect(diskSaves).to.deep.equal([0, 2]);
+      expect(last()).to.not.have.property('errors');
+    });
+
+    it('should refuse an append when redis cannot save to disk, applying nothing', async () => {
+      diskError = 'redis save to disk did not finish in 15 seconds';
+      const res = await append({});
+      expect(res.statusCalls).to.deep.equal([500]);
+      expect(res.jsonCalls[0].errors[0]).to.equal('the saved config could not be made durable before the transaction, nothing is applied: redis save to disk did not finish in 15 seconds');
+      expect(applied).to.have.length(0);
+      expect(journals).to.have.length(0);
+      expect(txn.isOpen()).to.equal(false);
+    });
+
+    it('should record a commit whose save to disk failed, the journal keeping the committed config', async () => {
+      expect((await append({ second: 1 })).statusCalls).to.deep.equal([200]);
+      diskError = 'redis save to disk failed';
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      expect(last()).to.deep.include({ state: 'committed', errors: ['the committed config is not on disk yet, the journal keeps it: redis save to disk failed'] });
+      expect(journal.committed).to.include({ second: 1 });
+    });
+
+    // a power cut leaves redis with what it last saved to disk, the journal is synced on every write
+    const powerCut = () => { store = clone(disk); };
+
+    it('should keep a commit made right after an ordinary save through a power cut', async () => {
+      disk = clone(store);
+      // an ordinary save, which redis writes to disk only seconds later
+      expect((await post({ interface: {}, persisted: true, saved: 'app' })).statusCalls).to.deep.equal([200]);
+      expect(disk).to.not.deep.include({ false: { interface: {}, persisted: true, saved: 'app' } });
+      expect((await append({ candidate: 1 })).statusCalls).to.deep.equal([200]);
+      expect(disk[false]).to.include({ saved: 'app' }, 'the config to roll back to is on disk before the apply');
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      powerCut();
+      await txn.restorePersisted();
+      expect(store[false]).to.include({ candidate: 1 });
+    });
+
+    it('should put a commit whose save to disk failed back from the journal after a power cut', async () => {
+      disk = clone(store);
+      expect((await post({ interface: {}, persisted: true, saved: 'app' })).statusCalls).to.deep.equal([200]);
+      expect((await append({ candidate: 1 })).statusCalls).to.deep.equal([200]);
+      diskError = 'redis save to disk failed';
+      expect((await commit()).statusCalls).to.deep.equal([200]);
+      powerCut();
+      expect(store[false]).to.include({ saved: 'app' });
+      await txn.restorePersisted();
+      expect(store[false]).to.include({ candidate: 1 });
+    });
+
+    it('should count a bridge member left out of its bridge as a failed rollback, and leave AP interfaces to hostapd', async () => {
+      store[false] = { interface: { bridge: { br0: { enabled: true, intf: ['eth1', 'eth2', 'eth9', 'wlan0'] }, br5: { enabled: false, intf: ['eth5'] } } },
+        hostapd: { wlan0: {} }, persisted: true };
+      const originalBridgeOf = txn._bridgeOf;
+      const masters = [{ eth1: 'br0', eth2: null, eth9: undefined, wlan0: null, eth5: null }, { eth1: 'br0', eth2: 'br0', eth9: undefined, wlan0: null, eth5: null }];
+      let round = -1;
+      ncm.tryApplyConfig = async (config) => { applied.push(config); round++; return []; };
+      txn._bridgeOf = async (intf) => masters[Math.min(round, 1)][intf];
+      try {
+        expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+        round = -1;
+        await callbacks[0]();
+        expect(markedAll).to.equal(1, 'eth2 outside br0 sent the rollback to its retry');
+        expect(last()).to.deep.include({ state: 'reverted', reason: 'timeout', errors: [] });
+        expect(await txn._checkBridges(store[false])).to.deep.equal([]);
+      } finally {
+        txn._bridgeOf = originalBridgeOf;
+      }
     });
 
     it('should journal the committed config before redis saves it', async () => {

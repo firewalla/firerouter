@@ -121,6 +121,13 @@ class ConfigTransaction {
     const target = extending ? this.journal.target : await ncm.getActiveConfig(false);
     const applied = extending ? this.journal.applied : null;
     const bootId = await this._bootId();
+    // the saved config to roll back to reaches the disk before anything changes, so a power cut cannot leave redis with an older
+    // one; the journal and the record saved below need not wait, they are synced or kept in the journal
+    if (!extending) {
+      await ncm.saveRedisToDisk().catch((err) => {
+        throw new Error(`the saved config could not be made durable before the transaction, nothing is applied: ${err.message}`);
+      });
+    }
     await this._saveJournal({transID, bootId, target, applied, staged: config});
     await this._saveRecord({transID, state: STATE_PENDING, since, deadline: now + timeout, bootId});
   }
@@ -164,6 +171,11 @@ class ConfigTransaction {
   async commit(config) {
     await this._finish(STATE_COMMITTED, "commit", [], {committed: config, target: this.journal && this.journal.target});
     await ncm.saveConfig(config, false);
+    // on disk before the client hears of the commit; if not, the journal keeps the committed config for the next start
+    await ncm.saveRedisToDisk().catch(async (err) => {
+      log.error("Failed to save the committed config to disk, the transaction journal keeps it", err.message);
+      await this._saveRecord(Object.assign({}, this.record, {errors: [`the committed config is not on disk yet, the journal keeps it: ${err.message}`]}));
+    });
   }
 
   async committed() {
@@ -217,14 +229,42 @@ class ConfigTransaction {
       setImmediate(() => Promise.resolve().then(fn).catch((err) => log.error("Failed to run work deferred by a config transaction", err.message)));
   }
 
-  // errors of the apply, or of the LAN services that did not come back after it. Once applied, /active shows the persisted config
+  // errors of the apply, or of the LAN services or bridge ports that did not come back after it. Once applied, /active shows the
+  // persisted config
   async _applyAndCheck(config) {
     const errors = await ncm.tryApplyConfig(config, false, false).catch((err) => [err.message]);
     this.lastApplyErrors = errors || [];
     this.close();
     if (!_.isEmpty(errors))
       return errors;
-    return this._waitForServices();
+    const serviceErrors = await this._waitForServices();
+    return serviceErrors.concat(await this._checkBridges(config));
+  }
+
+  // the bridge an interface is in: null if none, undefined if the interface is absent
+  async _bridgeOf(intf) {
+    if (!await fsp.access(`/sys/class/net/${intf}`).then(() => true, () => false))
+      return undefined;
+    return fsp.readlink(`/sys/class/net/${intf}/master`).then((link) => link.split("/").pop(), () => null);
+  }
+
+  // the bridge plugin only logs a member it failed to attach, so a present member outside its bridge is looked for here; an AP
+  // interface is left to hostapd, which attaches it itself
+  async _checkBridges(config) {
+    const errors = [];
+    const aps = _.get(config, "hostapd") || {};
+    for (const [name, bridge] of Object.entries(_.get(config, ["interface", "bridge"]) || {})) {
+      if (bridge.enabled === false)
+        continue;
+      for (const member of bridge.intf || []) {
+        if (aps[member])
+          continue;
+        const master = await this._bridgeOf(member);
+        if (master !== undefined && master !== name)
+          errors.push(`bridge ${name} lacks its member ${member}`);
+      }
+    }
+    return errors;
   }
 
   // an AP band paused for the uplink resumes under the config lock a rollback holds, so it is not waited for
