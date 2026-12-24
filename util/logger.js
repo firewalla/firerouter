@@ -79,8 +79,8 @@ function hasTokenPin(value) {
     && /pin-value=/i.test(Buffer.from(value, "hex").toString("latin1"));
 }
 
-// a credential among the options of one value: WPS's pin= and new_key= in an EAP phase1. A value with a PKCS#11 token PIN is
-// masked whole, since libp11 takes spaces and the rest of the URI into the PIN
+// a credential among the options of one value, masked with the whole value: WPS's pin= and new_key= in an EAP phase1, which
+// wpa_supplicant finds anywhere in it, and a PKCS#11 token PIN, as libp11 takes spaces and the rest of the URI into the PIN
 function isPhase1(key) {
   return _.isString(key) && key.trim() === "phase1";
 }
@@ -88,8 +88,8 @@ function isPhase1(key) {
 function maskSecretOptions(key, value) {
   if (hasTokenPin(value))
     return "*** redacted ***";
-  if (isPhase1(key))
-    return value.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
+  if (isPhase1(key) && /pin=|new_key=/.test(value))
+    return "*** redacted ***";
   return value;
 }
 
