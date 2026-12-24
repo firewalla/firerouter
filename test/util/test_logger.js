@@ -67,7 +67,9 @@ describe('Test logger redaction', function() {
           { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0" },
           { ssid: "token2", cert_id: "pkcs11:token=box?pin-value=S3cret?pin2&module-name=p11" },
           { ssid: "token3", key_id: "706b637331313a746f6b656e3d626f783b6f626a6563743d6b65793f70696e2d76616c75653d5333637265742d686578", ca_cert_id: "pkcs11:token=box?pin-value=S3cret with spaces" },
-          { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" }
+          { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" },
+          { ssid: "escaped", key_id: "pkcs11:token=box?pin\\x2dvalue=S3cret-esc", cert2_id: "706b637331313a S3cret" },
+          { ssid: "wps2", key_mgmt: "WPS", phase1: ["pin=S3cret0002"] }
         ]
       }
     };

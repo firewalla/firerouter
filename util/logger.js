@@ -59,6 +59,8 @@ const keysToRedact = new Set([
   "auth_server_private_key_passwd", "acct_server_private_key_passwd", "imsi_identity",
   // its test: backend keeps the passwords inline
   "ext_password_backend",
+  // PKCS#11 ids, which may carry the token PIN in any of the string forms wpa_supplicant decodes
+  "key_id", "key2_id", "cert_id", "cert2_id", "ca_cert_id", "ca_cert2_id",
   // RADIUS attributes the box adds to requests, one may be a User-Name
   "radius_auth_req_attr", "radius_acct_req_attr",
   "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
@@ -79,10 +81,14 @@ function hasTokenPin(value) {
 
 // a credential among the options of one value: WPS's pin= and new_key= in an EAP phase1. A value with a PKCS#11 token PIN is
 // masked whole, since libp11 takes spaces and the rest of the URI into the PIN
+function isPhase1(key) {
+  return _.isString(key) && key.trim() === "phase1";
+}
+
 function maskSecretOptions(key, value) {
   if (hasTokenPin(value))
     return "*** redacted ***";
-  if (_.isString(key) && key.trim() === "phase1")
+  if (isPhase1(key))
     return value.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
   return value;
 }
@@ -99,7 +105,10 @@ function redactLog(obj, redactRequired = false, depth) {
     for (const key of Object.keys(obj)) {
       if (_.isFunction(obj[key]))
         continue;
-      if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
+      // wpa_supplicant turns a one-element array into the same phase1 setting as a string, so only a string is masked in place
+      if (isPhase1(key) && !_.isString(obj[key]))
+        objCopy[key] = "*** redacted ***";
+      else if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
         objCopy[key] = redactLog(obj[key], redactRequired || isSecretKey(key), depth + 1);
       else {
         if (redactRequired || isSecretKey(key))
