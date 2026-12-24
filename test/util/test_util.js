@@ -63,6 +63,10 @@ describe('Test util', function(){
       // 0x0a used to render as "a", shifting the decoding of everything after it
       expect(util.getHexStrArray("a\nb").join("")).to.be.equal("610a62");
     });
+
+    it('should reject a number without putting its value in the error', async()=> {
+      expect(() => util.getHexStrArray(12345678)).to.throw(TypeError).that.satisfies(err => !err.message.includes("12345678"));
+    });
   });
 
   describe('isValidUUID', function(){
@@ -113,6 +117,37 @@ describe('Test util', function(){
     it('should return false rather than throw on non strings', async()=> {
       for (const input of [null, undefined, "", 12345, {}, []])
         expect(util.isValidDNSName(input), `input ${JSON.stringify(input)}`).to.be.false;
+    });
+  });
+
+  describe('isValidIPCidr', function(){
+    it('should accept plain addresses and CIDRs', async()=> {
+      for (const input of ['239.1.1.0/24', '10.0.0.1', 'ff0e::/16', '2001:db8::1', '2001:db8::/64'])
+        expect(util.isValidIPCidr(input), `input ${input}`).to.be.true;
+    });
+
+    it('should reject an IPv6 zone id', async()=> {
+      for (const input of ['ff0e::/16%$(id)', 'ff0e::%$(id)/16', '2001:db8::/64%`id`', 'fe80::1%eth0'])
+        expect(util.isValidIPCidr(input), `input ${input}`).to.be.false;
+    });
+
+    it('should reject non-addresses', async()=> {
+      for (const input of [null, undefined, 1, '', '10.0.0.0/24;id', '2001:db8::/64 ;id', 'eth0'])
+        expect(util.isValidIPCidr(input), `input ${JSON.stringify(input)}`).to.be.false;
+    });
+
+    it('should take an interface name as zone only when allowed', async()=> {
+      expect(util.isValidIPCidr('fe80::1%eth0', 6, true)).to.be.true;
+      expect(util.isValidIPCidr('fe80::1%eth0.204', 6, true)).to.be.true;
+      for (const input of ['fe80::1%$(id)', 'fe80::1%eth0;id', 'fe80::1%a b', 'fe80::1%', 'fe80::1%verylonginterface0'])
+        expect(util.isValidIPCidr(input, 6, true), `input ${input}`).to.be.false;
+    });
+
+    it('should limit the family when af is given', async()=> {
+      expect(util.isValidIPCidr('10.0.0.1', 4)).to.be.true;
+      expect(util.isValidIPCidr('10.0.0.1', 6)).to.be.false;
+      expect(util.isValidIPCidr('2001:db8::1', 6)).to.be.true;
+      expect(util.isValidIPCidr('2001:db8::1', 4)).to.be.false;
     });
   });
 

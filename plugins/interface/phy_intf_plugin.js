@@ -17,6 +17,7 @@
 
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
 const r = require('../../util/firerouter.js');
+const log = require('../../util/logger.js')(__filename);
 const fs = require('fs');
 const Promise = require('bluebird');
 const { exec, execFile } = require('child-process-promise');
@@ -32,6 +33,12 @@ class PhyInterfacePlugin extends InterfaceBasePlugin {
   static async preparePlugin() {
     // override ethernet kernel module
     await platform.overrideEthernetKernelModule();
+    // after the driver reload above, which drops the ports for a moment, and before anything reads
+    // port names, a port that failed to probe gets its saved name back. Then the mapping is recorded,
+    // as fireboot records it only at boot, before an upgrade, and a box can run weeks before rebooting
+    await execFile("bash", ["-c", `source ${r.getFireRouterHome()}/platform/platform.sh && { remap_eth_interfaces; record_eth_interfaces; }`]).catch((err) => {
+      log.error("Failed to remap or record ethernet interfaces", err.message);
+    });
     // configure ethernet
     await platform.configEthernet();
     // copy dhclient hook script
