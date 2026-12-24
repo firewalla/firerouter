@@ -22,6 +22,8 @@ const ncm = require('../../core/network_config_mgr.js');
 const txn = require('../../core/config_transaction.js');
 const pl = require('../../plugins/plugin_loader.js');
 const util = require('../../util/util.js');
+const serviceStatus = require('../../core/service_status.js');
+const ns = require('../../core/network_setup.js');
 const configRouter = require('../../service/routes/config.js');
 
 describe('Test config service routes', function() {
@@ -176,6 +178,7 @@ describe('Test config service routes', function() {
       'saveConfig', 'getActiveConfig', 'saveTransactionRecord'];
     const originals = {};
     const originalBootId = txn._bootId;
+    const originalWait = serviceStatus.waitUntilOk;
     let validateCalls;
 
     beforeEach(() => {
@@ -184,6 +187,7 @@ describe('Test config service routes', function() {
       validateCalls = [];
       ncm.saveTransactionRecord = async () => {};
       txn._bootId = async () => "boot-1";
+      serviceStatus.waitUntilOk = async () => [];
       ncm.acquireConfigRWLock = async (callback) => callback();
       ncm.validateConfig = async (config, options) => {
         validateCalls.push(options);
@@ -199,6 +203,7 @@ describe('Test config service routes', function() {
       for (const m of methods)
         ncm[m] = originals[m];
       txn._bootId = originalBootId;
+      serviceStatus.waitUntilOk = originalWait;
     });
 
     const post = async (path, body) => {
@@ -213,12 +218,12 @@ describe('Test config service routes', function() {
       expect(validateCalls).to.deep.equal([{ incoming: true }]);
     });
 
-    it('should not validate the persisted config of a revert as incoming', async () => {
+    it('should apply the persisted config of a revert without validating it, as the automatic revert does', async () => {
       let res = await post('/set', { interface: {}, transactionOp: 'append', transID: 't1' });
       expect(res.statusCalls).to.deep.equal([200]);
       res = await post('/set', { transactionOp: 'revert', transID: 't1' });
       expect(res.statusCalls).to.deep.equal([200]);
-      expect(validateCalls).to.deep.equal([{ incoming: true }, { incoming: false }]);
+      expect(validateCalls).to.deep.equal([{ incoming: true }]);
     });
 
     it('should not validate the saved config of apply_current_config as incoming', async () => {
@@ -238,7 +243,9 @@ describe('Test config service routes', function() {
     const originalBootId = txn._bootId;
     const originalDelay = util.delay;
     const originalMarkAll = pl.markAllForReapply;
-    let timers, callbacks, validated, applied, saved, store, lockTail, records, delays, markedAll;
+    const originalWait = serviceStatus.waitUntilOk;
+    const originalPrepare = ns.prepareEnvironment;
+    let timers, callbacks, validated, applied, saved, store, lockTail, records, delays, markedAll, serviceResults, prepared;
 
     beforeEach(() => {
       for (const m of methods)
@@ -251,6 +258,10 @@ describe('Test config service routes', function() {
       txn._bootId = async () => "boot-1";
       util.delay = async (ms) => { delays.push(ms); };
       pl.markAllForReapply = () => { markedAll++; };
+      serviceResults = [];
+      serviceStatus.waitUntilOk = async () => serviceResults.shift() || [];
+      prepared = 0;
+      ns.prepareEnvironment = async () => { prepared++; };
       timers = [];
       callbacks = [];
       validated = [];
@@ -290,6 +301,8 @@ describe('Test config service routes', function() {
       txn._bootId = originalBootId;
       util.delay = originalDelay;
       pl.markAllForReapply = originalMarkAll;
+      serviceStatus.waitUntilOk = originalWait;
+      ns.prepareEnvironment = originalPrepare;
     });
 
     const post = async (body) => {
@@ -524,35 +537,78 @@ describe('Test config service routes', function() {
       expect(res.statusCalls).to.deep.equal([400]);
     });
 
-    it('should close the transaction as failed when an append fails to apply', async () => {
-      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['bad config']; };
+    // the candidate fails to apply, the persisted config applies
+    const failCandidate = () => {
+      const calls = [];
+      ncm.tryApplyConfig = async (config, dryRun, rollback) => {
+        applied.push(JSON.parse(JSON.stringify(config)));
+        calls.push(rollback);
+        return config.persisted ? [] : ['bad config'];
+      };
+      return calls;
+    };
+
+    it('should roll a failed append back the checked way', async () => {
+      const rollbacks = failCandidate();
       const res = await append({});
       expect(res.statusCalls).to.deep.equal([400]);
-      expect(last()).to.deep.include({ transID: 't1', state: 'failed', reason: 'apply_failed', errors: ['bad config'] });
+      expect(res.jsonCalls[0].errors).to.deep.equal(['bad config']);
+      expect(rollbacks).to.deep.equal([false, false], 'neither apply runs the unchecked rollback of tryApplyConfig');
+      expect(applied[1]).to.deep.equal({ interface: {}, persisted: true });
+      expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'apply_failed', errors: [] });
       const commitRes = await commit();
       expect(commitRes.statusCalls).to.deep.equal([400]);
       expect(commitRes.jsonCalls[0].errors[0]).to.match(/^No ongoing config change transaction/);
       expect(timers).to.have.length(0);
     });
 
-    it('should close an open transaction as failed when an extending append fails', async () => {
-      expect((await append({})).statusCalls).to.deep.equal([200]);
-      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['bad config']; };
+    it('should record a failed append whose rollback fails too', async () => {
+      ncm.tryApplyConfig = async (config) => { applied.push(config); return ['wan gone']; };
       expect((await append({})).statusCalls).to.deep.equal([400]);
-      expect(last()).to.include({ state: 'failed' });
-      expect((await commit()).statusCalls).to.deep.equal([400]);
-      await callbacks[0]();
-      expect(applied).to.have.length(2, 'the dropped timer does not revert again');
+      expect(applied).to.have.length(3, 'the candidate, the rollback and its one retry');
+      expect(markedAll).to.equal(1);
+      expect(last()).to.deep.include({ state: 'revert_failed', reason: 'apply_failed', errors: ['wan gone'] });
     });
 
-    it('should record a requested revert and its failure', async () => {
+    it('should close an open transaction when an extending append fails', async () => {
       expect((await append({})).statusCalls).to.deep.equal([200]);
-      expect((await revert()).statusCalls).to.deep.equal([200]);
+      failCandidate();
+      expect((await append({})).statusCalls).to.deep.equal([400]);
+      expect(last()).to.include({ state: 'reverted', reason: 'apply_failed' });
+      expect((await commit()).statusCalls).to.deep.equal([400]);
+      const count = applied.length;
+      await callbacks[0]();
+      expect(applied).to.have.length(count, 'the dropped timer does not revert again');
+    });
+
+    it('should run a requested revert like the automatic one and record its failure', async () => {
+      expect((await append({})).statusCalls).to.deep.equal([200]);
+      let res = await revert();
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(res.jsonCalls[0]).to.deep.equal({ errors: [], ncid: '' }, 'the persisted config keeps its ncid');
       expect(last()).to.deep.include({ state: 'reverted', reason: 'revert', errors: [] });
       expect((await append({})).statusCalls).to.deep.equal([200]);
       ncm.tryApplyConfig = async () => ['dhcp failed'];
-      expect((await revert()).statusCalls).to.deep.equal([400]);
+      res = await revert();
+      expect(res.statusCalls).to.deep.equal([400]);
+      expect(res.jsonCalls[0].errors).to.deep.equal(['dhcp failed']);
       expect(last()).to.deep.include({ state: 'revert_failed', reason: 'revert', errors: ['dhcp failed'] });
+    });
+
+    it('should retry a revert whose LAN services do not come back', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      serviceResults = [['service firerouter_dhcp is failed'], []];
+      await callbacks[0]();
+      expect(applied).to.have.length(3);
+      expect(markedAll).to.equal(1);
+      expect(last()).to.deep.include({ state: 'reverted', reason: 'timeout', errors: [] });
+    });
+
+    it('should record a revert whose LAN services stay down', async () => {
+      expect((await append({ transactionTimeout: 30 })).statusCalls).to.deep.equal([200]);
+      serviceResults = [['service firerouter_dhcp is failed'], ['service firerouter_dhcp is failed']];
+      await callbacks[0]();
+      expect(last()).to.deep.include({ state: 'revert_failed', reason: 'timeout', errors: ['service firerouter_dhcp is failed'] });
     });
 
     it('should refuse apply_current_config while a transaction is open', async () => {
@@ -615,17 +671,27 @@ describe('Test config service routes', function() {
         expect(applied).to.have.length(0);
       });
 
-      it('should record a reboot without applying anything', async () => {
+      it('should dry-run the candidate after a reboot and leave the apply to the boot', async () => {
         records.push(pending({ bootId: 'boot-0' }));
-        expect(await txn.recover(active)).to.equal(false);
+        expect(await txn.recover(active)).to.equal(true);
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'reboot', errors: [] });
+        expect(dryRuns).to.deep.equal([{ interface: {}, candidate: true, ncid: 'n-new' }]);
         expect(applied).to.have.length(0);
-        expect(dryRuns).to.have.length(0);
+        expect(prepared).to.equal(0);
       });
 
-      it('should dry-run the candidate and apply the persisted config after a restart in the same boot', async () => {
+      it('should dry-run the candidate, prepare and apply the persisted config after a restart in the same boot', async () => {
         records.push(pending());
+        const order = [];
+        ns.prepareEnvironment = async () => { order.push('prepare'); };
+        const tryApply = ncm.tryApplyConfig;
+        ncm.tryApplyConfig = async (config, dryRun, rollback) => {
+          order.push(`${dryRun ? 'dry run' : 'apply'} ${config.ncid} rollback=${rollback}`);
+          return tryApply(config, dryRun);
+        };
+        pl.markAllForReapply = () => { order.push('mark all'); };
         expect(await txn.recover(active)).to.equal(true);
+        expect(order).to.deep.equal(['dry run n-new rollback=false', 'prepare', 'apply n-old rollback=false', 'mark all']);
         expect(dryRuns).to.deep.equal([{ interface: {}, candidate: true, ncid: 'n-new' }]);
         expect(applied).to.deep.equal([active]);
         expect(last()).to.deep.include({ transID: 't1', state: 'reverted', reason: 'restart', errors: [] });
@@ -640,7 +706,7 @@ describe('Test config service routes', function() {
         };
         expect(await txn.recover(active)).to.equal(true);
         expect(applied).to.have.length(2);
-        expect(markedAll).to.equal(1);
+        expect(markedAll).to.equal(2, 'once for the retry, once to leave the plugins as a normal start does');
         expect(last()).to.deep.include({ state: 'revert_failed', reason: 'restart', errors: ['wan failed'] });
       });
     });

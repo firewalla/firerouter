@@ -71,6 +71,8 @@ class NetworkSetup {
     await routing.createCustomizedRoutingTable(routing.RT_STATIC);
     // prepare network environment
     await execFile(`${r.getFireRouterHome()}/scripts/prepare_network_env.sh`, []);
+    // the script keeps the SNAT rules in FR_SNAT_TMP until the next real setup, also when it runs again in the same process
+    this.postDone = false;
   }
 
   async booting_finish() {

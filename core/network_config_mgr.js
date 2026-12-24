@@ -1223,7 +1223,8 @@ class NetworkConfigManager {
     });
   }
 
-  async tryApplyConfig(config, dryRun = false) {
+  // rollback: on errors the persisted config is applied again, a caller that checks and retries the apply itself turns it off
+  async tryApplyConfig(config, dryRun = false, rollback = true) {
     const currentConfig = (await this.getActiveConfig()) || (await this.getDefaultConfig());
     // convert new config to integrated AP config
     const convertedConfig = await this.convertIntegratedAPConfig(config).catch((err) => {
@@ -1231,7 +1232,7 @@ class NetworkConfigManager {
       return config;
     });
     const errors = await ns.setup(convertedConfig, dryRun);
-    if (errors && errors.length != 0) {
+    if (errors && errors.length != 0 && rollback) {
       log.error("Failed to apply network config, rollback to previous setup", errors);
       // convert current config to integrated AP config
       const convertedCurrentConfig = await this.convertIntegratedAPConfig(currentConfig).catch((err) => {

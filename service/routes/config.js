@@ -307,17 +307,21 @@ router.post('/set',
             log.info("Commit config change transaction, ncid", newConfig.ncid);
             res.status(200).json({errors: [], "ncid": newConfig.ncid || ""});
             return;
-          case T_OP_REVERT:
-            // previous persisted config will be applied in the code below
-            newConfig = await ncm.getActiveConfig(false);
-            log.info("Manually revert back to previous persisted config, ncid", newConfig && newConfig.ncid);
-            txn.close();
-            break;
+          case T_OP_REVERT: {
+            log.info("Manually revert back to previous persisted config");
+            const errors = await txn.revertNow();
+            if (_.isEmpty(errors)) {
+              const persisted = await ncm.getActiveConfig(false);
+              res.status(200).json({errors: [], ncid: (persisted && persisted.ncid) || ""});
+            } else {
+              res.status(400).json({errors});
+            }
+            return;
+          }
           default:
         }
       }
-      // a revert applies the persisted config again, which is not new input
-      let errors = await ncm.validateConfig(newConfig, { incoming: transactionOp !== T_OP_REVERT });
+      let errors = await ncm.validateConfig(newConfig, { incoming: true });
       if (errors && errors.length != 0) {
         log.error("Invalid network config", errors);
         res.status(400).json({errors: errors});
@@ -334,24 +338,20 @@ router.post('/set',
           newConfig.ncid = util.generateUUID();
           if (transactionOp === T_OP_APPEND)
             await txn.begin(transID, newConfig, timeout);
-          errors = await ncm.tryApplyConfig(newConfig);
+          // a failed append is rolled back by the transaction, which checks the result
+          errors = await ncm.tryApplyConfig(newConfig, false, transactionOp !== T_OP_APPEND);
           if (errors && errors.length !== 0) {
             log.error("Failed to apply new network config", errors);
             if (transactionOp === T_OP_APPEND)
-              await txn.applyFailed(errors);
-            else if (transactionOp === T_OP_REVERT)
-              await txn.reverted(errors);
+              await txn.applyFailed();
             res.status(400).json({ errors: errors });
           } else {
             log.info("New config is applied with no error");
             log.info("New ncid generated", newConfig.ncid);
-            if (transactionOp === T_OP_APPEND) {
+            if (transactionOp === T_OP_APPEND)
               await txn.arm(transID, timeout);
-            } else {
-              if (transactionOp === T_OP_REVERT)
-                await txn.reverted(errors);
+            else
               await ncm.saveConfig(newConfig, false);
-            }
             res.status(200).json({ errors: errors, ncid: newConfig.ncid });
           }
         }

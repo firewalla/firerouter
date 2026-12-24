@@ -56,10 +56,11 @@ boot, which applies the persisted configuration. While a transaction is open,
 `POST /v1/config/apply_current_config` is refused like any other change outside it.
 
 `GET /v1/config/transaction` returns the last transaction: `transID`, `state` (`pending`,
-`committed`, `reverted`, `revert_failed` or `failed`), `since`, and while pending its `deadline`, or
-once ended `endedAt`, `reason` (`commit`, `revert`, `timeout`, `restart`, `reboot` or
-`apply_failed`) and the apply `errors`. A failed automatic rollback is retried once as a full
-re-apply before it is recorded as `revert_failed`.
+`committed`, `reverted` or `revert_failed`), `since`, and while pending its `deadline`, or once
+ended `endedAt`, `reason` (`commit`, `revert`, `timeout`, `restart`, `reboot` or `apply_failed`)
+and the `errors` of the rollback. Every rollback (a failed append, a requested revert, the timeout,
+a restart) applies the persisted configuration and waits for the LAN services below to come back;
+if either fails it is retried once as a full re-apply before it is recorded as `revert_failed`.
 
 `GET /v1/config/services` tells whether the LAN services came back after a change: `ok`, `pending`
 (an apply or a DHCP, DNS or hostapd restart is still due) and, per service (`firerouter_dhcp`,
