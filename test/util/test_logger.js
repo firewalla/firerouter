@@ -64,19 +64,22 @@ describe('Test logger redaction', function() {
       wpaSupplicant: {
         networks: [
           { ssid: "wps", key_mgmt: "WPS", phase1: "pin=S3cret0001 new_key=S3cret-newkey dev_pw_id=4" },
-          { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0" },
+          { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0", eap: "PEAP" },
           { ssid: "token2", cert_id: "pkcs11:token=box?pin-value=S3cret?pin2&module-name=p11" },
           { ssid: "token3", key_id: "706b637331313a746f6b656e3d626f783b6f626a6563743d6b65793f70696e2d76616c75653d5333637265742d686578", ca_cert_id: "pkcs11:token=box?pin-value=S3cret with spaces" },
           { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" },
           { ssid: "escaped", key_id: "pkcs11:token=box?pin\\x2dvalue=S3cret-esc", cert2_id: "706b637331313a S3cret" },
           { ssid: "wps2", key_mgmt: "WPS", phase1: ["pin=S3cret0002"] },
-          { ssid: "wps3", key_mgmt: "WPS", phase1: "dev_pw_id=4 xpin=S3cret0003 ynew_key=S3cret-nk" }
+          { ssid: "wps3", key_mgmt: "WPS", phase1: "dev_pw_id=4 xpin=S3cret0003 ynew_key=S3cret-nk" },
+          { ssid: "wps4", key_mgmt: "WPS", " phase1": "p\\x69n=S3cret0004" },
+          { ssid: "inner", key_id2: "S3cret-k2", cert_id2: "S3cret-c2", ca_cert_id2: "S3cret-ca2", machine_key_id: "S3cret-mk",
+            machine_cert_id: "S3cret-mc", machine_ca_cert_id: "S3cret-mca" }
         ]
       }
     };
     const out = logged("Network config of interface-->wlan0 changed", config);
     expect(out).to.not.match(/S3cret/);
-    expect(out).to.include("peaplabel=0");
+    expect(out).to.include("PEAP");
     expect(out).to.not.match(/pkcs11|706b637331313a74/);
     expect(out).to.include("key_id: '*** redacted ***'");
   });

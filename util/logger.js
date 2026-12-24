@@ -59,16 +59,21 @@ const keysToRedact = new Set([
   "auth_server_private_key_passwd", "acct_server_private_key_passwd", "imsi_identity",
   // its test: backend keeps the passwords inline
   "ext_password_backend",
-  // PKCS#11 ids, which may carry the token PIN in any of the string forms wpa_supplicant decodes
-  "key_id", "key2_id", "cert_id", "cert2_id", "ca_cert_id", "ca_cert2_id",
+  // EAP phase1 options carry a WPS PIN and key in any of the string forms wpa_supplicant decodes
+  "phase1",
   // RADIUS attributes the box adds to requests, one may be a User-Name
   "radius_auth_req_attr", "radius_acct_req_attr",
   "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
 ]);
 
+// PKCS#11 ids, which may carry the token PIN in any of the string forms wpa_supplicant decodes: key_id, key2_id, key_id2,
+// cert_id, ca_cert_id and the like, also for the machine credential
+const PKCS11_ID_KEY = /^(machine_)?(ca_cert|cert|key)2?_id2?$/;
+
 // wpa_supplicant and hostapd ignore the spaces around a key, so a padded name is the same setting
 function isSecretKey(key) {
-  return keysToRedact.has(_.isString(key) ? key.trim() : key);
+  const name = _.isString(key) ? key.trim() : key;
+  return keysToRedact.has(name) || PKCS11_ID_KEY.test(name);
 }
 
 // a PKCS#11 URI carrying its token PIN, also hex encoded, as wpa_supplicant takes any string setting
@@ -79,18 +84,9 @@ function hasTokenPin(value) {
     && /pin-value=/i.test(Buffer.from(value, "hex").toString("latin1"));
 }
 
-// a credential among the options of one value, masked with the whole value: WPS's pin= and new_key= in an EAP phase1, which
-// wpa_supplicant finds anywhere in it, and a PKCS#11 token PIN, as libp11 takes spaces and the rest of the URI into the PIN
-function isPhase1(key) {
-  return _.isString(key) && key.trim() === "phase1";
-}
-
+// a value carrying a PKCS#11 token PIN is masked whole, as libp11 takes spaces and the rest of the URI into the PIN
 function maskSecretOptions(key, value) {
-  if (hasTokenPin(value))
-    return "*** redacted ***";
-  if (isPhase1(key) && /pin=|new_key=/.test(value))
-    return "*** redacted ***";
-  return value;
+  return hasTokenPin(value) ? "*** redacted ***" : value;
 }
 
 function redactLog(obj, redactRequired = false, depth) {
@@ -105,10 +101,7 @@ function redactLog(obj, redactRequired = false, depth) {
     for (const key of Object.keys(obj)) {
       if (_.isFunction(obj[key]))
         continue;
-      // wpa_supplicant turns a one-element array into the same phase1 setting as a string, so only a string is masked in place
-      if (isPhase1(key) && !_.isString(obj[key]))
-        objCopy[key] = "*** redacted ***";
-      else if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
+      if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
         objCopy[key] = redactLog(obj[key], redactRequired || isSecretKey(key), depth + 1);
       else {
         if (redactRequired || isSecretKey(key))
