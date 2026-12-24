@@ -18,39 +18,45 @@
 const chai = require('chai');
 const expect = chai.expect;
 
-const fs = require('fs');
 const stub = require('./stub_exec.js');
 const pl = require('../../plugins/plugin_loader.js');
 const OrangePlatform = stub.load(require.resolve('../../platform/orange/OrangePlatform.js'));
 
 describe('Test Orange hostapd status for the LAN service check', function() {
-  const originalExists = fs.existsSync;
   const originalAcquire = pl.acquireApplyLock;
   const originalSetTimeout = global.setTimeout;
-  let platform, bandConfs, timers;
+  let platform, timers;
 
   beforeEach(() => {
     stub.reset();
     platform = new OrangePlatform();
     clearInterval(platform.apStateAutomataTask);
-    bandConfs = [];
     timers = [];
-    fs.existsSync = (file) => bandConfs.some(band => file.endsWith(`/hostapd/band_${band}.conf`)) || originalExists(file);
   });
 
   afterEach(() => {
-    fs.existsSync = originalExists;
     pl.acquireApplyLock = originalAcquire;
     global.setTimeout = originalSetTimeout;
   });
 
-  it('should need one unit per band with BSSes, except a paused one', () => {
-    expect(platform.getRequiredHostapdUnits()).to.deep.equal([]);
-    bandConfs = ["2.4g", "5g"];
-    expect(platform.getRequiredHostapdUnits()).to.deep.equal(["firerouter_hostapd@band_2.4g", "firerouter_hostapd@band_5g"]);
-    platform.apPause["5g"] = true;
-    expect(platform.getRequiredHostapdUnits()).to.deep.equal(["firerouter_hostapd@band_2.4g"]);
-    expect(platform.isAPPaused()).to.equal(true);
+  it('should need one unit per band an enabled AP is on, except a paused one', () => {
+    const originalInstances = pl.getPluginInstances;
+    const ap = (hw_mode, enabled) => ({ networkConfig: { enabled, params: { hw_mode } } });
+    let instances = {};
+    pl.getPluginInstances = (category) => category === "hostapd" ? instances : {};
+    try {
+      expect(platform.getRequiredHostapdUnits()).to.deep.equal([]);
+      instances = { wlan24g_a: ap("g", true), wlan5g_a: ap("a", true), wlan5g_b: ap("a", false) };
+      expect(platform.getRequiredHostapdUnits()).to.deep.equal(["firerouter_hostapd@band_2.4g", "firerouter_hostapd@band_5g"]);
+      instances = { wlan24g_a: ap("g", true), wlan5g_b: ap("a", false) };
+      expect(platform.getRequiredHostapdUnits()).to.deep.equal(["firerouter_hostapd@band_2.4g"], 'a disabled AP needs nothing');
+      instances = { wlan24g_a: ap("g", true), wlan5g_a: ap("a", true) };
+      platform.apPause["5g"] = true;
+      expect(platform.getRequiredHostapdUnits()).to.deep.equal(["firerouter_hostapd@band_2.4g"]);
+      expect(platform.isAPPaused()).to.equal(true);
+    } finally {
+      pl.getPluginInstances = originalInstances;
+    }
   });
 
   it('should keep a scheduled hostapd restart pending until it has run', async () => {

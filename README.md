@@ -51,16 +51,18 @@ previous one rather than leaving the box unreachable.
 A transactional `config/set` append (`transactionOp: "append"`) takes an optional `transactionTimeout`
 in seconds (an integer from 1 to 1200, default 120): FireRouter rolls back to the persisted
 configuration after that time unless it receives a commit or revert. A transaction cut off by a
-restart of FireRouter is rolled back when it starts again, and one cut off by a reboot ends with the
-boot, which applies the persisted configuration. While a transaction is open,
-`POST /v1/config/apply_current_config` is refused like any other change outside it.
+restart of FireRouter is rolled back when it starts again, and one cut off by a reboot ends once the
+boot has applied the persisted configuration. While a transaction is open,
+`POST /v1/config/apply_current_config` applies the transaction's configuration again and keeps it in
+the transaction: it never saves it as the persisted configuration.
 
 `GET /v1/config/transaction` returns the last transaction: `transID`, `state` (`pending`,
 `committed`, `reverted` or `revert_failed`), `since`, and while pending its `deadline`, or once
 ended `endedAt`, `reason` (`commit`, `revert`, `timeout`, `restart`, `reboot` or `apply_failed`)
 and the `errors` of the rollback. Every rollback (a failed append, a requested revert, the timeout,
-a restart) applies the persisted configuration and waits for the LAN services below to come back;
-if either fails it is retried once as a full re-apply before it is recorded as `revert_failed`.
+a restart, a reboot) applies the persisted configuration and waits for the LAN services below to come
+back; if either fails it is retried once, rebuilding every plugin, before it is recorded as
+`revert_failed`. A transaction still `pending` past its `deadline` is being rolled back.
 
 `GET /v1/config/services` tells whether the LAN services came back after a change: `ok`, `pending`
 (an apply or a DHCP, DNS or hostapd restart is still due) and, per service (`firerouter_dhcp`,

@@ -850,10 +850,13 @@ class OrangePlatform extends Platform {
     return Object.keys(this.apPause).length > 0;
   }
 
-  // one unit per band with BSSes to serve, a paused band is stopped on purpose
+  // one unit per band an enabled AP is on, as enableHostapd assigns them; a paused band is stopped on purpose
   getRequiredHostapdUnits() {
-    return [BAND_24G, BAND_5G].filter(band => !this.apPause[band] && fs.existsSync(`${r.getUserConfigFolder()}/hostapd/band_${band}.conf`))
-      .map(band => `firerouter_hostapd@band_${band}`);
+    const pl = require('../../plugins/plugin_loader.js');
+    const bands = Object.values(pl.getPluginInstances("hostapd") || {})
+      .filter(instance => instance.networkConfig && instance.networkConfig.enabled !== false)
+      .map(instance => _.get(instance.networkConfig, ["params", "hw_mode"]) === "g" ? BAND_24G : BAND_5G);
+    return [BAND_24G, BAND_5G].filter(band => bands.includes(band) && !this.apPause[band]).map(band => `firerouter_hostapd@band_${band}`);
   }
 
   // whether the AP can start on the chandef without a CAC
@@ -1218,9 +1221,9 @@ class OrangePlatform extends Platform {
         });
         if (!applied) {
           log.warn(`${LOG_TAG_STA_AP} Applying only hostapd for the STA channel failed, reapplying current config`);
-          await ncm.tryApplyConfig(currentConfig).catch((err) => {
-            log.error(`${LOG_TAG_STA_AP} Failed to reapply current config`, err.message);
-          });
+          const errors = await txn.reapplyEffectiveConfig(currentConfig);
+          if (!_.isEmpty(errors))
+            log.error(`${LOG_TAG_STA_AP} Failed to reapply current config`, errors);
         }
       });
     }
@@ -1657,7 +1660,8 @@ class OrangePlatform extends Platform {
             }
             if (needReapplyConfig) {
               await ncm.acquireConfigRWLock(async () => {
-                const currentConfig = await require('../../core/config_transaction.js').getEffectiveConfig();
+                const txn = require('../../core/config_transaction.js');
+                const currentConfig = await txn.getEffectiveConfig();
                 if (!currentConfig)
                   return;
                 // only the AP channel follows the STA here, a full reapply would also rebuild unrelated plugins and LAN DNS
@@ -1667,9 +1671,9 @@ class OrangePlatform extends Platform {
                 });
                 if (applied)
                   return;
-                await ncm.tryApplyConfig(currentConfig).catch((err) => {
-                  log.error(`${LOG_TAG_STA_AP} Failed to reapply current config`, err.message);
-                });
+                const errors = await txn.reapplyEffectiveConfig(currentConfig);
+                if (!_.isEmpty(errors))
+                  log.error(`${LOG_TAG_STA_AP} Failed to reapply current config`, errors);
               });
             }
             this.resumeAP(band);

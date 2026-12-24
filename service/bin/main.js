@@ -144,6 +144,12 @@ function onListening() {
     ? 'pipe ' + addr
     : 'port ' + addr.port;
   debug('Listening on ' + bind);
+  // the rollback at start changed the network before FireMain could read it, so it is told again now that it can
+  if (txn.revertedAtStart) {
+    pl.publishChangeApplied().then(() => pl.publishIfaceChangeApplied()).catch((err) => {
+      log.error("Failed to publish the config change of the rollback at start", err.message);
+    });
+  }
 }
 
 process.on('uncaughtException',(err)=> {

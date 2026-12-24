@@ -253,8 +253,10 @@ async function flushInstance(instance, pluginConf, dryRun, keepConfig) {
     instance.configure(instance._nextConfig);
   if (instance.isReapplyNeeded()) {
     if (!dryRun) {
-      if (instance.isFlushNeeded(instance._nextConfig)) {
-        if (instance.isFullFlushNeeded(instance._nextConfig)) {
+      const rebuild = instance._rebuild;
+      instance._rebuild = false;
+      if (rebuild || instance.isFlushNeeded(instance._nextConfig)) {
+        if (rebuild || instance.isFullFlushNeeded(instance._nextConfig)) {
           log.info("Flushing old config", pluginConf.category, instance.name);
           await instance.flush();
         } else {
@@ -535,11 +537,14 @@ async function reapplyInstances(category, configs) {
   });
 }
 
-// the next reapply flushes and applies every instance again, as the first one after a restart of FireRouter does
-function markAllForReapply() {
+// the next reapply fully flushes and applies every instance again, also those whose config did not change, to repair what
+// a failed apply left behind
+function markAllForRebuild() {
   for (const instances of Object.values(pluginCategoryMap))
-    for (const instance of Object.values(instances))
+    for (const instance of Object.values(instances)) {
       instance.propagateConfigChanged(Plugin.CHANGE_FULL);
+      instance._rebuild = true;
+    }
 }
 
 // a reapply asked for has not completed yet, scheduled or queued behind the apply lock
@@ -583,7 +588,7 @@ module.exports = {
   acquireApplyLock: acquireApplyLock,
   reapply: reapply,
   reapplyInstances: reapplyInstances,
-  markAllForReapply: markAllForReapply,
+  markAllForRebuild: markAllForRebuild,
   scheduleReapply: scheduleReapply,
   scheduleRestartRsyslog: scheduleRestartRsyslog,
   isApplyInProgress: isApplyInProgress,
@@ -596,5 +601,6 @@ module.exports = {
   releasePublishesLater: releasePublishesLater,
   isPublishHoldJoined: isPublishHoldJoined,
   // for tests
-  _publishHolds: publishHolds
+  _publishHolds: publishHolds,
+  _flushInstance: flushInstance
 };

@@ -44,6 +44,7 @@ class ConfigTransaction {
     this.gen = 0; // lets an auto-revert that already fired detect a newer append, commit or revert
     this.record = null;
     this.bootRevert = false; // a transaction cut off by a reboot ends once the boot has applied the persisted config
+    this.revertedAtStart = false; // the network changed before the API listened, so FireMain missed the change
   }
 
   isOpen() {
@@ -89,7 +90,7 @@ class ConfigTransaction {
         log.info("Skip stale automatic revert, the transaction was extended, committed or reverted");
         return;
       }
-      this.close();
+      // still open while the persisted config applies, so /active shows the candidate until it is replaced
       const oldConfig = await ncm.getActiveConfig(false);
       log.info("Automatically revert back to previous persisted config, ncid", oldConfig && oldConfig.ncid);
       await this._revert(oldConfig, "timeout");
@@ -125,6 +126,16 @@ class ConfigTransaction {
     return this._revert(await ncm.getActiveConfig(false), "revert");
   }
 
+  // applies the config the network should run again, e.g. on an uplink change: a failure while a transaction is open rolls it
+  // back the checked way, instead of tryApplyConfig's own rollback leaving the transaction open on the persisted config
+  async reapplyEffectiveConfig(config) {
+    const open = this.open;
+    const errors = await ncm.tryApplyConfig(config, false, !open).catch((err) => [err.message]);
+    if (open && !_.isEmpty(errors))
+      return this.applyFailed();
+    return errors;
+  }
+
   // closes the transaction and records how it ended
   async _finish(state, reason, errors = []) {
     this.close();
@@ -152,25 +163,24 @@ class ConfigTransaction {
   }
 
   // apply_current_config of the boot has applied the persisted config, or failed to, with these errors
-  async bootApplied(errors) {
+  async bootApplied(config, errors) {
     if (!this.bootRevert)
       return;
     this.bootRevert = false;
-    if (_.isEmpty(errors))
-      errors = await this._waitForServices();
-    log.info(`Config change transaction ended by a reboot is ${_.isEmpty(errors) ? "reverted" : "not reverted cleanly"}`, errors);
-    await this._finish(_.isEmpty(errors) ? STATE_REVERTED : STATE_REVERT_FAILED, "reboot", errors);
+    await this._revert(config, "reboot", _.isEmpty(errors) ? await this._waitForServices() : errors);
   }
 
-  // applies the persisted config again, on errors once more as a full reapply, the repair a restart of FireRouter does
-  async _revert(config, reason) {
-    let errors = await this._applyAndCheck(config);
+  // applies the persisted config again, unless firstErrors gives the outcome of an attempt already made; on errors once more,
+  // rebuilding every plugin. notPrepared: the environment the apply needs could not be prepared
+  async _revert(config, reason, firstErrors = null, notPrepared = []) {
+    let errors = firstErrors || await this._applyAndCheck(config);
     if (!_.isEmpty(errors)) {
-      log.error(`Failed to revert config change transaction, retry with a full reapply in ${REVERT_RETRY_DELAY / 1000} seconds`, errors);
+      log.error(`Failed to revert config change transaction, retry with a full rebuild in ${REVERT_RETRY_DELAY / 1000} seconds`, errors);
       await util.delay(REVERT_RETRY_DELAY);
-      pl.markAllForReapply();
+      pl.markAllForRebuild();
       errors = await this._applyAndCheck(config);
     }
+    errors = notPrepared.concat(errors);
     if (_.isEmpty(errors))
       log.info(`Config change transaction is reverted (${reason}), ncid`, config && config.ncid);
     else
@@ -206,13 +216,14 @@ class ConfigTransaction {
     // the new process does not know the rules the old one added, preparing the environment starts them afresh, as an upgrade does.
     // A following init_network_config, e.g. of an upgrade, then need not prepare again, which would empty the chains under
     // plugins that remember what they added there
-    const prepared = await ns.prepareEnvironment().then(() => true).catch((err) => {
+    const notPrepared = await ns.prepareEnvironment().then(() => []).catch((err) => {
       log.error("Failed to prepare network environment", err.message);
-      return false;
+      return [`network environment is not prepared: ${err.message}`];
     });
-    if (prepared)
+    if (_.isEmpty(notPrepared))
       await this._markPrepared().catch((err) => log.error("Failed to mark the network environment prepared", err.message));
-    await this._revert(activeConfig, "restart");
+    await this._revert(activeConfig, "restart", null, notPrepared);
+    this.revertedAtStart = true;
     return true;
   }
 }
