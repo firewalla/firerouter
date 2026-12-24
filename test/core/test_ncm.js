@@ -24,6 +24,7 @@ let expect = chai.expect;
 
 const uuid = require('uuid');
 const ncm = require('../../core/network_config_mgr.js');
+const util = require('../../util/util.js');
 let log = require('../../util/logger.js')(__filename, 'info');
 const rclient = require('../../util/redis_manager').getRedisClient();
 
@@ -112,6 +113,35 @@ describe('Test network config validation', function(){
         const errors = await ncm.validateConfig(config);
         log.debug("rejected interface name", name, errors);
         expect(errors, `expected ${JSON.stringify(name)} to be rejected`).to.not.be.empty;
+      }
+    });
+  });
+
+  describe('dhcp6 duid', function(){
+    const llt = '00:01:00:01:68:00:55:63:20:6d:31:41:00:08';
+
+    it('should normalize only well-formed duids', ()=> {
+      expect(util.normalizeDuid(llt)).to.be.equal(llt);
+      expect(util.normalizeDuid(' 00:01:00:01:68:00:55:63:20:6D:31:41:00:08\n')).to.be.equal(llt);
+      expect(util.normalizeDuid('00:04:' + Array(16).fill('ab').join(':'))).to.not.be.null;
+      expect(util.normalizeDuid('00:03:' + Array(128).fill('00').join(':'))).to.not.be.null;
+      for (const bad of ['00:03:' + Array(129).fill('00').join(':'), '00:05:00:01', '00:01', '00:01:00:01:6',
+        '00:01:00:01; reboot', '00:01:00:01\n00:02', '', 1, null])
+        expect(util.normalizeDuid(bad), `${JSON.stringify(bad)} should be refused`).to.be.null;
+    });
+
+    it('should accept an interface with a valid duid', async()=> {
+      const config = baseConfig();
+      config.interface.phy = { eth0: { enabled: true, meta: { type: "wan" }, dhcp6: { duid: llt } } };
+      expect(await ncm.validateConfig(config)).to.be.empty;
+    });
+
+    it('should reject an invalid duid on any interface type', async()=> {
+      for (const type of ["phy", "pppoe"]) {
+        const config = baseConfig();
+        config.interface[type] = { eth9: { enabled: true, meta: { type: "wan" }, intf: "eth0", dhcp6: { duid: "00:01:00:01; reboot" } } };
+        const errors = await ncm.validateConfig(config);
+        expect(errors.join(" "), `${type} should be rejected for its duid`).to.contain("dhcp6.duid");
       }
     });
   });

@@ -569,6 +569,15 @@ class InterfaceBasePlugin extends Plugin {
       // unverified and a stricter check (an Address6 parse) risks rejecting what the real caller sends
       if (pdHints.some(hint => util.REGEX_CONTROL_CHARS.test(String(hint))))
         this.fatal(`Prefix delegation hint contains a control character on ${this.name}`);
+      // an explicit DUID, e.g. an HA standby taking over the active's identity, so the ISP keeps
+      // the same IA_NA and delegated prefix. checked before anything is written: the value goes
+      // into a shell command in _setDuid
+      let fixedDuid = null;
+      if (this.networkConfig.dhcp6.duid !== undefined) {
+        fixedDuid = util.normalizeDuid(this.networkConfig.dhcp6.duid);
+        if (!fixedDuid)
+          this.fatal(`Invalid DHCPv6 DUID on ${this.name}`);
+      }
       const rapidCommitOpts = this.networkConfig.dhcp6.rapidCommit === false ? "#option rapid_commit" : "option rapid_commit";
       const ianaOpts = this.networkConfig.dhcp6.iana === false ? "" : "ia_na"; // by default ia_na will be specified unless explicitly disabled
       const pdOpts = [];
@@ -586,11 +595,21 @@ class InterfaceBasePlugin extends Plugin {
       // still reaches dhcpcd as a directive of its own
       content = content.replace(/%IA_PD_OPTS%/g, () => pdOpts.join('\n'));
       await fs.writeFileAsync(this._getDHCPCD6ConfigPath(), content);
-      // customize duid type
-      if (this.networkConfig.dhcp6.duidType) {
-        await this._genDuid(this.networkConfig.dhcp6.duidType);
+      // a fixed duid wins over the duid type; otherwise customize the duid type
+      if (fixedDuid) {
+        await this._setDuid(fixedDuid);
       } else {
-        await this._resetDuid();
+        // the duid on disk came from a config that no longer sets one (e.g. it was another box's):
+        // replace it with this box's own even if the type matches, and keep the mark until that worked
+        const wasFixed = await this._hasFixedDuid();
+        let ownDuid = this.networkConfig.dhcp6.duidType
+          ? await this._genDuid(this.networkConfig.dhcp6.duidType, wasFixed)
+          : await this._resetDuid(wasFixed);
+        // a type this box cannot generate (e.g. DUID-EN) would leave the other box's duid in place
+        if (wasFixed && !ownDuid)
+          ownDuid = await this._resetDuid(true);
+        if (wasFixed && ownDuid)
+          await this._clearFixedDuid();
       }
 
       const passthroughEnvFile = `${dhcpcd6ConfDir}/ipv6_passthrough_${this.name}.env`;
@@ -1015,13 +1034,61 @@ class InterfaceBasePlugin extends Plugin {
     return duidType;
   }
 
+  // writes a DUID given in the config (validated by util.normalizeDuid), unless it is already in place
+  async _setDuid(duid) {
+    // remembers that the duid on disk is not this box's own, see _hasFixedDuid. marked even when
+    // the duid is already in place: one generated from a cloned MAC can equal the one set here
+    // without the mark the duid could never be replaced again, so it is not installed either
+    const marked = await fs.writeFileAsync(this._getFixedDuidMarkerPath(), duid).then(() => true).catch((err) => {
+      this.log.error(`Failed to mark the duid of ${this.name} as fixed`, err.message);
+      return false;
+    });
+    if (!marked)
+      return;
+    const origDuid = await this._getDuid();
+    if (origDuid === duid) {
+      this.log.info(`${this.name} duid already set as`, duid);
+      return;
+    }
+    if (!await this._writeDuid(`${origDuid}#fixed:${duid}`, duid))
+      return;
+    this.log.info(`set duid of ${this.name} from config`, duid);
+    return duid;
+  }
+
+  _getFixedDuidMarkerPath() {
+    return `${r.getRuntimeFolder()}/dhcpcd-${this.name}.duid_fixed`;
+  }
+
+  // true if the duid on disk was set from the config
+  async _hasFixedDuid() {
+    return fs.accessAsync(this._getFixedDuidMarkerPath()).then(() => true).catch(() => false);
+  }
+
+  async _clearFixedDuid() {
+    const marker = this._getFixedDuidMarkerPath();
+    await fs.unlinkAsync(marker).catch((err) => {
+      if (err.code !== 'ENOENT')
+        this.log.error(`Failed to remove ${marker}`, err.message);
+    });
+  }
+
+  // records the change in redis and writes the duid dhcpcd reads; false if the write failed
+  async _writeDuid(record, duid) {
+    await this.saveDuidRecord(record);
+    return exec(`echo ${duid} | sudo tee ${r.getRuntimeFolder()}/dhcpcd-${this.name}.duid`).then(() => true).catch((err) => {
+      this.log.error(`Failed to write duid of ${this.name}`, err.message);
+      return false;
+    });
+  }
+
   async _getDuid() {
     return await fs.readFileAsync(`${r.getRuntimeFolder()}/dhcpcd-${this.name}.duid`, {encoding: 'utf8'}).then(content => content.trim()).catch((err) => {
       this.log.info(`Cannot read current DUID ${r.getRuntimeFolder()}/dhcpcd-${this.name}.duid`, err.message);
     });
   }
 
-  async _resetDuid() {
+  async _resetDuid(force=false) {
     this.log.debug("Resetting DUID");
     let duidType = 'DUID-UUID';
     const arch = await execFile("uname", ["-m"], {encoding: 'utf8'}).then(result => result.stdout.trim()).catch((err) => {
@@ -1039,7 +1106,7 @@ class InterfaceBasePlugin extends Plugin {
           break;
       }
     }
-    return await this._genDuid(duidType);
+    return await this._genDuid(duidType, force);
   }
 
   // Generate DHCP Unique Identifier (DUID), see RFC8415
@@ -1094,8 +1161,8 @@ class InterfaceBasePlugin extends Plugin {
       return;
     }
     // save previous duid in redis
-    await this.saveDuidRecord(`${origDuid}#${duidType}:${duid}`);
-    await exec(`echo ${duid} | sudo tee ${r.getRuntimeFolder()}/dhcpcd-${this.name}.duid`).catch((err) => {});
+    if (!await this._writeDuid(`${origDuid}#${duidType}:${duid}`, duid))
+      return;
     this.log.info(`generate new duid for ${this.name}`, duid);
     return duid;
   }

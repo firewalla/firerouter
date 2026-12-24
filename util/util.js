@@ -340,6 +340,17 @@ function toBoundedInt(value, min = Number.MIN_SAFE_INTEGER, max = Number.MAX_SAF
   return n;
 }
 
+/**
+ * A DHCPv6 DUID as dhcpcd stores it: colon-separated hex bytes, a known 2-byte type (1-4) and at
+ * most 128 more bytes (RFC 8415). The value reaches a shell command, so nothing else passes.
+ * @returns {string|null} the DUID lowercased, or null when it is not one
+ */
+function normalizeDuid(value) {
+  if (!_.isString(value)) return null;
+  const duid = value.trim().toLowerCase();
+  return /^00:0[1-4](:[0-9a-f]{2}){1,128}$/.test(duid) ? duid : null;
+}
+
 // Matches if a value holds any control character. Config values reach line-oriented files that a
 // root daemon reads (pppd options, dnsmasq conf, dhcpcd.conf, hostapd.conf, wpa_supplicant.conf)
 // and command lines, where a line break stops being data and starts a directive or a command.
@@ -453,6 +464,7 @@ module.exports = {
   isValidUUID,
   isValidDNSName,
   toBoundedInt,
+  normalizeDuid,
   REGEX_CONTROL_CHARS,
   REGEX_CONTROL_CHARS_MULTILINE,
   findControlChar,
