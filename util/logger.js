@@ -53,8 +53,39 @@ const keysToRedact = new Set([
   "password", "passwd", "psk", "key", "psks", "privateKey", "presharedKey", "username", "identity", "anonymous_identity",
   "wpa_passphrase", "wpa_psk", "sae_password", "wep_key0", "wep_key1", "wep_key2", "wep_key3",
   "private_key_passwd", "private_key2_passwd", "auth_server_shared_secret", "acct_server_shared_secret",
-  "r0kh", "r1kh", "radius_das_client"
+  "r0kh", "r1kh", "radius_das_client",
+  "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
+  "dpp_netaccesskey", "mka_cak", "mka_ckn", "private_key_passwd2", "pac_opaque_encr_key",
+  "auth_server_private_key_passwd", "acct_server_private_key_passwd", "imsi_identity",
+  // its test: backend keeps the passwords inline
+  "ext_password_backend",
+  // RADIUS attributes the box adds to requests, one may be a User-Name
+  "radius_auth_req_attr", "radius_acct_req_attr",
+  "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
 ]);
+
+// wpa_supplicant and hostapd ignore the spaces around a key, so a padded name is the same setting
+function isSecretKey(key) {
+  return keysToRedact.has(_.isString(key) ? key.trim() : key);
+}
+
+// a PKCS#11 URI carrying its token PIN, also hex encoded, as wpa_supplicant takes any string setting
+function hasTokenPin(value) {
+  if (/pin-value=/i.test(value))
+    return true;
+  return value.length >= 20 && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value)
+    && /pin-value=/i.test(Buffer.from(value, "hex").toString("latin1"));
+}
+
+// a credential among the options of one value: WPS's pin= and new_key= in an EAP phase1. A value with a PKCS#11 token PIN is
+// masked whole, since libp11 takes spaces and the rest of the URI into the PIN
+function maskSecretOptions(key, value) {
+  if (hasTokenPin(value))
+    return "*** redacted ***";
+  if (_.isString(key) && key.trim() === "phase1")
+    return value.replace(/\b(pin|new_key)=[^\s"]*/g, "$1=*** redacted ***");
+  return value;
+}
 
 function redactLog(obj, redactRequired = false, depth) {
   if (!obj)
@@ -69,10 +100,12 @@ function redactLog(obj, redactRequired = false, depth) {
       if (_.isFunction(obj[key]))
         continue;
       if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
-        objCopy[key] = redactLog(obj[key], redactRequired || keysToRedact.has(key), depth + 1);
+        objCopy[key] = redactLog(obj[key], redactRequired || isSecretKey(key), depth + 1);
       else {
-        if (redactRequired || keysToRedact.has(key))
+        if (redactRequired || isSecretKey(key))
           objCopy[key] = "*** redacted ***";
+        else if (_.isString(obj[key]))
+          objCopy[key] = maskSecretOptions(key, obj[key]);
         else
           objCopy[key] = obj[key];
       }
@@ -276,3 +309,5 @@ module.exports = function (component) {
 };
 
 module.exports.argumentsToString = argumentsToString;
+module.exports.isSecretKey = isSecretKey;
+module.exports.maskSecretOptions = maskSecretOptions;

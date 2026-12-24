@@ -42,13 +42,53 @@ describe('Test logger redaction', function() {
     expect(out).to.include("36");
   });
 
+  it('should redact WPS PINs and the other hostapd credentials in a plugin config', () => {
+    const config = {
+      params: {
+        ssid: "home", wps_state: 2, ap_pin: "12345670", wps_nfc_dev_pw: "S3cret-nfc-pw", wps_nfc_dh_privkey: "S3cret-nfc-dh",
+        multi_ap_backhaul_wpa_passphrase: "S3cret-backhaul", multi_ap_backhaul_wpa_psk: "S3cret-backhaul-psk",
+        dpp_netaccesskey: "S3cret-dpp", mka_cak: "S3cret-cak", mka_ckn: "S3cret-ckn", private_key_passwd2: "S3cret-pk2",
+        pac_opaque_encr_key: "S3cret-pac", radius_auth_req_attr: "1:s:S3cret-user", radius_acct_req_attr: ["1:s:S3cret-acct"]
+      }
+    };
+    const out = logged("Network config of hostapd-->wlan0 changed", config);
+    expect(out).to.not.match(/S3cret|12345670/);
+    expect(out).to.include("home");
+    expect(out).to.include("wps_state");
+  });
+
+  it('should redact credentials carried among the options of one value, and padded key names', () => {
+    const config = {
+      params: { ssid: "home", auth_server_private_key_passwd: "S3cret-radsec", acct_server_private_key_passwd: "S3cret-radsec2" },
+      wpaSupplicantGlobal: { ext_password_backend: "test:pw0=S3cret-ext" },
+      wpaSupplicant: {
+        networks: [
+          { ssid: "wps", key_mgmt: "WPS", phase1: "pin=S3cret0001 new_key=S3cret-newkey dev_pw_id=4" },
+          { ssid: "token", key_id: "pkcs11:token=box;object=key;pin-value=S3cret-pin", phase1: "peaplabel=0" },
+          { ssid: "token2", cert_id: "pkcs11:token=box?pin-value=S3cret?pin2&module-name=p11" },
+          { ssid: "token3", key_id: "706b637331313a746f6b656e3d626f783b6f626a6563743d6b65793f70696e2d76616c75653d5333637265742d686578", ca_cert_id: "pkcs11:token=box?pin-value=S3cret with spaces" },
+          { ssid: "sim", imsi_identity: "S3cret-imsi", " pin": "S3cret-padded" }
+        ]
+      }
+    };
+    const out = logged("Network config of interface-->wlan0 changed", config);
+    expect(out).to.not.match(/S3cret/);
+    expect(out).to.include("dev_pw_id=4");
+    expect(out).to.include("peaplabel=0");
+    expect(out).to.not.match(/pkcs11|706b637331313a74/);
+    expect(out).to.include("key_id: '*** redacted ***'");
+  });
+
   it('should redact wpa_supplicant network secrets in a plugin config', () => {
     const config = {
       wpaSupplicant: {
         networks: [
           { ssid: "office", key_mgmt: "WPA-EAP", identity: "alice", password: "S3cret-eap", private_key_passwd: "S3cret-pk", private_key2_passwd: "S3cret-pk2" },
           { ssid: "cafe", psk: "S3cret-psk" },
-          { ssid: "wpa3", sae_password: "S3cret-sae" }
+          { ssid: "wpa3", sae_password: "S3cret-sae" },
+          { ssid: "card", pin: "S3cret-pin", pin2: "S3cret-pin2", pcsc_pin: "S3cret-pcsc" },
+          { ssid: "teap", machine_identity: "S3cret-mid", machine_password: "S3cret-mpw", machine_private_key_passwd: "S3cret-mpk", machine_pin: "S3cret-mpin" },
+          { ssid: "list", psk_list: ["S3cret-list"] }
         ]
       }
     };
