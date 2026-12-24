@@ -66,8 +66,10 @@ describe('Test LAN service status', function() {
     platformLoader.getPlatform = originals.getPlatform;
     serviceStatus._uptime = originals.uptime;
     serviceStatus._processStartSec = originals.processStartSec;
-    for (const unit of ["firerouter_dhcp", "firerouter_dns"])
+    for (const unit of ["firerouter_dhcp", "firerouter_dns"]) {
       getRestarter(unit).task = getRestarter(unit).running = null;
+      getRestarter(unit).started = 0;
+    }
     stub.reset();
   });
 
@@ -153,6 +155,34 @@ describe('Test LAN service status', function() {
       expect(status.services.every(s => s.healthy)).to.equal(true);
     });
   }
+
+  it('should not trust a sample taken across a restart that started and finished meanwhile', async () => {
+    stub.outputFor("systemctl show", (cmd) => {
+      getRestarter("firerouter_dhcp").started++;
+      return show([["firerouter_dhcp", "active", 100], ["firerouter_dns", "inactive"]]);
+    });
+    const status = await serviceStatus.getStatus();
+    expect(status.pending).to.equal(true);
+    expect(status.ok).to.equal(false);
+  });
+
+  it('should wait until ok, and name what is still down at the timeout', async () => {
+    const originalDelay = require('../../util/util.js').delay;
+    require('../../util/util.js').delay = async () => {};
+    try {
+      const states = [[["firerouter_dhcp", "active", 2], ["firerouter_dns", "inactive"]], [["firerouter_dhcp", "active", 12], ["firerouter_dns", "inactive"]]];
+      stub.outputFor("systemctl show", () => show(states.length > 1 ? states.shift() : states[0]));
+      expect(await serviceStatus.waitUntilOk(60000)).to.deep.equal([]);
+      stub.outputFor("systemctl show", show([["firerouter_dhcp", "failed"], ["firerouter_dns", "inactive"]]));
+      hostapdPending = true;
+      expect(await serviceStatus.waitUntilOk(0)).to.deep.equal(["service firerouter_dhcp is failed", "a config apply or service restart is still pending"]);
+      hostapdPending = false;
+      stub.outputFor("systemctl show", show([["firerouter_dhcp", "active", 3], ["firerouter_dns", "inactive"]]));
+      expect(await serviceStatus.waitUntilOk(0)).to.deep.equal(["service firerouter_dhcp is active for only 3s"]);
+    } finally {
+      require('../../util/util.js').delay = originalDelay;
+    }
+  });
 
   it('should read the start time of a process whose name holds spaces and parentheses', async () => {
     const statFile = path.join(os.tmpdir(), `firerouter_test_stat_${process.pid}`);

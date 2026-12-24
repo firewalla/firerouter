@@ -841,8 +841,9 @@ class OrangePlatform extends Platform {
     hostapdRestartTasks[band] = task;
   }
 
+  // a paused band comes back with a restart of its own
   isHostapdRestartPending() {
-    return Object.keys(hostapdRestartTasks).length > 0 || hostapdRestartsRunning > 0;
+    return Object.keys(hostapdRestartTasks).length > 0 || hostapdRestartsRunning > 0 || Object.keys(this.apPause).length > 0;
   }
 
   // whether the AP can start on the chandef without a CAC

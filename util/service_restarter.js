@@ -26,6 +26,7 @@ class ServiceRestarter {
     this.unit = unit;
     this.task = null;
     this.running = null;
+    this.started = 0;
   }
 
   schedule() {
@@ -39,6 +40,7 @@ class ServiceRestarter {
           this.running = null;
       });
       this.running = running;
+      this.started++;
       this.task = null;
     }, RESTART_DELAY);
   }

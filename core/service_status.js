@@ -21,6 +21,7 @@ const _ = require('lodash');
 const pl = require('../plugins/plugin_loader.js');
 const platformLoader = require('../platform/PlatformLoader.js');
 const { getRestarter } = require('../util/service_restarter.js');
+const util = require('../util/util.js');
 
 // one that fails on start is restarted by systemd or its launcher within seconds, so this long up means it started
 const STABLE_SEC = 10;
@@ -68,6 +69,16 @@ class ServiceStatus {
     return states;
   }
 
+  _pending() {
+    return pl.isApplyInProgress() || pl.isReapplyPending() || getRestarter("firerouter_dhcp").isPending()
+      || getRestarter("firerouter_dns").isPending() || platformLoader.getPlatform().isHostapdRestartPending();
+  }
+
+  // changes when an apply or a restart starts, so a sample taken across one is not trusted
+  _activity() {
+    return [pl.getLastAppliedTimestamp(), getRestarter("firerouter_dhcp").started, getRestarter("firerouter_dns").started];
+  }
+
   _entry(name, state, required) {
     const healthy = state.state === "active" ? state.activeSec >= STABLE_SEC : state.state === "inactive" && !required;
     return Object.assign({name}, state, {healthy});
@@ -75,6 +86,8 @@ class ServiceStatus {
 
   // ok: no apply or service restart is pending and every service has stayed up, or is stopped where nothing needs it
   async getStatus() {
+    const pendingBefore = this._pending();
+    const activityBefore = this._activity();
     const now = await this._uptime();
     // the launcher unit stays active while one of its dnsmasq instances fails, so each instance is checked by its process
     const dnsProcesses = [];
@@ -99,9 +112,27 @@ class ServiceStatus {
     for (const unit of hostapdUnits)
       services.push(this._entry(unit, units[unit], false));
 
-    const pending = pl.isApplyInProgress() || pl.isReapplyPending() || getRestarter("firerouter_dhcp").isPending()
-      || getRestarter("firerouter_dns").isPending() || platformLoader.getPlatform().isHostapdRestartPending();
+    const pending = pendingBefore || this._pending() || !_.isEqual(activityBefore, this._activity());
     return {ok: !pending && services.every(s => s.healthy), pending, services};
+  }
+
+  // polls until ok or the timeout; returns what is still not up, empty once ok
+  async waitUntilOk(timeout) {
+    const deadline = Date.now() + timeout;
+    while (true) {
+      const status = await this.getStatus().catch((err) => ({ok: false, error: err.message, services: []}));
+      if (status.ok)
+        return [];
+      if (Date.now() >= deadline) {
+        const problems = status.services.filter(s => !s.healthy).map(s => `service ${s.name} is ${s.state}${s.state === "active" ? ` for only ${s.activeSec}s` : ""}`);
+        if (status.error)
+          problems.push(`service status unavailable: ${status.error}`);
+        else if (status.pending)
+          problems.push("a config apply or service restart is still pending");
+        return problems;
+      }
+      await util.delay(2000);
+    }
   }
 }
 
