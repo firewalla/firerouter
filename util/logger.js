@@ -55,7 +55,10 @@ const keysToRedact = new Set([
   "private_key_passwd", "private_key2_passwd", "auth_server_shared_secret", "acct_server_shared_secret",
   "r0kh", "r1kh", "radius_das_client",
   "ap_pin", "wps_nfc_dev_pw", "wps_nfc_dh_privkey", "multi_ap_backhaul_wpa_passphrase", "multi_ap_backhaul_wpa_psk",
-  "dpp_netaccesskey", "mka_cak", "mka_ckn"
+  "dpp_netaccesskey", "mka_cak", "mka_ckn", "private_key_passwd2", "pac_opaque_encr_key",
+  // RADIUS attributes the box adds to requests, one may be a User-Name
+  "radius_auth_req_attr", "radius_acct_req_attr",
+  "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
 ]);
 
 function isSecretKey(key) {
@@ -75,9 +78,9 @@ function redactLog(obj, redactRequired = false, depth) {
       if (_.isFunction(obj[key]))
         continue;
       if (_.isPlainObject(obj[key]) || _.isArray(obj[key]))
-        objCopy[key] = redactLog(obj[key], redactRequired || keysToRedact.has(key), depth + 1);
+        objCopy[key] = redactLog(obj[key], redactRequired || isSecretKey(key), depth + 1);
       else {
-        if (redactRequired || keysToRedact.has(key))
+        if (redactRequired || isSecretKey(key))
           objCopy[key] = "*** redacted ***";
         else
           objCopy[key] = obj[key];

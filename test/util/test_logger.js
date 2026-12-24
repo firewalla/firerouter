@@ -47,7 +47,8 @@ describe('Test logger redaction', function() {
       params: {
         ssid: "home", wps_state: 2, ap_pin: "12345670", wps_nfc_dev_pw: "S3cret-nfc-pw", wps_nfc_dh_privkey: "S3cret-nfc-dh",
         multi_ap_backhaul_wpa_passphrase: "S3cret-backhaul", multi_ap_backhaul_wpa_psk: "S3cret-backhaul-psk",
-        dpp_netaccesskey: "S3cret-dpp", mka_cak: "S3cret-cak", mka_ckn: "S3cret-ckn"
+        dpp_netaccesskey: "S3cret-dpp", mka_cak: "S3cret-cak", mka_ckn: "S3cret-ckn", private_key_passwd2: "S3cret-pk2",
+        pac_opaque_encr_key: "S3cret-pac", radius_auth_req_attr: "1:s:S3cret-user", radius_acct_req_attr: ["1:s:S3cret-acct"]
       }
     };
     const out = logged("Network config of hostapd-->wlan0 changed", config);
@@ -62,7 +63,10 @@ describe('Test logger redaction', function() {
         networks: [
           { ssid: "office", key_mgmt: "WPA-EAP", identity: "alice", password: "S3cret-eap", private_key_passwd: "S3cret-pk", private_key2_passwd: "S3cret-pk2" },
           { ssid: "cafe", psk: "S3cret-psk" },
-          { ssid: "wpa3", sae_password: "S3cret-sae" }
+          { ssid: "wpa3", sae_password: "S3cret-sae" },
+          { ssid: "card", pin: "S3cret-pin", pin2: "S3cret-pin2", pcsc_pin: "S3cret-pcsc" },
+          { ssid: "teap", machine_identity: "S3cret-mid", machine_password: "S3cret-mpw", machine_private_key_passwd: "S3cret-mpk", machine_pin: "S3cret-mpin" },
+          { ssid: "list", psk_list: ["S3cret-list"] }
         ]
       }
     };
