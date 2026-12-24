@@ -73,7 +73,9 @@ describe('Test logger redaction', function() {
           { ssid: "wps3", key_mgmt: "WPS", phase1: "dev_pw_id=4 xpin=S3cret0003 ynew_key=S3cret-nk" },
           { ssid: "wps4", key_mgmt: "WPS", " phase1": "p\\x69n=S3cret0004" },
           { ssid: "inner", key_id2: "S3cret-k2", cert_id2: "S3cret-c2", ca_cert_id2: "S3cret-ca2", machine_key_id: "S3cret-mk",
-            machine_cert_id: "S3cret-mc", machine_ca_cert_id: "S3cret-mca" }
+            machine_cert_id: "S3cret-mc", machine_ca_cert_id: "S3cret-mca" },
+          { ssid: "teap2", machine_private_key: "S3cret-mpk-uri", machine_client_cert: "S3cret-mcc", machine_ca_cert: "S3cret-mca2",
+            private_key2: "S3cret-pk2-uri", subject_match: "P\\x6bcs11:token=box?pin\\055value=S3cret-escaped" }
         ]
       }
     };

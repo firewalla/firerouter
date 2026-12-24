@@ -66,9 +66,10 @@ const keysToRedact = new Set([
   "pin", "pin2", "pcsc_pin", "psk_list", "machine_identity", "machine_password", "machine_private_key_passwd", "machine_pin"
 ]);
 
-// PKCS#11 ids, which may carry the token PIN in any of the string forms wpa_supplicant decodes: key_id, key2_id, key_id2,
-// cert_id, ca_cert_id and the like, also for the machine credential
-const PKCS11_ID_KEY = /^(machine_)?(ca_cert|cert|key)2?_id2?$/;
+// PKCS#11 ids and the credential paths that may hold a PKCS#11 URI, which can carry the token PIN in any of the string forms
+// wpa_supplicant decodes: key_id, key2_id, key_id2, cert_id, ca_cert_id, private_key, client_cert, ca_cert and the like, also for
+// the machine credential
+const PKCS11_ID_KEY = /^(machine_)?(ca_cert|cert|key)2?_id2?$|^(machine_)?(private_key|client_cert|ca_cert)2?$/;
 
 // wpa_supplicant and hostapd ignore the spaces around a key, so a padded name is the same setting
 function isSecretKey(key) {
@@ -76,12 +77,24 @@ function isSecretKey(key) {
   return keysToRedact.has(name) || PKCS11_ID_KEY.test(name);
 }
 
-// a PKCS#11 URI carrying its token PIN, also hex encoded, as wpa_supplicant takes any string setting
+// a string as wpa_supplicant's printf_decode reads it: \\, \", \n, \r, \t, \e, \xHH and octal escapes
+function printfDecode(value) {
+  return value.replace(/\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)/g, (m, e) => {
+    if (e[0] === "x")
+      return String.fromCharCode(parseInt(e.substring(1), 16));
+    if (/^[0-7]/.test(e))
+      return String.fromCharCode(parseInt(e, 8));
+    return {n: "\n", r: "\r", t: "\t", e: "\x1b"}[e] || e;
+  });
+}
+
+// a PKCS#11 URI carrying its token PIN, also hex or printf encoded, as wpa_supplicant takes any string setting in those forms
 function hasTokenPin(value) {
-  if (/pin-value=/i.test(value))
+  if (/pin-value=/i.test(value) || /pin-value=/i.test(printfDecode(value)))
     return true;
-  return value.length >= 20 && value.length % 2 === 0 && /^[0-9a-f]+$/i.test(value)
-    && /pin-value=/i.test(Buffer.from(value, "hex").toString("latin1"));
+  const hex = value.trim();
+  return hex.length >= 20 && hex.length % 2 === 0 && /^[0-9a-f]+$/i.test(hex)
+    && /pin-value=/i.test(Buffer.from(hex, "hex").toString("latin1"));
 }
 
 // a value carrying a PKCS#11 token PIN is masked whole, as libp11 takes spaces and the rest of the URI into the PIN
