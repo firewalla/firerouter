@@ -49,13 +49,20 @@ class NatPlugin extends Plugin {
       for (const ip of ips) {
         // ip comes from srcSubnets in the config and wrapIptables hands the rule to a nested
         // bash -c, so anything that is not an address would be reparsed as shell
-        if (!_.isString(ip) || !new Address4(ip).isValid() && !new Address6(ip).isValid()) {
+        if (!util.isValidIPCidr(ip)) {
           this.log.error(`Invalid srcSubnet of ${this.name}, ignore`, ip);
           continue;
         }
         await exec(util.wrapIptables(`sudo ${cmd} -w -t nat ${flag} FR_SNAT -s ${ip} -o ${oif}${comment} -j MASQUERADE`)).catch((err) => { });
       }
     }
+  }
+
+  // srcSubnets may mix IPv4 and IPv6 prefixes, each family needs its own iptables binary
+  async _updateGlobalSNATRules(subnets, oif, action) {
+    const [ip6s, ip4s] = _.partition(subnets, ip => util.isValidIPCidr(ip, 6));
+    await this._updateSNATRules(ip4s, oif, action, 4);
+    await this._updateSNATRules(ip6s, oif, action, 6);
   }
 
   async flush() {
@@ -88,7 +95,7 @@ class NatPlugin extends Plugin {
       const state = NatPlugin.subnetsState[oif];
       state.users.delete(this.name);
       if (state.users.size === 0) {
-        await this._updateSNATRules(state.activeSubnets, oif, "del");
+        await this._updateGlobalSNATRules(state.activeSubnets, oif, "del");
         state.activeSubnets = []; 
         delete NatPlugin.subnetsState[oif];
       }
@@ -119,8 +126,8 @@ class NatPlugin extends Plugin {
 
     state.activeSubnets = srcSubnets;
 
-    await this._updateSNATRules(globalToAdd, oif, "add");
-    await this._updateSNATRules(globalToDel, oif, "del");
+    await this._updateGlobalSNATRules(globalToAdd, oif, "add");
+    await this._updateGlobalSNATRules(globalToDel, oif, "del");
 
     const iifPlugin = pl.getPluginInstance("interface", iif);
 
