@@ -283,6 +283,12 @@ describe('Test config service routes', function() {
       });
     }
 
+    it('should leave a key cleared with null', async () => {
+      const config = withPeers([['A']], ios('1.70 (12)'));
+      config.interface.wireguard.wg0.peers[0].presharedKey = null;
+      expect((await set(config)).interface.wireguard.wg0.peers[0].presharedKey).to.equal(null);
+    });
+
     it('should not bring back a removed peer, nor give a key to a new one', async () => {
       const { interface: intf } = await set(withPeers([['B'], ['C']], ios('1.70 (12)')));
       expect(intf).to.deep.equal(withPeers([['B'], ['C']]).interface);

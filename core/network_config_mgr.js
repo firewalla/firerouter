@@ -1281,7 +1281,7 @@ class NetworkConfigManager {
         const originPeers = _.keyBy(_.get(originConfig, peersPath), "publicKey");
         for (const peer of _.get(networkConfig, peersPath) || []) {
           const { presharedKey } = originPeers[peer.publicKey] || {};
-          if (presharedKey && !peer.presharedKey) peer.presharedKey = presharedKey;
+          if (presharedKey && peer.presharedKey === undefined) peer.presharedKey = presharedKey;
         }
       }
     }
