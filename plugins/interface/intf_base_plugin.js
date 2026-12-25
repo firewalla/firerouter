@@ -493,12 +493,12 @@ class InterfaceBasePlugin extends Plugin {
       await execFile("sudo", ["sysctl", "-w", `net.ipv4.conf.${this.getEscapedNameForSysctl()}.rp_filter=2`]).catch((err) => {});
       // create fwmark default route ip rule for WAN interface. Application should add this fwmark to packets to implement customized default route
       const rtid = await routing.createCustomizedRoutingTable(`${this.name}_default`);
+      // left loose for dhcp, the dhclient hook sets it from the lease's subnet mask
+      const arpLevel = this.networkConfig.dhcp ? 0 : 1;
       await Promise.all(
         [
-          // a workaround to loosen arp flux filtering as it may cause internet connectivity issue if DHCP server is not in the same subnet as WAN IP
-          // should be upgraded to a proper solution in the next release
-          sysctl.setValue(`net.ipv4.conf.${this.getEscapedNameForSysctl()}.arp_announce`, 0).catch((err) => {}),
-          sysctl.setValue(`net.ipv4.conf.${this.getEscapedNameForSysctl()}.arp_ignore`, 0).catch((err) => {}),
+          sysctl.setValue(`net.ipv4.conf.${this.getEscapedNameForSysctl()}.arp_announce`, arpLevel).catch((err) => {}),
+          sysctl.setValue(`net.ipv4.conf.${this.getEscapedNameForSysctl()}.arp_ignore`, arpLevel).catch((err) => {}),
           routing.createPolicyRoutingRule("all", null, `${this.name}_default`, 6001, `${rtid}/${routing.MASK_REG}`),
           routing.createPolicyRoutingRule("all", null, `${this.name}_default`, 6001, `${rtid}/${routing.MASK_REG}`, 6),
           routing.createPolicyRoutingRule("all", "lo", `${this.name}_local`, 499, `${rtid}/${routing.MASK_REG}`),

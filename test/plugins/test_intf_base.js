@@ -996,3 +996,43 @@ describe('Test interface base dhcp6', function(){
       expect(await writes("bond9", {"mtu": "1500"})).to.deep.equal([]);
     });
   });
+
+describe('Test interface base wan arp filtering', function(){
+  const routingStubs = ["initializeInterfaceRoutingTables", "createInterfaceRoutingRules",
+    "createInterfaceGlobalRoutingRules", "createCustomizedRoutingTable", "createPolicyRoutingRule"];
+  const orig = {};
+  let writes;
+
+  before(() => {
+    for (const name of routingStubs) {
+      orig[name] = routing[name];
+      routing[name] = async () => 1;
+    }
+    // util/sysctl.js is cached before stub.load, so it has to be stubbed here
+    this.origSetValue = sysctl.setValue;
+    sysctl.setValue = async (key, value) => { writes.push(`${key}=${value}`); };
+  });
+
+  after(() => {
+    Object.assign(routing, orig);
+    sysctl.setValue = this.origSetValue;
+  });
+
+  const arpWrites = async (config) => {
+    stub.reset();
+    writes = [];
+    const plugin = stub.build(StubbedInterfaceBasePlugin, "eth9", Object.assign({enabled: true}, config));
+    await plugin.prepareEnvironment();
+    return writes;
+  };
+  const level = (value) => [`net.ipv4.conf.eth9.arp_announce=${value}`, `net.ipv4.conf.eth9.arp_ignore=${value}`];
+
+  it('should filter arp on a static wan', async() => {
+    for (const ipv4 of ["203.0.113.2/24", "203.0.113.2/32"])
+      expect(await arpWrites({ipv4, gateway: "203.0.113.1"}), ipv4).to.deep.equal(level(1));
+  });
+
+  it('should leave a dhcp wan to the dhclient hook', async() => {
+    expect(await arpWrites({dhcp: {}})).to.deep.equal(level(0));
+  });
+});
