@@ -49,7 +49,7 @@ class NatPlugin extends Plugin {
       for (const ip of ips) {
         // ip comes from srcSubnets in the config and wrapIptables hands the rule to a nested
         // bash -c, so anything that is not an address would be reparsed as shell
-        if (!_.isString(ip) || !new Address4(ip).isValid() && !new Address6(ip).isValid()) {
+        if (!util.isValidIPCidr(ip)) {
           this.log.error(`Invalid srcSubnet of ${this.name}, ignore`, ip);
           continue;
         }
