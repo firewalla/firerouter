@@ -37,7 +37,7 @@ const crypto = require('crypto');
 const net = require('net');
 const util = require('../util/util.js');
 const routing = require('../util/routing.js');
-const { spawnWpaCliInteractive, parseSsidTempDisabled, parseListNetworks } = require('../util/wpa_cli.js');
+const { spawnWpaCliInteractive, parseSsidTempDisabled, parseListNetworks, isGetNetworkSsid } = require('../util/wpa_cli.js');
 const pluginConfig = require('../util/config.js').getConfig();
 
 const LOCK_SWITCH_WIFI = "LOCK_SWITCH_WIFI";
@@ -251,6 +251,10 @@ class NetworkConfigManager {
               });
             return;
           }
+          // the BSS a failed switch goes back to, and its frequency: a scan may not have seen it lately
+          const currentStatus = currentNetwork && state === true ? await wpaCli("status").then((result) => result.stdout).catch(() => "") : "";
+          const currentBssid = ((currentStatus.match(/^bssid=([0-9a-f]{2}(:[0-9a-f]{2}){5})$/mi) || [])[1] || "").toLowerCase() || null;
+          const currentFreq = Number((currentStatus.match(/^freq=(\d+)$/m) || [])[1]) || null;
           // a real switch: what firewalla reloads for it waits until the WAN is up on the new uplink
           // a hold the config apply started stays with it if the switch fails
           if (!testOnly)
@@ -276,13 +280,22 @@ class NetworkConfigManager {
           };
           // switch back to the previous setup
           const restorePrevious = async () => {
+            await platform.releaseSwitchHold(intf).catch((err) => {
+              log.error(`Failed to release the hold of the switch on ${intf}`, err.message);
+            });
             await resetLinkIfNeeded();
+            // nothing is joined by signal until the previous one is selected, its attempt would e.g. move an AP following its channel.
+            // select_network or reconnect ends it
+            await wpaCli("disconnect").catch((err) => {});
+            const reconnect = () => wpaCli("reconnect").catch((err) => {});
             // restore config from configuration file, every network gets a new id, all enabled as the file has them
             await wpaCli("reconfigure").catch((err) => {
               log.error(`Failed to reconfigure wpa_supplicant on ${intf}`, err.message);
             });
-            if (!currentNetwork)
+            if (!currentNetwork) {
+              await reconnect();
               return;
+            }
             // look the previous uplink up again, at its old position first in case several networks share the ssid
             const reloaded = await listNetworks();
             const sameSsid = (n) => n && (n.ssid === currentNetwork.ssid || n.ssidHex === currentNetwork.ssidHex);
@@ -290,11 +303,38 @@ class NetworkConfigManager {
             const previous = sameSsid(atPosition) ? atPosition : reloaded.find(sameSsid);
             if (!previous) {
               log.warn(`Previous ssid ${currentNetwork.ssid} is not in the config of ${intf}, leaving wpa_supplicant to pick a network`);
+              await reconnect();
               return;
             }
+            // held to the BSS it was on, so that it does not join another BSS of the ssid and e.g. move an AP following its channel
+            let hold = null;
+            if (currentBssid && previous.bssid === "any")
+              hold = await wpaCliOK("set_network", previous.id, "bssid", currentBssid).then(() => currentBssid).catch((err) => {
+                log.warn(`Failed to hold previous ssid ${currentNetwork.ssid} to ${currentBssid} on ${intf}`, err.message);
+                return null;
+              });
+            // as the switch does, else e.g. an AP on another channel turns the STA's authentication down
+            const bssid = hold || (previous.bssid !== "any" ? previous.bssid : null);
+            const previousSsid = util.parseEscapedString(currentNetwork.ssid);
+            const freq = bssid && bssid.toLowerCase() === currentBssid ? currentFreq : null;
+            await platform.prepareSelectWifi(intf, previousSsid, bssid, previous.id, freq).catch((err) => {
+              log.error(`Failed to prepare selecting previous ssid ${currentNetwork.ssid} on ${intf}`, err.message);
+            });
+            const release = async () => {
+              if (!hold)
+                return;
+              // a wpa_supplicant restarted meanwhile, e.g. by a config apply, may have given the id to another network
+              const get = (key) => wpaCli("get_network", previous.id, key).then((result) => result.stdout.trim()).catch(() => null);
+              if (isGetNetworkSsid(await get("ssid"), previousSsid) && (await get("bssid") || "").toLowerCase() === hold.toLowerCase())
+                await wpaCli("set_network", previous.id, "bssid", "any").catch(() => {});
+              else
+                log.info(`Network ${previous.id} on ${intf} is no longer held previous ssid ${currentNetwork.ssid}, leaving it as it is`);
+            };
             const error = await wpaCliOK("select_network", previous.id).then(() => null).catch((err) => err.message);
             if (error) {
               log.error(`Failed to select previous ssid ${currentNetwork.ssid} on ${intf}`, error);
+              await release();
+              await reconnect();
               return;
             }
             // others are enabled only once it is back, else wpa_supplicant may join any of them by signal
@@ -308,6 +348,8 @@ class NetworkConfigManager {
               log.info(`Switched back to previous ssid ${currentNetwork.ssid} on ${intf}`);
             else
               log.warn(`Previous ssid ${currentNetwork.ssid} is not joined on ${intf} in ${RESTORE_JOIN_TIMEOUT}s, enabling other networks`);
+            // released once joined, roaming within the ssid as before; or to any of its BSSes
+            await release();
             await enableOthers(previous.id, reloaded);
           };
           if (!params.hasOwnProperty("ssid"))

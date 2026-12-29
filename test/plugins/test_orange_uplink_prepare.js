@@ -288,6 +288,32 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
     expect(stub.matching("reassociate").length).to.equal(1);
   });
 
+  it('does not reassociate after the timeout when the held network is gone, e.g. after a reconfigure', async() => {
+    stub.outputFor("status", "wpa_state=DISCONNECTED\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    stub.outputFor("get_network 8 ssid", "FAIL");
+    await platform._releaseUplinkPin(true);
+    expect(stub.matching("reassociate").length).to.equal(0);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(0);
+  });
+
+  it('releases the hold for a restoring switch without reassociating', async() => {
+    stub.outputFor("status", "wpa_state=DISCONNECTED\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    await platform.releaseSwitchHold(intf);
+    expect(platform._uplinkPin).to.equal(undefined);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(1);
+    expect(stub.matching("reassociate").length).to.equal(0);
+  });
+
+  it('returns to a restoring switch only once a release under way is done', async() => {
+    stub.outputFor("status", "wpa_state=SCANNING\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    platform._releaseUplinkPin(true);
+    await platform.releaseSwitchHold(intf);
+    expect(stub.matching("reassociate").length).to.equal(1);
+  });
+
   it('writes the hold of the next uplink after the previous release rewrote the file', async() => {
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});

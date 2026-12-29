@@ -93,8 +93,15 @@ function parseListNetworks(text) {
   });
 }
 
+// whether get_network <id> ssid output is the ssid: wpa_cli quotes a printable ssid and gives any other in hex
+function isGetNetworkSsid(value, ssid) {
+  const asHex = /^".*"$/.test(value || "") ? Buffer.from(value.slice(1, -1)).toString("hex") : (value || "").toLowerCase();
+  return asHex === Buffer.from(ssid).toString("hex");
+}
+
 module.exports = {
   spawnWpaCliInteractive,
   parseSsidTempDisabled,
   parseListNetworks,
+  isGetNetworkSsid,
 };

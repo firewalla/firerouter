@@ -19,7 +19,7 @@ const EventEmitter = require('events');
 const childProcess = require('child_process');
 const expect = require('chai').expect;
 
-const { parseSsidTempDisabled, parseListNetworks } = require('../../util/wpa_cli.js');
+const { parseSsidTempDisabled, parseListNetworks, isGetNetworkSsid } = require('../../util/wpa_cli.js');
 
 // a fresh copy of util/wpa_cli.js whose spawn returns a fake child, it captures spawn at load
 function loadWithFakeSpawn() {
@@ -128,5 +128,18 @@ describe('Test parsing the networks wpa_supplicant runs', function() {
   it('gives nothing for no networks, a FAIL or an error message', () => {
     for (const text of ['', 'network id / ssid / bssid / flags\n', 'FAIL\n', "Failed to connect to non-global ctrl_ifname: wlan0  error: No such file or directory\n"])
       expect(parseListNetworks(text), text).to.eql([]);
+  });
+});
+
+describe('isGetNetworkSsid', () => {
+  it('matches a quoted printable ssid and a hex one, in either case', () => {
+    expect(isGetNetworkSsid('"office"', 'office')).to.equal(true);
+    expect(isGetNetworkSsid('436166c3a9', 'Caf\u00e9')).to.equal(true);
+    expect(isGetNetworkSsid('436166C3A9', 'Caf\u00e9')).to.equal(true);
+  });
+
+  it('does not match another ssid, a FAIL or nothing', () => {
+    for (const value of ['"home"', 'FAIL', '', null, undefined])
+      expect(isGetNetworkSsid(value, 'office'), String(value)).to.equal(false);
   });
 });

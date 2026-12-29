@@ -23,7 +23,7 @@ const firestatusBaseURL = "http://127.0.0.1:9966";
 const { exec, execFile } = require('child-process-promise');
 const log = require('../../util/logger.js')(__filename);
 const util = require('../../util/util.js');
-const { parseListNetworks } = require('../../util/wpa_cli.js');
+const { parseListNetworks, isGetNetworkSsid } = require('../../util/wpa_cli.js');
 const sensorLoader = require('../../sensors/sensor_loader.js');
 const constants = require('../../util/constants.js');
 const rclient = require('../../util/redis_manager.js').getRedisClient();
@@ -1748,7 +1748,7 @@ class OrangePlatform extends Platform {
     }
   }
 
-  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+  async prepareSelectWifi(intf, ssid, bssid, networkId, freq) {
     // the frequencies the network is limited to, the AP is prepared only for a BSS the STA may join
     let scanFreq = null;
     if (networkId !== undefined && networkId !== null)
@@ -1756,7 +1756,7 @@ class OrangePlatform extends Platform {
         "get_network", String(networkId), "scan_freq"]).then(res => res.stdout.trim()).catch(() => null);
     // the BSS the AP was held off for, this call's own: a config apply may prepare the AP for another uplink meanwhile
     const silenced = {};
-    const disconnected = await this._switchAPChannelForUplink(ssid, bssid, {}, scanFreq, silenced).catch((err) => {
+    const disconnected = await this._switchAPChannelForUplink(ssid, bssid, {}, scanFreq, silenced, freq).catch((err) => {
       log.error(`${LOG_TAG_STA_AP} Failed to switch AP channel for uplink ${ssid}`, err.message);
       return false;
     });
@@ -1765,6 +1765,10 @@ class OrangePlatform extends Platform {
         log.warn(`${LOG_TAG_STA_AP} Skip holding uplink ${ssid} to its 5G BSS`, err.message);
       });
     return disconnected;
+  }
+
+  async releaseSwitchHold(intf) {
+    await this._waitUplinkPinReleased();
   }
 
   // a release still rewriting the config file would overwrite a hold written after it
@@ -1977,9 +1981,8 @@ class OrangePlatform extends Platform {
       const id = await this._getUplinkPinId(pin);
       const ssid = id === undefined ? null
         : await execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", id, "ssid"]).then(res => res.stdout.trim()).catch(() => null);
-      // wpa_cli quotes a printable ssid and gives any other in hex
-      const asHex = (v) => /^".*"$/.test(v || "") ? Buffer.from(v.slice(1, -1)).toString("hex") : (v || "").toLowerCase();
-      if (asHex(ssid) === Buffer.from(pin.ssid).toString("hex")) {
+      const held = isGetNetworkSsid(ssid, pin.ssid);
+      if (held) {
         await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, "bssid", "any"]).catch(() => {});
         await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, "scan_freq", "0"]).catch(() => {});
       } else {
@@ -1990,8 +1993,9 @@ class OrangePlatform extends Platform {
       const wlanIntf = pl.getPluginInstance("interface", pin.intf);
       if (wlanIntf && wlanIntf.networkConfig && wlanIntf.networkConfig.wpaSupplicant)
         await wlanIntf.writeConfigFile();
-      const state = reconnect && await this._getWpaState(pin.intf);
-      if (reconnect && state !== "COMPLETED") {
+      // a network that is gone has no BSSes to try, a reassociate would end e.g. the disconnect a restoring switch holds
+      const state = reconnect && held && await this._getWpaState(pin.intf);
+      if (reconnect && held && state !== "COMPLETED") {
         log.info(`${LOG_TAG_STA_AP} Uplink ${pin.ssid} is not joined on its 5G BSS, trying any of its BSSes`);
         await execFile(wpaCli[0], [...wpaCli.slice(1), "reassociate"]).catch(() => {});
       } else {
@@ -2038,11 +2042,14 @@ class OrangePlatform extends Platform {
   // move the AP to the uplink's channel before the STA tries it, so the first authentication is not rejected.
   // true if the current uplink had to be disconnected for it
   // scanFreq: the network's scan_freq, if any, the frequencies it is limited to. silenced.bss is set to the 5G BSS the 5G AP was
-  // held off for, for the caller to hold the STA to it
-  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}, scanFreq = null, silenced = {}) {
+  // held off for, for the caller to hold the STA to it. bssFreq: where bssid was last seen, used when no scan has it
+  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}, scanFreq = null, silenced = {}, bssFreq = null) {
     const freqs = this._parseScanFreq(scanFreq);
     const allowed = (bss) => !freqs || freqs.includes(bss.freq);
-    const bsses = (await this._getUplinkBSSes(ssid, bssid)).filter(allowed);
+    let bsses = (await this._getUplinkBSSes(ssid, bssid)).filter(allowed);
+    // not in a recent scan, so the AP is only moved, not stopped with the STA held
+    if (!bsses.length && bssid && bssFreq)
+      bsses = [{bssid: bssid.toUpperCase(), freq: Number(bssFreq), signal: 0, ssid}].filter(allowed);
     // after a failed attempt the STA moves on to a BSS on another channel, the AP cannot follow it with a channel switch
     const channels5G = _.uniq(bsses.filter(bss => bss.freq >= 5000).map(bss => bss.freq));
     if (channels5G.length > 1) {

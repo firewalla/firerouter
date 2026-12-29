@@ -65,8 +65,19 @@ describe('Test switchWifi early failure', function() {
       const selected = cmd.match(/ select_network (\d+)$/);
       if (selected)
         hooks.selected = selected[1];
+      const setBssid = cmd.match(/ set_network (\d+) bssid (\S+)$/);
+      if (setBssid && !hooks.replyFail.some(c => `${cmd} `.includes(` ${c} `)))
+        hooks.bssids[setBssid[1]] = setBssid[2];
+      const get = cmd.match(/ get_network (\d+) (ssid|bssid)$/);
+      if (get) {
+        const line = hooks.list.split('\n').find(l => l.split('\t')[0] === get[1]);
+        if (get[2] === 'bssid')
+          return { stdout: `${hooks.bssids[get[1]] || (line ? line.split('\t')[2] : 'FAIL')}\n`, stderr: '' };
+        const name = line ? util.parseEscapedString(line.split('\t')[1]) : null;
+        return { stdout: name === null ? 'FAIL\n' : /^[\x20-\x7e]*$/.test(name) ? `"${name}"\n` : `${Buffer.from(name).toString('hex')}\n`, stderr: '' };
+      }
       if (cmd.endsWith(' -i wlan0 status'))
-        return { stdout: `wpa_state=${hooks.completed ? 'COMPLETED' : 'SCANNING'}\nid=${hooks.selected}\n`, stderr: '' };
+        return { stdout: `bssid=${hooks.bssid}\n${hooks.freq ? `freq=${hooks.freq}\n` : ''}wpa_state=${hooks.completed ? 'COMPLETED' : 'SCANNING'}\nid=${hooks.selected}\n`, stderr: '' };
       if (hooks.failSet && cmd.includes(' set_network '))
         throw new Error('FAIL');
       // as a failed run reports itself: the command line in the message, the exit status in code
@@ -82,11 +93,20 @@ describe('Test switchWifi early failure', function() {
     pl.platform = {
       getWpaCliBinPath: async () => '/sbin/wpa_cli',
       prepareSwitchWifi: async () => {},
-      prepareSelectWifi: async (intf, ssid, bssid) => {
+      prepareSelectWifi: async (intf, ssid, bssid, networkId, freq) => {
         calls.push(`prepareSelectWifi ${ssid} ${bssid}`);
+        hooks.prepared.push(`${ssid} ${bssid} ${networkId}`);
+        hooks.preparedFreqs.push(freq);
+        if (hooks.failPrepare)
+          throw new Error('prepare failed');
         return hooks.disconnected;
       },
       onSwitchWifiFinished: async (intf, kept) => { calls.push(`onSwitchWifiFinished ${intf} ${kept}`); },
+      releaseSwitchHold: async (intf) => {
+        calls.push(`releaseSwitchHold ${intf}`);
+        if (hooks.failRelease)
+          throw new Error('release failed');
+      },
       needResetLinkBeforeSwitchWifi: () => false,
       setDFSScanState: async () => {},
     };
@@ -136,7 +156,7 @@ describe('Test switchWifi early failure', function() {
     getInterfaceArgs = [];
     calls = [];
     monitor = null;
-    hooks = { pong: true, completed: false, onCommand: null, failSet: false, failSelect: false, disconnected: false, replyFail: [], list: '0\tOld\tany\t[CURRENT]\n', reloaded: null, selected: null };
+    hooks = { pong: true, completed: false, onCommand: null, failSet: false, failSelect: false, disconnected: false, replyFail: [], list: '0\tOld\tany\t[CURRENT]\n', reloaded: null, selected: null, prepared: [], preparedFreqs: [], failPrepare: false, bssid: '00:00:00:00:00:00', bssids: {} };
   });
 
   const emitLater = (line) => setTimeout(() => monitor.opts.onLine(line), 20);
@@ -182,6 +202,7 @@ describe('Test switchWifi early failure', function() {
       'set_network 1 ssid 6c6162',
       'select_network 1',
       // restore: back to the previous network under the id it has after reconfigure, re-enable the others
+      'disconnect',
       'reconfigure',
       'select_network 10',
     ]);
@@ -311,7 +332,7 @@ describe('Test switchWifi early failure', function() {
     expect(monitor.quits).to.equal(1, 'not quit again at finish');
   });
 
-  const wpaOf = () => calls.filter(c => c.startsWith('sudo /sbin/wpa_cli') && !c.endsWith(' status')).map(c => c.split(' -i wlan0 ')[1]);
+  const wpaOf = () => calls.filter(c => c.startsWith('sudo /sbin/wpa_cli') && !c.endsWith(' status') && !c.includes(' get_network ')).map(c => c.split(' -i wlan0 ')[1]);
 
   it('should re-enable an enabled target when set_network fails', async () => {
     hooks.list = '0\tOld\tany\t[CURRENT]\n1\tlab\tany\t\n';
@@ -401,7 +422,7 @@ describe('Test switchWifi early failure', function() {
     hooks.failSelect = true;
     await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' });
     const wpa = calls.filter(c => c.startsWith('sudo /sbin/wpa_cli') && !c.endsWith(' status')).map(c => c.split(' -i wlan0 ')[1]);
-    expect(wpa.slice(-2)).to.eql(['reconfigure', 'select_network 10']);
+    expect(wpa.slice(-3)).to.eql(['reconfigure', 'select_network 10', 'reconnect']);
   });
 
   it('should not prepare or select when set_network replies FAIL', async () => {
@@ -417,7 +438,7 @@ describe('Test switchWifi early failure', function() {
     hooks.replyFail = ['select_network'];
     const result = await ncm.switchWifi('wlan0', 'lab', { key_mgmt: 'NONE' });
     expect(result).to.eql(['FAIL']);
-    expect(wpaOf().slice(-2)).to.eql(['reconfigure', 'select_network 10']);
+    expect(wpaOf().slice(-3)).to.eql(['reconfigure', 'select_network 10', 'reconnect']);
   });
 
   describe('restoring the previous uplink after reconfigure gave every network a new id', () => {
@@ -438,6 +459,161 @@ describe('Test switchWifi early failure', function() {
       const result = await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
       expect(result).to.eql(['WRONG_KEY']);
       // the old ids 0 and 2 are gone
+      expect(afterReconfigure()).to.eql(['select_network 10', 'enable_network 12']);
+    });
+
+    it('should prepare the platform for the previous network by its new id before selecting it', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      hooks.reloaded = '10\tOld\t3a:6d:31:64:18:93\t\n12\tOther\tany\t\n';
+      await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(hooks.prepared.slice(-1)).to.eql(['Old 3a:6d:31:64:18:93 10']);
+      const preparedAt = calls.lastIndexOf('prepareSelectWifi Old 3a:6d:31:64:18:93');
+      expect(preparedAt).to.be.above(calls.findIndex(c => c.endsWith(' reconfigure')));
+      expect(preparedAt).to.be.below(calls.findIndex(c => c.endsWith(' select_network 10')));
+    });
+
+    it('should pass no bssid for a previous network not held to one', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(hooks.prepared.slice(-1)).to.eql(['Old null 10']);
+    });
+
+    it('should still select the previous network when preparing the platform fails', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitch((cmd) => {
+        if (cmd.endsWith(' reconfigure'))
+          hooks.failPrepare = true;
+        if (cmd.endsWith('select_network 10'))
+          hooks.completed = true;
+      });
+      expect(afterReconfigure()).to.eql(['select_network 10', 'enable_network 12']);
+    });
+
+    // connected to Old at the start, at hooks.bssid
+    const failSwitchFromJoined = (onCommand) => {
+      hooks.bssid = '3a:6d:31:64:18:93';
+      hooks.completed = true;
+      return failSwitch((cmd) => {
+        if (cmd.endsWith('disable_network 1'))
+          hooks.completed = false;
+        if (onCommand)
+          onCommand(cmd);
+      });
+    };
+
+    it('should disconnect before reconfigure so that no network is joined by signal before the previous one is selected', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      const wpa = wpaOf();
+      expect(wpa[wpa.indexOf('reconfigure') - 1]).to.equal('disconnect');
+      expect(wpa).to.not.include('reconnect');
+    });
+
+    it('should have the platform release a hold of the switch before it disconnects for the restore, even when that fails', async () => {
+      for (const failRelease of [false, true]) {
+        calls.length = 0;
+        hooks.failRelease = failRelease;
+        hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+        hooks.completed = false;
+        await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+        const releasedAt = calls.indexOf('releaseSwitchHold wlan0');
+        expect(releasedAt).to.be.above(calls.findIndex(c => c.endsWith(' select_network 1')));
+        expect(releasedAt).to.be.below(calls.findIndex(c => c.endsWith(' -i wlan0 disconnect')));
+        expect(afterReconfigure()).to.eql(['select_network 10', 'enable_network 12']);
+      }
+    });
+
+    it('should hold the previous network to the BSS it was on until it is joined again', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      const result = await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(result).to.eql(['WRONG_KEY']);
+      expect(afterReconfigure()).to.eql(['set_network 10 bssid 3a:6d:31:64:18:93', 'select_network 10', 'set_network 10 bssid any', 'enable_network 12']);
+      expect(hooks.prepared.slice(-1)).to.eql(['Old 3a:6d:31:64:18:93 10']);
+      expect(calls.lastIndexOf('prepareSelectWifi Old 3a:6d:31:64:18:93')).to.be.below(calls.findIndex(c => c.endsWith(' select_network 10')));
+    });
+
+    it('should give the platform the frequency of the BSS the previous network is held to', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      hooks.freq = 5240;
+      await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(hooks.prepared.slice(-1)).to.eql(['Old 3a:6d:31:64:18:93 10']);
+      expect(hooks.preparedFreqs.slice(-1)).to.eql([5240]);
+    });
+
+    it('should give the platform no frequency for a BSS other than the one it was on', async () => {
+      hooks.freq = 5240;
+      for (const [reloaded, replyFail, prepared, freq] of [
+        ['10\tOld\t20:6d:31:61:01:93\t\n12\tOther\tany\t\n', [], 'Old 20:6d:31:61:01:93 10', null],
+        ['10\tOld\t3a:6d:31:64:18:93\t\n12\tOther\tany\t\n', [], 'Old 3a:6d:31:64:18:93 10', 5240],
+        [null, ['set_network 10 bssid'], 'Old null 10', null],
+      ]) {
+        hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+        hooks.reloaded = reloaded;
+        hooks.replyFail = replyFail;
+        await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+        expect(hooks.prepared.slice(-1)).to.eql([prepared]);
+        expect(hooks.preparedFreqs.slice(-1)).to.eql([freq]);
+      }
+    });
+
+    it('should release the hold before enabling the others when the previous network is not joined in time', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitchFromJoined();
+      expect(afterReconfigure()).to.eql(['set_network 10 bssid 3a:6d:31:64:18:93', 'select_network 10', 'set_network 10 bssid any', 'enable_network 12']);
+    });
+
+    it('should release the hold when the previous network cannot be selected', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      hooks.replyFail = ['select_network 10'];
+      await failSwitchFromJoined();
+      expect(afterReconfigure()).to.eql(['set_network 10 bssid 3a:6d:31:64:18:93', 'select_network 10', 'set_network 10 bssid any', 'reconnect']);
+    });
+
+    it('should leave the hold alone when a restart of wpa_supplicant gave its id to another network', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitchFromJoined((cmd) => {
+        if (cmd.endsWith('select_network 10')) {
+          hooks.list = '10\tOther\t20:6d:31:61:01:93\t\n';
+          hooks.bssids = {};
+          hooks.completed = true;
+        }
+      });
+      expect(afterReconfigure().filter(c => c.startsWith('set_network'))).to.eql(['set_network 10 bssid 3a:6d:31:64:18:93']);
+    });
+
+    it('should release the hold of a non-ASCII previous ssid', async () => {
+      hooks.list = '0\tCaf\\xc3\\xa9\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(afterReconfigure()).to.include('set_network 10 bssid any');
+    });
+
+    it('should prepare and release the hold of a previous ssid with a newline', async () => {
+      hooks.list = '0\tA\\nB\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(hooks.prepared.slice(-1)).to.eql(['A\nB 3a:6d:31:64:18:93 10']);
+      expect(afterReconfigure()).to.include('set_network 10 bssid any');
+    });
+
+    it('should not hold a previous network the config holds to a BSS of its own', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      hooks.reloaded = '10\tOld\t20:6d:31:61:01:93\t\n12\tOther\tany\t\n';
+      await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(afterReconfigure()).to.eql(['select_network 10', 'enable_network 12']);
+      expect(hooks.prepared.slice(-1)).to.eql(['Old 20:6d:31:61:01:93 10']);
+    });
+
+    it('should still select the previous network when holding it fails', async () => {
+      hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      hooks.replyFail = ['set_network 10 bssid'];
+      await failSwitchFromJoined((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(afterReconfigure()).to.eql(['set_network 10 bssid 3a:6d:31:64:18:93', 'select_network 10', 'enable_network 12']);
+      expect(hooks.prepared.slice(-1)).to.eql(['Old null 10']);
+    });
+
+    it('should prepare the platform for a non-ASCII previous ssid by its decoded name', async () => {
+      hooks.list = '0\tCaf\\xc3\\xa9\tany\t[CURRENT]\n2\tOther\tany\t\n';
+      await failSwitch((cmd) => { if (cmd.endsWith('select_network 10')) hooks.completed = true; });
+      expect(hooks.prepared.slice(-1)).to.eql(['Caf\u00e9 null 10']);
       expect(afterReconfigure()).to.eql(['select_network 10', 'enable_network 12']);
     });
 
@@ -471,20 +647,20 @@ describe('Test switchWifi early failure', function() {
       hooks.list = '0\tOther\tany\t\n2\tGone\tany\t[CURRENT]\n';
       hooks.reloaded = '10\tOther\tany\t\n';
       await failSwitch();
-      expect(afterReconfigure()).to.eql([]);
+      expect(afterReconfigure()).to.eql(['reconnect']);
     });
 
     it('should leave wpa_supplicant on the file when no network was current', async () => {
       hooks.list = '0\tOther\tany\t\n';
       await failSwitch();
-      expect(afterReconfigure()).to.eql([]);
+      expect(afterReconfigure()).to.eql(['reconnect']);
     });
 
     it('should not enable the others when the previous network cannot be selected', async () => {
       hooks.list = '0\tOld\tany\t[CURRENT]\n2\tOther\tany\t\n';
       hooks.replyFail = ['select_network 10'];
       await failSwitch();
-      expect(afterReconfigure()).to.eql(['select_network 10']);
+      expect(afterReconfigure()).to.eql(['select_network 10', 'reconnect']);
     });
   });
 });

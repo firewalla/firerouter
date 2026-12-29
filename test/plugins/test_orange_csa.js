@@ -237,6 +237,23 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       expect(await platform.prepareSelectWifi("wlan0", "TerryGold", "20:6d:31:61:00:0e")).to.equal(false);
       expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2432 ");
     });
+    it('should move the AP to where a BSSID was last seen when no scan has it, without holding the STA', async() => {
+      platform._switchedTo = 5240;
+      expect(await platform.prepareSelectWifi("wlan0", "SGoldX", "3a:6d:31:71:bf:07", undefined, 5240)).to.equal(false);
+      expect(stub.matching("chan_switch")).to.have.lengthOf(1);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan5g_a chan_switch 5 5240 ");
+      expect(paused).to.eql([]);
+      expect(band("5g").state).to.equal("STATE_NORMAL");
+    });
+    it('should take a scan of the BSSID over where it was last seen', async() => {
+      await platform.prepareSelectWifi("wlan0", "TerryGold", "20:6d:31:61:00:0f", undefined, 5745);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan5g_a chan_switch 5 5200 ");
+    });
+    it('should not move the AP to where a BSSID was last seen outside the scan_freq of the network', async() => {
+      stub.outputFor("scan_freq", "2412 2437");
+      await platform.prepareSelectWifi("wlan0", "SGoldX", "3a:6d:31:71:bf:07", 3, 5240);
+      expect(stub.matching("chan_switch")).to.eql([]);
+    });
     it('should ignore an old scan', async() => {
       ncm.lastWlanScan = {ts: Date.now() - 700000, wlans: [{mac: "x", freq: 5240, signal: -40, flags: [], ssid: "TerryGold"}]};
       await platform.prepareSelectWifi("wlan0", "TerryGold");
