@@ -222,6 +222,93 @@ describe('Test config service routes', function() {
     });
   });
 
+  describe('presharedKeys dropped by an older app', function() {
+    const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
+      'saveConfig', 'getActiveConfig'];
+    const originals = {};
+    let active, applied, saved;
+
+    // each peer is [publicKey, presharedKey]
+    const withPeers = (peers, app, type = 'wireguard', intf = 'wg0') => ({
+      interface: { [type]: { [intf]: { peers: peers.map(([publicKey, presharedKey]) =>
+        Object.assign({ publicKey, allowedIPs: ['10.0.0.2/32'] }, presharedKey && { presharedKey })) } } },
+      ...(app && { app })
+    });
+    const ios = (version) => ({ platform: 'ios', version });
+
+    beforeEach(() => {
+      for (const m of methods)
+        originals[m] = ncm[m];
+      applied = saved = undefined;
+      active = withPeers([['A', 'keyA'], ['B']]);
+      ncm.acquireConfigRWLock = async (callback) => callback();
+      ncm.validateConfig = async () => [];
+      ncm.validateNcidOrReqId = async () => [];
+      ncm.tryApplyConfig = async (config) => { applied = JSON.parse(JSON.stringify(config)); return []; };
+      ncm.saveConfig = async (config) => { saved = JSON.parse(JSON.stringify(config)); };
+      ncm.getActiveConfig = async () => active;
+    });
+
+    afterEach(() => {
+      for (const m of methods)
+        ncm[m] = originals[m];
+    });
+
+    const set = async (config) => {
+      const res = createResponse();
+      await getHandler('/set')({ body: config, url: '/set' }, res, () => {});
+      expect(res.statusCalls).to.deep.equal([200]);
+      expect(applied.interface).to.deep.equal(saved.interface);
+      return saved;
+    };
+
+    for (const app of [ios('1.70 (12)'), ios('1.9 (3)'), { platform: 'android', version: '1.70 (21)' }]) {
+      it(`should put them back for ${app.platform} ${app.version}`, async () => {
+        const { interface: intf } = await set(withPeers([['A'], ['B']], app));
+        expect(intf).to.deep.equal(active.interface);
+      });
+    }
+
+    it('should put them back for amneziawg', async () => {
+      active = withPeers([['A', 'keyA']], undefined, 'amneziawg', 'awg0');
+      const { interface: intf } = await set(withPeers([['A']], ios('1.70 (12)'), 'amneziawg', 'awg0'));
+      expect(intf).to.deep.equal(active.interface);
+    });
+
+    for (const app of [ios('1.71 (41)'), ios('1.100 (1)'), ios('2.0 (1)'), { platform: 'android', version: '1.71 (23)' },
+      { platform: 'web', version: '1.70' }, {}, undefined]) {
+      it(`should leave a key turned off by ${JSON.stringify(app)}`, async () => {
+        const { interface: intf } = await set(withPeers([['A'], ['B']], app));
+        expect(intf.wireguard.wg0.peers[0]).to.not.have.property('presharedKey');
+      });
+    }
+
+    it('should leave a key cleared with null', async () => {
+      const config = withPeers([['A']], ios('1.70 (12)'));
+      config.interface.wireguard.wg0.peers[0].presharedKey = null;
+      expect((await set(config)).interface.wireguard.wg0.peers[0].presharedKey).to.equal(null);
+    });
+
+    it('should not bring back a removed peer, nor give a key to a new one', async () => {
+      const { interface: intf } = await set(withPeers([['B'], ['C']], ios('1.70 (12)')));
+      expect(intf).to.deep.equal(withPeers([['B'], ['C']]).interface);
+    });
+
+    it('should not take a key from another interface', async () => {
+      const { interface: intf } = await set(withPeers([['A']], ios('1.70 (12)'), 'wireguard', 'wg1'));
+      expect(intf).to.deep.equal(withPeers([['A']], undefined, 'wireguard', 'wg1').interface);
+    });
+
+    it('should accept configs without VPN servers or peers', async () => {
+      for (const interfaces of [{}, { wireguard: {} }, { wireguard: { wg0: {} } }]) {
+        expect((await set({ interface: interfaces, app: ios('1.70 (12)') })).interface).to.deep.equal(interfaces);
+      }
+      active = null;
+      const config = withPeers([['A']], ios('1.70 (12)'));
+      expect((await set(config)).interface).to.deep.equal(withPeers([['A']]).interface);
+    });
+  });
+
   describe('transactionTimeout', function() {
     const methods = ['acquireConfigRWLock', 'validateConfig', 'validateNcidOrReqId', 'tryApplyConfig',
       'saveConfig', 'getActiveConfig'];
