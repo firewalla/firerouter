@@ -27,7 +27,11 @@ sudo iptables -w -t nat -F FR_SNAT_TMP &> /dev/null
 sudo iptables -w -t nat -C POSTROUTING -j FR_SNAT_TMP &>/dev/null && sudo iptables -w -t nat -D POSTROUTING -j FR_SNAT_TMP &>/dev/null
 sudo iptables -w -t nat -X FR_SNAT_TMP &> /dev/null
 sudo iptables -w -t nat -E FR_SNAT FR_SNAT_TMP &>/dev/null
-if sudo iptables -w -t nat -L FR_SNAT_TMP &>/dev/null; then
+# -n only: this asks whether the chain exists and throws the listing away, but without it
+# iptables reverse-resolves every source address in the SNAT rules it would have printed.
+# With the resolvers unreachable that is one lookup per rule, each waiting out the full
+# resolver timeout, and prepare_env runs past the caller's 60s timeout without applying.
+if sudo iptables -w -t nat -L FR_SNAT_TMP -n &>/dev/null; then
   sudo iptables -w -t nat -A POSTROUTING -j FR_SNAT_TMP &>/dev/null
 fi
 
@@ -250,7 +254,8 @@ sudo ip6tables -w -C FORWARD -j FR_FORWARD &>/dev/null || sudo ip6tables -w -I F
 sudo ip6tables -w -C OUTPUT -j FR_OUTPUT &>/dev/null || sudo ip6tables -w -I OUTPUT -j FR_OUTPUT
 
 OSI_TIMEOUT=$(redis-cli get osi:admin:timeout)
-if [[ -z "$OSI_TIMEOUT" ]]; then
+# ipset timeout range is 0-2147483, 0 means never expire
+if ! [[ "$OSI_TIMEOUT" =~ ^[1-9][0-9]{0,6}$ ]] || (( OSI_TIMEOUT > 2147483 )); then
   OSI_TIMEOUT=600 # default 10 mins
 fi
 

@@ -32,7 +32,7 @@ const pppoeTemplateFilePath = `${r.getFireRouterHome()}/etc/ppp.conf.template`
 class PPPoEInterfacePlugin extends InterfaceBasePlugin {
 
   static async preparePlugin() {
-    await platform.overridePPPoEKernelModule();
+    await platform.installPPPoEKernelModule();
     // copy pppd hook script
     await exec(`sudo rm /etc/ppp/ip-up.d/firerouter_*`).catch((err) => {});
     await execFile("sudo", ["cp", `${r.getFireRouterHome()}/scripts/firerouter_ppp_ip_up`, "/etc/ppp/ip-up.d/"]).catch((err) => {});
@@ -160,6 +160,11 @@ class PPPoEInterfacePlugin extends InterfaceBasePlugin {
 
   async interfaceUpDown() {
     if (this.networkConfig.enabled) {
+      // here rather than in preparePlugin: the flush has just stopped this pppd, so the module can
+      // be swapped without anything being taken down for it, and the restart below is the redial
+      // this apply was going to do anyway. The rest of apply() then puts the routes back - nothing
+      // else does, so a redial outside an apply leaves the WAN without them
+      await platform.reloadPPPoEKernelModuleIfIdle();
       await execFile("sudo", ["systemctl", "restart", `firerouter_pppd@${this.name}`]).catch((err) => {
         this.log.error(`Failed to enable pppd on interface ${this.name}: ${err.message}`);
       });

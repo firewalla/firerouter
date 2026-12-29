@@ -80,7 +80,7 @@ class IGMPProxyPlugin extends Plugin {
     for (const altnet of altnets) {
       // wrapIptables hands the rule to a nested bash -c, so an altnet that is not an address
       // would be reparsed as shell. mroute_plugin already checks its cidrs the same way
-      if (!_.isString(altnet) || !new Address4(altnet).isValid() && !new Address6(altnet).isValid()) {
+      if (!util.isValidIPCidr(altnet)) {
         this.log.error(`Invalid altnet of ${this.name}, ignore`, altnet);
         continue;
       }
