@@ -15,6 +15,7 @@
 
 'use strict';
 
+const Plugin = require('../plugin.js');
 const InterfaceBasePlugin = require('./intf_base_plugin.js');
 const { execFile } = require('child-process-promise');
 const pl = require('../plugin_loader.js');
@@ -24,6 +25,94 @@ class BondInterfacePlugin extends InterfaceBasePlugin {
 
   static async preparePlugin() {
     await execFile("sudo", ["modprobe", "bonding"]);
+  }
+
+  // A hash-only change needs neither a new bond nor a reapply of the interfaces above it.
+  _hashPolicyOnly(next) {
+    const prev = this.networkConfig;
+    if (!prev || !next || prev.enabled !== true || prev.xmitHashPolicy === next.xmitHashPolicy)
+      return false;
+    // Match the loader's metadata rules, including regenerated UUIDs on lower bonds.
+    const ignored = ["xmitHashPolicy", "extra", "meta.name"];
+    if (!_.has(prev, "meta.type") && !_.has(next, "meta.type"))
+      ignored.push("meta");
+    return _.isEqual(_.omit(prev, ignored), _.omit(next, ignored));
+  }
+
+  getConfigChangeType(next) {
+    return this._hashPolicyOnly(next) ? Plugin.CHANGE_SELF : super.getConfigChangeType(next);
+  }
+
+  onConfigChanged(changeType) {
+    const pendingOther = this.isReapplyNeeded() && !this._hashOnly;
+    super.onConfigChanged(changeType);
+    this._hashOnly = changeType === Plugin.CHANGE_SELF && !pendingOther;
+  }
+
+  isFlushNeeded(next) {
+    // The loader unsubscribes even when it skips the flush. Keep all dependencies,
+    // including any IPv6 delegation source, across this in-place update.
+    this._hashPublishers = this._hashOnly && this._hashPolicyOnly(next) ? this.changePublishers.slice() : null;
+    return !this._hashPublishers && super.isFlushNeeded(next);
+  }
+
+  async apply() {
+    const publishers = this._hashPublishers;
+    this._hashPublishers = null;
+    if (publishers && this._hashOnly) {
+      for (const publisher of publishers)
+        this.subscribeChangeFrom(publisher);
+      // Explicitly removing the field restores the Linux default on a retained bond.
+      const {xmitHashPolicy = "layer2"} = this.networkConfig;
+      return this._applyXmitHashPolicy(xmitHashPolicy, true);
+    }
+    return super.apply();
+  }
+
+  async setSysOpts() {
+    await super.setSysOpts();
+    if (this.networkConfig.xmitHashPolicy !== undefined)
+      await this._applyXmitHashPolicy(this.networkConfig.xmitHashPolicy);
+  }
+
+  async _applyXmitHashPolicy(policy, live = false) {
+    // Surface errors on a live edit so the config transaction can roll back.
+    // An unavailable policy at boot must not prevent the bond from coming up.
+    const failed = message => {
+      if (live)
+        this.fatal(message);
+      else
+        this.log.error(message);
+    };
+    const {mode, sysOpts} = this.networkConfig;
+    const key = "bonding/xmit_hash_policy";
+    if (mode !== "802.3ad" && mode !== "balance-xor")
+      return;
+    if (sysOpts && Object.prototype.hasOwnProperty.call(sysOpts, key)) {
+      this.log.warn(`Ignoring xmitHashPolicy on ${this.name} because sysOpts already sets ${key}`);
+      return;
+    }
+    if (!["layer2", "layer2+3", "layer3+4", "encap2+3", "encap3+4"].includes(policy)) {
+      return failed(`Unsupported bond xmitHashPolicy for ${this.name}`);
+    }
+
+    // sysfs returns the policy name and number, e.g. "encap3+4 4".
+    const read = async () => {
+      const value = await this._getSysFSClassNetValueOf(this.name, key);
+      return value && value.split(/\s+/)[0];
+    };
+    if (await read() === policy)
+      return;
+    try {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bond", "xmit_hash_policy", policy]);
+    } catch (err) {
+      return failed(`Failed to set xmit_hash_policy ${policy} on bond ${this.name}: ${err.message}`);
+    }
+    const actual = await read();
+    if (!actual)
+      this.log.warn(`Unable to verify xmit_hash_policy on bond ${this.name}`);
+    else if (actual !== policy)
+      return failed(`Expected xmit_hash_policy ${policy} on bond ${this.name}, got ${actual}`);
   }
 
   async flush() {
