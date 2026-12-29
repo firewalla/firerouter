@@ -338,6 +338,33 @@ describe('Test interface base dhcp6', function(){
       }
     });
 
+    it('should set a fixed duid and keep it', async() => {
+      const fixed = '00:01:00:01:68:00:55:63:20:6d:31:41:00:08';
+      expect(await this.plugin._setDuid(fixed)).to.be.equal(fixed);
+      expect(await this.plugin._getDuid()).to.be.equal(fixed);
+      // already in place: nothing written
+      expect(await this.plugin._setDuid(fixed)).to.be.undefined;
+      expect(await this.plugin._getDuid()).to.be.equal(fixed);
+    });
+
+    it('should drop a fixed duid once the config no longer sets one', async() => {
+      const fixed = '00:01:00:01:68:00:55:63:20:6d:31:41:00:08';
+      await this.plugin._setDuid(fixed);
+      expect(await this.plugin._hasFixedDuid()).to.be.true;
+      await this.plugin._clearFixedDuid();
+      expect(await this.plugin._hasFixedDuid()).to.be.false;
+      // marked even when the duid on disk already matches
+      await exec(`echo 00:03:00:01:20:6d:31:41:00:09 | sudo tee ${r.getRuntimeFolder()}/dhcpcd-${this.plugin.name}.duid`);
+      expect(await this.plugin._setDuid('00:03:00:01:20:6d:31:41:00:09')).to.be.undefined;
+      const wasFixed = await this.plugin._hasFixedDuid();
+      expect(wasFixed).to.be.true;
+      await this.plugin._clearFixedDuid();
+      // same type as on disk, still regenerated: the one on disk was not this box's own
+      const own = await this.plugin._genDuid('DUID-LL', wasFixed);
+      expect(own).to.be.a('string');
+      expect(await this.plugin._getDuid()).to.be.equal(own);
+    });
+
     it('should get duid type', async() => {
       expect(this.plugin._getDuidType('00:01:00:01:66:97:49:e4:20:6d:31:01:2b:43')).to.be.equal('DUID-LLT');
       expect(this.plugin._getDuidType('00:03:00:01:20:6d:31:01:2b:43')).to.be.equal('DUID-LL');
@@ -625,6 +652,88 @@ describe('Test interface base dhcp6', function(){
     });
   });
 
+  describe('Test interface base dhcp6 fixed duid', function(){
+    this.timeout(30000);
+
+    const confPath = path.join(os.tmpdir(), `firerouter_test_dhcpcd6_duid_${process.pid}.conf`);
+    const markerPath = path.join(os.tmpdir(), `firerouter_test_duid_fixed_${process.pid}`);
+
+    // runs applyIpv6Settings with the duid helpers replaced by recorders; gen returns what
+    // _genDuid would, per type
+    const apply = async (dhcp6, {marked = false, gen = () => undefined} = {}) => {
+      stub.reset();
+      const plugin = stub.build(StubbedInterfaceBasePlugin, "eth0", {enabled: true, dhcp6});
+      plugin._getDHCPCD6ConfigPath = () => confPath;
+      plugin._getFixedDuidMarkerPath = () => markerPath;
+      const calls = [];
+      plugin._setDuid = async (duid) => { calls.push(["set", duid]); };
+      plugin._genDuid = async (type, force) => { calls.push(["gen", type, force]); return gen(type); };
+      plugin._resetDuid = async (force) => { calls.push(["reset", force]); return gen("default"); };
+      await fs.unlinkAsync(confPath).catch(() => {});
+      await fs.unlinkAsync(markerPath).catch(() => {});
+      if (marked)
+        await fs.writeFileAsync(markerPath, "00:03:00:01:20:6d:31:41:00:09");
+      let threw = false;
+      await plugin.applyIpv6Settings().catch(() => { threw = true; });
+      const content = await fs.readFileAsync(confPath, {encoding: "utf8"}).catch(() => null);
+      const stillMarked = await fs.accessAsync(markerPath).then(() => true).catch(() => false);
+      return {threw, content, calls, stillMarked};
+    };
+
+    before(() => {
+      this.origSetValue = sysctl.setValue;
+      this.origAddRouteToTable = routing.addRouteToTable;
+      sysctl.setValue = async () => {};
+      routing.addRouteToTable = async () => {};
+    });
+
+    after(async () => {
+      sysctl.setValue = this.origSetValue;
+      routing.addRouteToTable = this.origAddRouteToTable;
+      await fs.unlinkAsync(confPath).catch(() => {});
+      await fs.unlinkAsync(markerPath).catch(() => {});
+    });
+
+    it('should use a fixed duid over the duid type', async() => {
+      const {threw, calls} = await apply({duid: "00:01:00:01:68:00:55:63:20:6D:31:41:00:08", duidType: "DUID-LL"});
+      expect(threw).to.be.false;
+      expect(calls).to.deep.equal([["set", "00:01:00:01:68:00:55:63:20:6d:31:41:00:08"]]);
+    });
+
+    it('should refuse an invalid duid before writing anything', async() => {
+      for (const duid of ["00:01:00:01; reboot", "00:05:00:01", "", 1]) {
+        const {threw, content, calls} = await apply({duid});
+        expect(threw, `duid ${JSON.stringify(duid)} should be rejected`).to.be.true;
+        expect(content, 'no dhcpcd.conf should be written').to.be.null;
+        expect(calls).to.deep.equal([]);
+      }
+    });
+
+    it('should leave the duid alone when none was ever fixed', async() => {
+      const {calls, stillMarked} = await apply({duidType: "DUID-LL"});
+      expect(calls).to.deep.equal([["gen", "DUID-LL", false]]);
+      expect(stillMarked).to.be.false;
+    });
+
+    it('should replace a fixed duid once the config drops it', async() => {
+      const {calls, stillMarked} = await apply({duidType: "DUID-LL"}, {marked: true, gen: () => "00:03:00:01:20:6d:31:41:00:0a"});
+      expect(calls).to.deep.equal([["gen", "DUID-LL", true]]);
+      expect(stillMarked).to.be.false;
+    });
+
+    it('should fall back to the default type when the configured one cannot be generated', async() => {
+      const {calls, stillMarked} = await apply({duidType: "DUID-EN"}, {marked: true, gen: (type) => type === "default" ? "00:04:ab" : undefined});
+      expect(calls).to.deep.equal([["gen", "DUID-EN", true], ["reset", true]]);
+      expect(stillMarked).to.be.false;
+    });
+
+    it('should keep the mark when no duid of its own could be generated', async() => {
+      const {calls, stillMarked} = await apply({}, {marked: true});
+      expect(calls).to.deep.equal([["reset", true], ["reset", true]]);
+      expect(stillMarked).to.be.true;
+    });
+  });
+
   describe('Test interface base http test url', function(){
     this.timeout(30000);
 
@@ -887,3 +996,43 @@ describe('Test interface base dhcp6', function(){
       expect(await writes("bond9", {"mtu": "1500"})).to.deep.equal([]);
     });
   });
+
+describe('Test interface base wan arp filtering', function(){
+  const routingStubs = ["initializeInterfaceRoutingTables", "createInterfaceRoutingRules",
+    "createInterfaceGlobalRoutingRules", "createCustomizedRoutingTable", "createPolicyRoutingRule"];
+  const orig = {};
+  let writes;
+
+  before(() => {
+    for (const name of routingStubs) {
+      orig[name] = routing[name];
+      routing[name] = async () => 1;
+    }
+    // util/sysctl.js is cached before stub.load, so it has to be stubbed here
+    this.origSetValue = sysctl.setValue;
+    sysctl.setValue = async (key, value) => { writes.push(`${key}=${value}`); };
+  });
+
+  after(() => {
+    Object.assign(routing, orig);
+    sysctl.setValue = this.origSetValue;
+  });
+
+  const arpWrites = async (config) => {
+    stub.reset();
+    writes = [];
+    const plugin = stub.build(StubbedInterfaceBasePlugin, "eth9", Object.assign({enabled: true}, config));
+    await plugin.prepareEnvironment();
+    return writes;
+  };
+  const level = (value) => [`net.ipv4.conf.eth9.arp_announce=${value}`, `net.ipv4.conf.eth9.arp_ignore=${value}`];
+
+  it('should filter arp on a static wan', async() => {
+    for (const ipv4 of ["203.0.113.2/24", "203.0.113.2/32"])
+      expect(await arpWrites({ipv4, gateway: "203.0.113.1"}), ipv4).to.deep.equal(level(1));
+  });
+
+  it('should leave a dhcp wan to the dhclient hook', async() => {
+    expect(await arpWrites({dhcp: {}})).to.deep.equal(level(0));
+  });
+});
