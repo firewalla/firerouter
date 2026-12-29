@@ -341,6 +341,7 @@ router.post('/set',
           log.error("Invalid network config", errors);
           res.status(400).json({ errors: errors });
         } else {
+          if (transactionOp !== T_OP_REVERT) await ncm.restorePresharedKeys(newConfig, inTransaction);
           errors = await ncm.tryApplyConfig(newConfig);
           if (errors && errors.length !== 0) {
             log.error("Failed to apply new network config", errors);
