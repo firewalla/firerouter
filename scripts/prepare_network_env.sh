@@ -155,7 +155,7 @@ append_ip6tables ":FR_OSI_RULES - [0:0]"
 append_ip6tables ":FR_OSI - [0:0]"
 append_ip6tables ":FR_OSI_PRE - [0:0]"
 append_ip6tables ":FR_OSI_INPUT_PRE - [0:0]"
-append_ip6tables "-A FR_INPUT -m addrtype --src-type LOCAL -j ACCEPT"
+append_ip6tables "-A FR_INPUT -i lo -m addrtype --src-type LOCAL -j ACCEPT"
 append_ip6tables "-A FR_INPUT -p udp --sport 547 --dport 546 -j ACCEPT"
 append_ip6tables "-A FR_INPUT -p icmpv6 --icmpv6-type neighbour-solicitation -j ACCEPT"
 append_ip6tables "-A FR_INPUT -p icmpv6 --icmpv6-type neighbour-advertisement -j ACCEPT"
@@ -342,10 +342,10 @@ sudo ip -6 r flush table static
 "
 
 # ------ initialize ip rules
-# do not touch ip rules created by Firewalla
+# do not touch ip rules created by Firewalla, nor priorities 100-199, which are reserved for other services on the box
 # intermediate state of ip rule initializaton may result in wrong routing decision and wrongly accepts a packet that should be blocked, so temporarily suspend packet forward
 sudo iptables -w -C FR_FORWARD -m comment --comment "forward temp suspend" -j DROP &> /dev/null || sudo iptables -w -I FR_FORWARD -m comment --comment "forward temp suspend" -j DROP
-rules_to_remove=`ip rule list | grep -v -e "^\(5000\|6000\|10000\):" | cut -d: -f2-`;
+rules_to_remove=`ip rule list | grep -v -e "^\(1[0-9][0-9]\|5000\|6000\|10000\):" | sed 's/^\([0-9]*\):/pref \1 /'`;
 while IFS= read -r line; do
   sudo ip rule del $line
 done <<< "$rules_to_remove"
@@ -360,7 +360,7 @@ sudo ip rule add pref 4001 from all lookup static
 sudo iptables -w -D FR_FORWARD -m comment --comment "forward temp suspend" -j DROP
 
 sudo ip6tables -w -C FR_FORWARD -m comment --comment "forward temp suspend" -j DROP &> /dev/null || sudo ip6tables -w -I FR_FORWARD -m comment --comment "forward temp suspend" -j DROP
-rules_to_remove=`ip -6 rule list | grep -v -e "^\(5000\|6000\|10000\):" | cut -d: -f2-`;
+rules_to_remove=`ip -6 rule list | grep -v -e "^\(1[0-9][0-9]\|5000\|6000\|10000\):" | sed 's/^\([0-9]*\):/pref \1 /'`;
 while IFS= read -r line; do
   sudo ip -6 rule del $line
 done <<< "$rules_to_remove"
