@@ -1156,6 +1156,10 @@ class NetworkConfigManager {
         // wireguard/amneziawg bind to a WAN through a <bindIntf>_default ip rule; a falsy value means unbound
         if (iface.bindIntf && !isValidIntfName(iface.bindIntf))
           return [`bindIntf of ${name} is not valid ${iface.bindIntf}`];
+        // a fixed dhcpv6 duid is written to the duid file through a shell command, and on pppoe it
+        // is only applied once ipv6 comes up, too late to reject the config
+        if (iface.dhcp6 && iface.dhcp6.duid !== undefined && !util.normalizeDuid(iface.dhcp6.duid))
+          return [`dhcp6.duid of ${name} is not valid`];
         const meta = iface.meta || {};
         if (!meta.uuid)
           meta.uuid = uuid.v4();
@@ -1258,6 +1262,29 @@ class NetworkConfigManager {
     }
     log.debug(`Converted effective config`, data);
     return data;
+  }
+
+  // apps before 1.71 don't know the presharedKey of a VPN server peer, and save the config without it
+  isSavedByAppWithoutPresharedKey(networkConfig) {
+    const { platform, version } = networkConfig.app || {};
+    const [, major, minor] = /^(\d+)\.(\d+)/.exec(version) || [];
+    return ["ios", "android"].includes(platform) && major !== undefined && (major < 1 || major == 1 && minor < 71);
+  }
+
+  // puts back the presharedKeys an older app dropped, otherwise those VPN clients can't connect
+  async restorePresharedKeys(networkConfig, inTransaction = false) {
+    if (!this.isSavedByAppWithoutPresharedKey(networkConfig)) return;
+    const originConfig = await this.getActiveConfig(inTransaction);
+    for (const type of ["wireguard", "amneziawg"]) {
+      for (const intf in _.get(networkConfig, ["interface", type])) {
+        const peersPath = ["interface", type, intf, "peers"];
+        const originPeers = _.keyBy(_.get(originConfig, peersPath), "publicKey");
+        for (const peer of _.get(networkConfig, peersPath) || []) {
+          const { presharedKey } = originPeers[peer.publicKey] || {};
+          if (presharedKey && peer.presharedKey === undefined) peer.presharedKey = presharedKey;
+        }
+      }
+    }
   }
 
   async validateNcidOrReqId(networkConfig, inTransaction = false, skipNcid = false) {

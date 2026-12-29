@@ -403,8 +403,9 @@ class WireguardMeshAutomata {
     this.intf = intf;
     this.pubKey = pubKey;
     this.config = JSON.parse(JSON.stringify(config));
-    this.peerInfo = {};
-    this.effectiveAllowedIPs = {};
+    // keyed by peer supplied public keys, no prototype so "__proto__" etc. are not taken as known peers
+    this.peerInfo = Object.create(null);
+    this.effectiveAllowedIPs = Object.create(null);
     this.dnsCache = new LRU({ maxAge: 300 * 1000 });
     this.domainZoneCache = new LRU({ maxAge: 3600 * 1000 });
     this.wireguardType = options.wireguardType || "wireguard";
@@ -897,7 +898,7 @@ class WireguardMeshAutomata {
   }
 
   async enforceAllowedIPsAndSendRouteReqMsg() {
-    const effectiveAllowedIPs = {};
+    const effectiveAllowedIPs = Object.create(null);
     const routeReqMsg = [];
     for (const pubKey of Object.keys(this.peerInfo)) {
       if (!effectiveAllowedIPs[pubKey])
@@ -1005,3 +1006,5 @@ class WireguardMeshAutomata {
     return null;
   }
 }
+
+module.exports.WireguardMeshAutomata = WireguardMeshAutomata;
