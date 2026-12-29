@@ -83,31 +83,45 @@ class BondInterfacePlugin extends InterfaceBasePlugin {
         this.log.debug(`Failed to detach interfaces from bond ${this.name}`, err.message);
       });
     }
-    if (mode === "802.3ad" && this.networkConfig.adSelect !== undefined) {
-      // optional aggregator selection policy, the kernel default is "stable". set on its own rather
-      // than on `ip link add`: after a soft upgrade the bond created by the previous version is
-      // still there, since plugin_loader configures a new instance before its flush decision,
-      // isFullFlushNeeded() compares the config with itself and only flushFast() runs, so
-      // `ip link add` fails with EEXIST. the kernel only takes ad_select while the bond is down, and
-      // the slaves are detached above. interfaceUpDown() brings the bond back up.
-      // on failure the bond keeps its current value and still carries traffic
-      const adSelect = this._supportedOrDefault("adSelect", ["stable", "bandwidth", "count"], "stable");
-      // sysfs reads e.g. "stable 0". skip the admin down when the bond already has the value, so a
-      // re-apply doesn't bounce the bond for nothing. an unreadable value is set anyway
-      const current = await this._getSysFSClassNetValueOf(this.name, "bonding/ad_select");
-      if (!current || current.split(" ")[0] !== adSelect) {
-        await execFile("sudo", ["ip", "link", "set", "dev", this.name, "down"]).catch((err) => {});
-        await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bond", "ad_select", adSelect]).catch((err) => {
-          this.log.error(`Failed to set ad_select ${adSelect} on bond ${this.name}`, err.message);
-        });
-      }
-    }
+    if (mode === "802.3ad")
+      await this._applyLACPOptions();
     if (presentInterfaces.length > 0) {
       await execFile("sudo", ["ifenslave", this.name].concat(presentInterfaces)).catch((err) => {
         this.log.error(`Failed to add interfaces to bond ${this.name}`, err.message);
       });
     }
     return true;
+  }
+
+  // A soft upgrade can retain the bond, so setting these only on "ip link add" would
+  // miss existing interfaces. Both options require the bond to be down. Apply them
+  // between detach and reattach, before interfaceUpDown() restores the configured state.
+  async _applyLACPOptions() {
+    // The first value for each option is the kernel default for invalid input.
+    const options = [
+      ["adSelect", "ad_select", ["stable", "bandwidth", "count"]],
+      ["lacpRate", "lacp_rate", ["slow", "fast"]],
+    ];
+    const changes = [];
+    for (const [field, key, supported] of options) {
+      if (this.networkConfig[field] === undefined)
+        continue;
+      const value = this._supportedOrDefault(field, supported, supported[0]);
+      // sysfs returns the name and numeric value, e.g. "fast 1". Try an unreadable option.
+      const current = await this._getSysFSClassNetValueOf(this.name, `bonding/${key}`);
+      if (!current || current.split(/\s+/)[0] !== value)
+        changes.push([key, value]);
+    }
+    if (!changes.length)
+      return;
+
+    await execFile("sudo", ["ip", "link", "set", "dev", this.name, "down"]).catch((err) => {});
+    // A failure applying one option must not prevent the other or member reattachment.
+    for (const [key, value] of changes) {
+      await execFile("sudo", ["ip", "link", "set", "dev", this.name, "type", "bond", key, value]).catch((err) => {
+        this.log.error(`Failed to set ${key} ${value} on bond ${this.name}`, err.message);
+      });
+    }
   }
 
   getDefaultMTU() {
