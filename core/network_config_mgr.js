@@ -37,7 +37,7 @@ const crypto = require('crypto');
 const net = require('net');
 const util = require('../util/util.js');
 const routing = require('../util/routing.js');
-const { spawnWpaCliInteractive, parseSsidTempDisabled } = require('../util/wpa_cli.js');
+const { spawnWpaCliInteractive, parseSsidTempDisabled, parseListNetworks } = require('../util/wpa_cli.js');
 const pluginConfig = require('../util/config.js').getConfig();
 
 const LOCK_SWITCH_WIFI = "LOCK_SWITCH_WIFI";
@@ -62,6 +62,8 @@ function isCleanPass(result) {
 
 // TEMP-DISABLED reasons that mean the credentials were rejected, wpa_supplicant's retry won't help
 const EARLY_FAIL_REASONS = new Set(['WRONG_KEY', 'AUTH_FAILED']);
+// seconds a failed switch waits for the previous uplink to be joined again before enabling the other networks
+const RESTORE_JOIN_TIMEOUT = 15;
 
 const WPA_ALLOWED_KEYS = new Set([
   'ssid', 'psk', 'key_mgmt', 'eap', 'identity', 'password',
@@ -231,24 +233,11 @@ class NetworkConfigManager {
               await execFile("sudo", ["ip", "link", "set", intf, "up"]).catch((err) => {});
             }
           };
-          const networks = await exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} list_networks | tail -n +2`).then(result => result.stdout.trim().split('\n').map(line => {
-            // TODO: taking care of SSID with '\t'?
-            const [id, ssid, bssid, flags] = line.split('\t', 4);
-            const hexArray = [];
-            for (let i = 0; i < ssid.length; i++) {
-              if (ssid.substring(i).startsWith("\\x")) {
-                hexArray.push(ssid.substr(i + 2, 2));
-                i += 3;
-              } else {
-                hexArray.push(util.getHexStrArray(ssid.substr(i, 1))[0]);
-              }
-            }
-            const ssidHex = hexArray.map(hex => `\\x${hex}`).join("");
-            return {id, ssid, ssidHex, bssid, flags};
-          })).catch(err => {
+          const listNetworks = () => exec(`sudo ${wpaCliPath} -p ${socketDir} -i ${intf} list_networks`).then(result => parseListNetworks(result.stdout)).catch(err => {
             log.error('Failed to parse network list', err)
             return []
           });
+          const networks = await listNetworks();
           const currentNetwork = networks.find(n => n.flags && n.flags.includes("CURRENT"));
           const state = await isWPAComplate();
           const isCurrentSsid = currentNetwork && (currentNetwork.ssid === ssid || currentNetwork.ssidHex === ssidHex);
@@ -279,8 +268,8 @@ class NetworkConfigManager {
             selectedNetwork = {id: networkId, ssid: ssid, bssid: params.bssid, flags: null};
           }
           // select_network disables all other networks, re-enable the ones that were enabled
-          const enableOthers = async (keptId) => {
-            for (const network of networks) {
+          const enableOthers = async (keptId, list = networks) => {
+            for (const network of list) {
               if (network.id !== keptId && (!network.flags || !network.flags.includes("DISABLED")))
                 await wpaCli("enable_network", String(network.id)).catch((err) => { });
             }
@@ -288,13 +277,38 @@ class NetworkConfigManager {
           // switch back to the previous setup
           const restorePrevious = async () => {
             await resetLinkIfNeeded();
-            // restore config from configuration file
-            await wpaCli("reconfigure").catch((err) => { });
-            if (currentNetwork) // switch back to previous ssid
-              await wpaCli("select_network", String(currentNetwork.id)).catch((err) => { });
-            else // deselect ssid
-              await wpaCli("disable_network", String(selectedNetwork.id)).catch((err) => { });
-            await enableOthers(currentNetwork ? currentNetwork.id : undefined);
+            // restore config from configuration file, every network gets a new id, all enabled as the file has them
+            await wpaCli("reconfigure").catch((err) => {
+              log.error(`Failed to reconfigure wpa_supplicant on ${intf}`, err.message);
+            });
+            if (!currentNetwork)
+              return;
+            // look the previous uplink up again, at its old position first in case several networks share the ssid
+            const reloaded = await listNetworks();
+            const sameSsid = (n) => n && (n.ssid === currentNetwork.ssid || n.ssidHex === currentNetwork.ssidHex);
+            const atPosition = reloaded[networks.indexOf(currentNetwork)];
+            const previous = sameSsid(atPosition) ? atPosition : reloaded.find(sameSsid);
+            if (!previous) {
+              log.warn(`Previous ssid ${currentNetwork.ssid} is not in the config of ${intf}, leaving wpa_supplicant to pick a network`);
+              return;
+            }
+            const error = await wpaCliOK("select_network", previous.id).then(() => null).catch((err) => err.message);
+            if (error) {
+              log.error(`Failed to select previous ssid ${currentNetwork.ssid} on ${intf}`, error);
+              return;
+            }
+            // others are enabled only once it is back, else wpa_supplicant may join any of them by signal
+            let joined = false;
+            for (let i = 0; i < RESTORE_JOIN_TIMEOUT && !joined; i++) {
+              await util.delay(1000);
+              const status = await wpaCli("status").then((result) => result.stdout).catch(() => "");
+              joined = /^wpa_state=COMPLETED$/m.test(status) && new RegExp(`^id=${previous.id}$`, "m").test(status);
+            }
+            if (joined)
+              log.info(`Switched back to previous ssid ${currentNetwork.ssid} on ${intf}`);
+            else
+              log.warn(`Previous ssid ${currentNetwork.ssid} is not joined on ${intf} in ${RESTORE_JOIN_TIMEOUT}s, enabling other networks`);
+            await enableOthers(previous.id, reloaded);
           };
           if (!params.hasOwnProperty("ssid"))
             params.ssid = ssid;
