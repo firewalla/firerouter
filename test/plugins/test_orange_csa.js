@@ -237,6 +237,23 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       expect(await platform.prepareSelectWifi("wlan0", "TerryGold", "20:6d:31:61:00:0e")).to.equal(false);
       expect(stub.matching("chan_switch")[0]).to.include("wlan24g_a chan_switch 5 2432 ");
     });
+    it('should move the AP to where a BSSID was last seen when no scan has it, without holding the STA', async() => {
+      platform._switchedTo = 5240;
+      expect(await platform.prepareSelectWifi("wlan0", "SGoldX", "3a:6d:31:71:bf:07", undefined, 5240)).to.equal(false);
+      expect(stub.matching("chan_switch")).to.have.lengthOf(1);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan5g_a chan_switch 5 5240 ");
+      expect(paused).to.eql([]);
+      expect(band("5g").state).to.equal("STATE_NORMAL");
+    });
+    it('should take a scan of the BSSID over where it was last seen', async() => {
+      await platform.prepareSelectWifi("wlan0", "TerryGold", "20:6d:31:61:00:0f", undefined, 5745);
+      expect(stub.matching("chan_switch")[0]).to.include("wlan5g_a chan_switch 5 5200 ");
+    });
+    it('should not move the AP to where a BSSID was last seen outside the scan_freq of the network', async() => {
+      stub.outputFor("scan_freq", "2412 2437");
+      await platform.prepareSelectWifi("wlan0", "SGoldX", "3a:6d:31:71:bf:07", 3, 5240);
+      expect(stub.matching("chan_switch")).to.eql([]);
+    });
     it('should ignore an old scan', async() => {
       ncm.lastWlanScan = {ts: Date.now() - 700000, wlans: [{mac: "x", freq: 5240, signal: -40, flags: [], ssid: "TerryGold"}]};
       await platform.prepareSelectWifi("wlan0", "TerryGold");
@@ -915,7 +932,7 @@ describe('Test Orange AP channel switch on STA authentication', function(){
     it('should restart for a config change', async() => {
       platform.scheduleHostapdRestart("5g");
       await sleep(2300);
-      expect(restarts()).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(restarts()).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
     // as _followSTAChannel does around its apply
     const scheduleFromSync = (keep) => {
@@ -930,23 +947,23 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       expect(platform.hostapdKeepRunning["5g"]).to.equal(undefined);
       platform.scheduleHostapdRestart("5g");
       await sleep(2300);
-      expect(restarts()).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(restarts()).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
     it('should restart when a later change replaces the restart of the config sync', async() => {
       // e.g. the STA moved to 2.4 GHz and its sync converted the 5 GHz AP back to its configured channel
       scheduleFromSync({freq: 5200, width: 160});
       platform.scheduleHostapdRestart("5g");
       await sleep(2300);
-      expect(restarts()).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(restarts()).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
     it('should restart when the AP is not where the sync expects it, or its interfaces were recreated', async() => {
       scheduleFromSync({freq: 5200, width: 80});
       await sleep(2300);
-      expect(restarts().length).to.equal(1);
+      expect(restarts().length).to.equal(2);
       platform._markAPInterfaceReset({name: "wlan5g_a", networkConfig: {band: "5g"}});
       scheduleFromSync({freq: 5200, width: 160});
       await sleep(2300);
-      expect(restarts().length).to.equal(2);
+      expect(restarts().length).to.equal(4);
     });
     it('should decide only once a running apply is done', async() => {
       let release;
@@ -957,7 +974,7 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       release();
       await held;
       await sleep(100);
-      expect(restarts()).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(restarts()).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
     it('should run only the latest of the tasks that waited for the apply lock', async() => {
       // the sync applies two AP instances of the band, the first restart task fires while the sync still holds the lock
@@ -979,7 +996,7 @@ describe('Test Orange AP channel switch on STA authentication', function(){
       release();
       await held2;
       await sleep(100);
-      expect(restarts()).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(restarts()).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
     it('should treat 2g as the 2.4 GHz band when marking recreated AP interfaces', async() => {
       platform._markAPInterfaceReset({name: "wlan24g_a", networkConfig: {band: "2g"}});
