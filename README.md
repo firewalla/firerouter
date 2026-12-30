@@ -33,6 +33,16 @@ those, in dependency order — so editing a DNS server does not bounce an unrela
 that stops answering — these arrive as events, and the affected plugins re-apply in place. Most of
 what FireRouter does at runtime is reacting to the network rather than being told about it.
 
+### LACP timing
+
+For an `802.3ad` bond, set `lacpRate` on the bond itself (for example,
+`interface.bond.bond0.lacpRate`). Use `"fast"` to request LACP packets from the partner
+every second or `"slow"` to request them every 30 seconds. Each end makes its own request.
+
+Omitting the field leaves the rate alone. New bonds default to `"slow"`. To switch an
+existing fast bond back, set `"slow"` explicitly. Changing the rate can interrupt traffic
+while the bond is down.
+
 ## HTTP API
 
 FireRouter exposes a small HTTP API on localhost (port 8837 by default) for the rest of the
