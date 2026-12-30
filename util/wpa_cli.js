@@ -17,6 +17,7 @@
 
 const { spawn } = require('child_process');
 const log = require('./logger.js')(__filename);
+const util = require('./util.js');
 
 // Keep trailing spaces: SSID is the last field in scan_result output,
 // so trim() would corrupt SSIDs like "MyWiFi ".
@@ -71,7 +72,36 @@ function parseSsidTempDisabled(line) {
   return { id: id[1], reason: reason[1] };
 }
 
+// the networks wpa_supplicant runs, in the order of its config file, from list_networks output with or without its header.
+// Their ids are its own, it gives new ones on every read of the file (reconfigure), they do not follow the order
+function parseListNetworks(text) {
+  return text.split('\n').map(line => line.replace(/\r$/, '')).filter(line => /^\d+\t/.test(line)).map(line => {
+    // TODO: taking care of SSID with '\t'?
+    const [id, ssid = "", bssid, flags] = line.split('\t', 4);
+    // a non-ascii character is printed as \xNN
+    const hexArray = [];
+    for (let i = 0; i < ssid.length; i++) {
+      if (ssid.substring(i).startsWith("\\x")) {
+        hexArray.push(ssid.substr(i + 2, 2));
+        i += 3;
+      } else {
+        hexArray.push(util.getHexStrArray(ssid.substr(i, 1))[0]);
+      }
+    }
+    const ssidHex = hexArray.map(hex => `\\x${hex}`).join("");
+    return { id, ssid, ssidHex, bssid, flags };
+  });
+}
+
+// whether get_network <id> ssid output is the ssid: wpa_cli quotes a printable ssid and gives any other in hex
+function isGetNetworkSsid(value, ssid) {
+  const asHex = /^".*"$/.test(value || "") ? Buffer.from(value.slice(1, -1)).toString("hex") : (value || "").toLowerCase();
+  return asHex === Buffer.from(ssid).toString("hex");
+}
+
 module.exports = {
   spawnWpaCliInteractive,
   parseSsidTempDisabled,
+  parseListNetworks,
+  isGetNetworkSsid,
 };
