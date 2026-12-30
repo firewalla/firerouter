@@ -537,6 +537,25 @@ class OrangePlatform extends Platform {
     await execFile("sudo", ["ip", "link", "set", wlanIntfPlugin.name, "address", macAddr]).catch((err) => {});
   }
 
+  // hostapd creates missing bss interfaces but not the primary one; false if it is still missing
+  async _ensureAPInterface(intf) {
+    const pl = require('../../plugins/plugin_loader.js');
+    const intfPlugin = pl.getPluginInstance("interface", intf);
+    if (!intfPlugin || await intfPlugin.isInterfacePresent())
+      return true;
+    log.warn(`hostapd primary interface ${intf} is missing, recreating it`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0)
+        await util.delay(1000);
+      await this.createWLANInterface(intfPlugin).catch((err) => {
+        log.error(`Failed to recreate hostapd primary interface ${intf}`, err.message);
+      });
+      if (await intfPlugin.isInterfacePresent())
+        return true;
+    }
+    return false;
+  }
+
   async removeWLANInterface(wlanIntfPlugin) {
     this._markAPInterfaceReset(wlanIntfPlugin);
     await execFile("sudo", ["iw", "dev", wlanIntfPlugin.name, "del"]).catch((err) => {});
@@ -823,13 +842,30 @@ class OrangePlatform extends Platform {
         }
         if (keptSTAChannel)
           log.info(`Kept the running channel on band ${band} but restarting hostapd:`, await this._keptRestartReason(band, bssConfigs, runningConfigs));
+        log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
+        // stop first: the old hostapd deletes its bss interfaces on exit, which may include the new primary
+        try {
+          await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${band}`]);
+        } catch (err) {
+          // the old hostapd may still run; the next Wi-Fi change on the band restarts it
+          log.error(`Failed to stop hostapd on band ${band}, skip restarting it`, err.message);
+          return;
+        }
+        const primary = bssConfigs.find(line => line.startsWith("interface="));
+        if (primary && !await this._ensureAPInterface(primary.substring("interface=".length))) {
+          log.error(`hostapd primary interface on band ${band} could not be created, keep hostapd stopped`);
+          return;
+        }
+        // an uplink join can pause the AP outside the apply lock while it is stopped
+        if (this.apPause[band]) {
+          log.info(`AP on band ${band} was paused during the restart, keep it stopped`);
+          return;
+        }
         delete this.apIntfReset[band];
         delete this._pausedChandef[band];
         if (!keptSTAChannel)
           delete this._movedFromChandef[band];
-        log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
-        await execFile("sudo", ["systemctl", "restart", `firerouter_hostapd@band_${band}`]).catch((err) => {});
-        const primary = bssConfigs.find(line => line.startsWith("interface="));
+        await execFile("sudo", ["systemctl", "start", `firerouter_hostapd@band_${band}`]).catch((err) => {});
         if (band === BAND_5G && primary)
           await this.skipCACWithinSTAChannel(primary.substring("interface=".length)).catch((err) => {
             log.error(`Failed to check CAC on band ${band}`, err.message);
