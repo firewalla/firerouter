@@ -320,4 +320,11 @@ describe('Test util', function(){
     });
   });
 
+
+  describe('parseEscapedString', () => {
+    it('should decode every escape wpa_supplicant prints in an ssid', () => {
+      expect(util.parseEscapedString('a\\nb\\rc\\td\\ee\\\\f\\"g')).to.equal('a\nb\rc\td\x1be\\f"g');
+      expect(util.parseEscapedString('Caf\\xc3\\xa9')).to.equal('Caf\u00e9');
+    });
+  });
 });
