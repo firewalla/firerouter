@@ -27,6 +27,7 @@ const Promise = require('bluebird');
 Promise.promisifyAll(fs);
 const event = require('../../core/event.js');
 const util = require('../../util/util.js');
+const { parseListNetworks } = require('../../util/wpa_cli.js');
 const rclientDB0 = require('../../util/redis_manager.js').getPrimaryDBRedisClient()
 
 const platform = require('../../platform/PlatformLoader.js').getPlatform();
@@ -343,9 +344,9 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
   }
 
   // puts the current list of networks into the running wpa_supplicant, the config file is rewritten first. Networks appended
-  // while its ids follow the list are added to it, so the uplink it is connected to stays. Any other change has it read the
-  // file again (reconfigure): it then leaves the uplink and joins by the new list, its ids follow the list again, which the
-  // Orange hold of a first join relies on. False on any failure, the interface is then rebuilt
+  // while it runs just the previous list are added to it, so the uplink it is connected to stays. Any other change has it read
+  // the file again (reconfigure): it then leaves the uplink and joins by the new list. Either way it lists the networks in the
+  // order of the file, under new ids on every read. False on any failure, the interface is then rebuilt
   async _updateNetworksLive(prevNetworks) {
     const ctrlDir = `${r.getRuntimeFolder()}/wpa_supplicant/${this.name}`;
     const cli = async (...args) => (await WLANInterfacePlugin.execWpaCli(this.name, ctrlDir, args)).stdout.trim();
@@ -357,9 +358,10 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
       const status = await this.getWpaStatus();
       if (!status.wpa_state)
         throw new Error("wpa_supplicant is not running");
-      const ids = (await cli("list_networks")).split("\n").slice(1).filter(line => line.trim()).map(line => line.split("\t")[0]);
+      const ids = parseListNetworks(await cli("list_networks")).map(n => n.id);
+      // a network a switch added at runtime is not in the list
       const appendOnly = networks.length > prevNetworks.length && _.isEqual(networks.slice(0, prevNetworks.length), prevNetworks)
-        && ids.length === prevNetworks.length && ids.every((id, i) => id === String(i));
+        && ids.length === prevNetworks.length;
       await this.writeConfigFile();
       if (appendOnly) {
         // not connected, it joins a new network as soon as it has it, which the platform prepares as for a start
@@ -368,8 +370,8 @@ class WLANInterfacePlugin extends InterfaceBasePlugin {
         const blocks = await this._readNetworkBlocks();
         for (let i = prevNetworks.length; i < networks.length; i++) {
           const id = await cli("add_network");
-          if (id !== String(i))
-            throw new Error(`add_network gave id ${id} to network ${i}`);
+          if (!/^\d+$/.test(id))
+            throw new Error(`add_network gave ${id} for network ${i}`);
           for (const [key, value] of blocks[i] || [])
             await cliOK("set_network", id, key, value).catch((err) => {
               throw new Error(util.wpaCliFailureMessage(err, `set ${key} of network ${id} on ${this.name}`));

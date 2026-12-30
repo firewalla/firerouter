@@ -115,7 +115,7 @@ describe('Test Orange AP narrowed to the STA width to avoid a CAC', function(){
       platform.scheduleHostapdRestart("5g");
       await sleep(2300);
       expect(platform._hostapdSections(written.split("\n"))[`interface=${AP}`]).to.include(NARROWED);
-      expect(stub.matching("systemctl")).to.eql(["sudo systemctl restart firerouter_hostapd@band_5g"]);
+      expect(stub.matching("systemctl")).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
     });
 
     it('should resume the AP at its configured width once the STA left the band', async() => {
@@ -123,6 +123,71 @@ describe('Test Orange AP narrowed to the STA width to avoid a CAC', function(){
       platform.scheduleHostapdRestart("5g");
       await sleep(2300);
       expect(written).to.equal(AP160().join("\n"));
+    });
+
+    describe('primary interface', function() {
+      const pl = require('../../plugins/plugin_loader.js');
+      const origGet = pl.getPluginInstance;
+      let present;
+      beforeEach(() => {
+        // the old hostapd deletes the interface on its way out, iw adds it back
+        present = () => stub.matching("systemctl stop").length === 0 || stub.matching("interface add").length > 0;
+        const intf = {name: AP, networkConfig: {band: "5g", hwAddr: "20:6d:31:aa:aa:aa"}, isInterfacePresent: async () => present()};
+        pl.getPluginInstance = (category, name) => category === "interface" && name === AP ? intf : undefined;
+      });
+      afterEach(() => {
+        pl.getPluginInstance = origGet;
+      });
+
+      // the old hostapd deleted the new primary on exit, e.g. a bss that became the primary
+      it('should recreate a missing primary interface between stopping and starting hostapd', async() => {
+        platform.scheduleHostapdRestart("5g");
+        await sleep(2300);
+        const calls = stub.matching("");
+        const stop = calls.indexOf("sudo systemctl stop firerouter_hostapd@band_5g");
+        const add = calls.indexOf(`sudo iw phy phy1 interface add ${AP} type __ap`);
+        const mac = calls.indexOf(`sudo ip link set ${AP} address 20:6d:31:aa:aa:aa`);
+        const start = calls.indexOf("sudo systemctl start firerouter_hostapd@band_5g");
+        expect(stop).to.be.within(0, add);
+        expect(add).to.be.below(mac);
+        expect(mac).to.be.below(start);
+        expect(platform.apIntfReset["5g"]).to.equal(undefined);
+      });
+
+      it('should leave an existing primary interface alone', async() => {
+        present = () => true;
+        platform.scheduleHostapdRestart("5g");
+        await sleep(2300);
+        expect(stub.matching("interface add")).to.eql([]);
+        expect(stub.matching("systemctl")).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g", "sudo systemctl start firerouter_hostapd@band_5g"]);
+      });
+
+      it('should keep hostapd stopped when the primary interface cannot be recreated', async() => {
+        stub.failOn("interface add");
+        present = () => stub.matching("systemctl stop").length === 0;
+        platform.scheduleHostapdRestart("5g");
+        await sleep(2300);
+        expect(stub.matching("interface add").length).to.equal(3);
+        expect(stub.matching("systemctl")).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g"]);
+        expect(platform.apIntfReset["5g"]).to.equal(true);
+      });
+
+      it('should not go on when hostapd fails to stop', async() => {
+        stub.failOn("systemctl stop");
+        platform.apIntfReset["5g"] = true;
+        platform.scheduleHostapdRestart("5g");
+        await sleep(2300);
+        expect(stub.matching("interface add")).to.eql([]);
+        expect(stub.matching("systemctl")).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g"]);
+        expect(platform.apIntfReset["5g"]).to.equal(true);
+      });
+
+      it('should keep hostapd stopped when an uplink join paused the AP during the restart', async() => {
+        present = () => { platform.apPause["5g"] = true; return true; };
+        platform.scheduleHostapdRestart("5g");
+        await sleep(2300);
+        expect(stub.matching("systemctl")).to.eql(["sudo systemctl stop firerouter_hostapd@band_5g"]);
+      });
     });
   });
 });

@@ -746,9 +746,15 @@ class Platform {
   async prepareSwitchWifi() {
 
   }
-  // called right before the STA selects the uplink, the network id it selects, true if it disconnected the current uplink
-  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+  // called right before the STA selects the uplink, the network id it selects, true if it disconnected the current uplink.
+  // freq: where the BSSID was last seen, e.g. the uplink a failed switch goes back to
+  async prepareSelectWifi(intf, ssid, bssid, networkId, freq) {
     return false;
+  }
+
+  // called before a failed switch goes back to the previous uplink: a hold it left on the uplink it tried is released, and a release
+  // under way is done, so that nothing reassociates once the switch suspends joins for the restore
+  async releaseSwitchHold(intf) {
   }
 
   // called once a switch that started selecting the uplink is done, kept: it keeps the new uplink, otherwise it failed or
