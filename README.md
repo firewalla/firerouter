@@ -52,6 +52,21 @@ A transactional `config/set` append (`transactionOp: "append"`) takes an optiona
 in seconds (an integer from 1 to 1200, default 120): FireRouter rolls back to the persisted
 configuration after that time unless it receives a commit or revert.
 
+### Bond transmit hash policy
+
+For an `802.3ad` or `balance-xor` bond, set `interface.bond.bond0.xmitHashPolicy` to
+`"layer2"`, `"layer2+3"`, `"layer3+4"`, `"encap2+3"` or `"encap3+4"`. For example, on
+a bond carrying PPPoE, `"encap3+4"` can use inner flows to distribute outgoing
+connections across members. The peer chooses the member for incoming traffic.
+Policies using ports can reorder a mix of fragmented and unfragmented packets.
+See the [Linux bonding guide](https://docs.kernel.org/networking/bonding.html).
+
+Existing configurations keep their behavior. If `sysOpts["bonding/xmit_hash_policy"]`
+is present it takes precedence. Changing only the new field on an enabled bond
+updates it in place. Removing it alone restores the Linux default (`"layer2"`).
+The driver and iproute2 must support the policy. Check the effective value in
+`/sys/class/net/bond0/bonding/xmit_hash_policy`.
+
 ## Repository layout
 
 | Path | Contents |
