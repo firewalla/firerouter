@@ -180,6 +180,19 @@ function parseEscapedString(escaped) {
           i ++
           chArray.push('\v')
           continue
+        // wpa_supplicant's printf_encode also gives these
+        case 'n':
+          i ++
+          chArray.push('\n')
+          continue
+        case 'r':
+          i ++
+          chArray.push('\r')
+          continue
+        case 'e':
+          i ++
+          chArray.push('\x1b')
+          continue
         case 'x':
           i ++
           const num = parseInt(escaped[i++] + escaped[i++], 16)

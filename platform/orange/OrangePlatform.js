@@ -23,6 +23,7 @@ const firestatusBaseURL = "http://127.0.0.1:9966";
 const { exec, execFile } = require('child-process-promise');
 const log = require('../../util/logger.js')(__filename);
 const util = require('../../util/util.js');
+const { parseListNetworks, isGetNetworkSsid } = require('../../util/wpa_cli.js');
 const sensorLoader = require('../../sensors/sensor_loader.js');
 const constants = require('../../util/constants.js');
 const rclient = require('../../util/redis_manager.js').getRedisClient();
@@ -537,6 +538,25 @@ class OrangePlatform extends Platform {
     await execFile("sudo", ["ip", "link", "set", wlanIntfPlugin.name, "address", macAddr]).catch((err) => {});
   }
 
+  // hostapd creates missing bss interfaces but not the primary one; false if it is still missing
+  async _ensureAPInterface(intf) {
+    const pl = require('../../plugins/plugin_loader.js');
+    const intfPlugin = pl.getPluginInstance("interface", intf);
+    if (!intfPlugin || await intfPlugin.isInterfacePresent())
+      return true;
+    log.warn(`hostapd primary interface ${intf} is missing, recreating it`);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0)
+        await util.delay(1000);
+      await this.createWLANInterface(intfPlugin).catch((err) => {
+        log.error(`Failed to recreate hostapd primary interface ${intf}`, err.message);
+      });
+      if (await intfPlugin.isInterfacePresent())
+        return true;
+    }
+    return false;
+  }
+
   async removeWLANInterface(wlanIntfPlugin) {
     this._markAPInterfaceReset(wlanIntfPlugin);
     await execFile("sudo", ["iw", "dev", wlanIntfPlugin.name, "del"]).catch((err) => {});
@@ -823,13 +843,30 @@ class OrangePlatform extends Platform {
         }
         if (keptSTAChannel)
           log.info(`Kept the running channel on band ${band} but restarting hostapd:`, await this._keptRestartReason(band, bssConfigs, runningConfigs));
+        log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
+        // stop first: the old hostapd deletes its bss interfaces on exit, which may include the new primary
+        try {
+          await execFile("sudo", ["systemctl", "stop", `firerouter_hostapd@band_${band}`]);
+        } catch (err) {
+          // the old hostapd may still run; the next Wi-Fi change on the band restarts it
+          log.error(`Failed to stop hostapd on band ${band}, skip restarting it`, err.message);
+          return;
+        }
+        const primary = bssConfigs.find(line => line.startsWith("interface="));
+        if (primary && !await this._ensureAPInterface(primary.substring("interface=".length))) {
+          log.error(`hostapd primary interface on band ${band} could not be created, keep hostapd stopped`);
+          return;
+        }
+        // an uplink join can pause the AP outside the apply lock while it is stopped
+        if (this.apPause[band]) {
+          log.info(`AP on band ${band} was paused during the restart, keep it stopped`);
+          return;
+        }
         delete this.apIntfReset[band];
         delete this._pausedChandef[band];
         if (!keptSTAChannel)
           delete this._movedFromChandef[band];
-        log.info(`Updated hostapd config on band ${band}, restarting hostapd service`);
-        await execFile("sudo", ["systemctl", "restart", `firerouter_hostapd@band_${band}`]).catch((err) => {});
-        const primary = bssConfigs.find(line => line.startsWith("interface="));
+        await execFile("sudo", ["systemctl", "start", `firerouter_hostapd@band_${band}`]).catch((err) => {});
         if (band === BAND_5G && primary)
           await this.skipCACWithinSTAChannel(primary.substring("interface=".length)).catch((err) => {
             log.error(`Failed to check CAC on band ${band}`, err.message);
@@ -1563,8 +1600,10 @@ class OrangePlatform extends Platform {
           const {pid, bssid, id} = data;
           log.info(`${LOG_TAG_STA_AP} WPA connection established, clearing attempted SSIDs cache`);
           // another saved uplink joined first leaves the hold to its timeout
-          if (this._uplinkPin && String(this._uplinkPin.id) === String(id))
-            this._releaseUplinkPin();
+          if (this._uplinkPin)
+            this._releaseUplinkPinJoined(this._uplinkPin, id).catch((err) => {
+              log.warn(`${LOG_TAG_STA_AP} Failed to release the hold of uplink ${this._uplinkPin && this._uplinkPin.ssid}`, err.message);
+            });
           this.apStateAutomata.bands[BAND_24G].attemptedSSIDs.clear();
           this.apStateAutomata.bands[BAND_5G].attemptedSSIDs.clear();
           this.apStateAutomata.wpaSupplicantPID = pid;
@@ -1745,7 +1784,7 @@ class OrangePlatform extends Platform {
     }
   }
 
-  async prepareSelectWifi(intf, ssid, bssid, networkId) {
+  async prepareSelectWifi(intf, ssid, bssid, networkId, freq) {
     // the frequencies the network is limited to, the AP is prepared only for a BSS the STA may join
     let scanFreq = null;
     if (networkId !== undefined && networkId !== null)
@@ -1753,7 +1792,7 @@ class OrangePlatform extends Platform {
         "get_network", String(networkId), "scan_freq"]).then(res => res.stdout.trim()).catch(() => null);
     // the BSS the AP was held off for, this call's own: a config apply may prepare the AP for another uplink meanwhile
     const silenced = {};
-    const disconnected = await this._switchAPChannelForUplink(ssid, bssid, {}, scanFreq, silenced).catch((err) => {
+    const disconnected = await this._switchAPChannelForUplink(ssid, bssid, {}, scanFreq, silenced, freq).catch((err) => {
       log.error(`${LOG_TAG_STA_AP} Failed to switch AP channel for uplink ${ssid}`, err.message);
       return false;
     });
@@ -1762,6 +1801,10 @@ class OrangePlatform extends Platform {
         log.warn(`${LOG_TAG_STA_AP} Skip holding uplink ${ssid} to its 5G BSS`, err.message);
       });
     return disconnected;
+  }
+
+  async releaseSwitchHold(intf) {
+    await this._waitUplinkPinReleased();
   }
 
   // a release still rewriting the config file would overwrite a hold written after it
@@ -1852,16 +1895,16 @@ class OrangePlatform extends Platform {
     const ap = apIntf && await this._getChandef(apIntf);
     if (ap && ap.freq !== bss.freq)
       return;
-    // network ids follow the order of the networks, which the file has one block each for
+    // the file has one block for each network in their order, wpa_supplicant lists them in that order once it read it
     const pl = require('../../plugins/plugin_loader.js');
     const wlanIntf = pl.getPluginInstance("interface", intf);
     const networks = _.get(wlanIntf, "networkConfig.wpaSupplicant.networks") || [];
-    const id = networks.findIndex(n => _.isEqual(n, network));
-    if (id === -1)
+    const index = networks.findIndex(n => _.isEqual(n, network));
+    if (index === -1)
       return;
     const confPath = `${r.getUserConfigFolder()}/wpa_supplicant/${intf}.conf`;
     const lines = (await fsp.readFile(confPath, {encoding: 'utf8'})).split("\n");
-    const blockIdx = lines.reduce((found, line, i) => line === "network={" ? found.concat(i) : found, [])[id];
+    const blockIdx = lines.reduce((found, line, i) => line === "network={" ? found.concat(i) : found, [])[index];
     const ssidLine = `\tssid=${await util.generateWpaSupplicantConfig("ssid", {ssid: network.ssid})}`;
     const ssidIdx = blockIdx === undefined ? -1 : lines.indexOf(ssidLine, blockIdx);
     if (ssidIdx === -1 || lines.slice(blockIdx, ssidIdx).includes("}"))
@@ -1869,7 +1912,8 @@ class OrangePlatform extends Platform {
     lines.splice(ssidIdx + 1, 0, `\tbssid=${bss.bssid.toLowerCase()}`, `\tscan_freq=${bss.freq}`);
     await fsp.writeFile(confPath, lines.join("\n"), {encoding: 'utf8'});
     log.info(`${LOG_TAG_STA_AP} Holding the first join of uplink ${network.ssid} to its 5G BSS ${bss.bssid} at ${bss.freq}`);
-    const pin = {intf, id, ssid: network.ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
+    // its id is only known once wpa_supplicant has read the file, it gives new ids on every read
+    const pin = {intf, index, ssid: network.ssid, bssid: bss.bssid.toLowerCase(), timer: setTimeout(() => this._releaseUplinkPin(true), UPLINK_PIN_TIMEOUT)};
     this._uplinkPin = pin;
     this._dropPinFromFile(pin).catch((err) => {
       log.warn(`${LOG_TAG_STA_AP} Failed to drop the hold of uplink ${network.ssid} from the config file`, err.message);
@@ -1882,9 +1926,14 @@ class OrangePlatform extends Platform {
     const wpaCli = [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${pin.intf}`, "-i", pin.intf];
     for (let i = 0; i < 20 && this._uplinkPin === pin; i++) {
       await util.delay(500);
-      const bssid = await execFile("sudo", [...wpaCli, "get_network", String(pin.id), "bssid"]).then(res => res.stdout.trim()).catch(() => "");
+      const id = await this._getUplinkPinId(pin);
+      if (id === undefined)
+        continue;
+      const bssid = await execFile("sudo", [...wpaCli, "get_network", id, "bssid"]).then(res => res.stdout.trim()).catch(() => "");
       if (bssid.toLowerCase() !== pin.bssid)
         continue;
+      // read with the hold, the id stays until wpa_supplicant reads the file again
+      pin.id = id;
       const pl = require('../../plugins/plugin_loader.js');
       const wlanIntf = pl.getPluginInstance("interface", pin.intf);
       // the release rewrites the file itself. Set in the same tick as the check, so the next hold waits for this write
@@ -1914,18 +1963,45 @@ class OrangePlatform extends Platform {
         return;
       await wlanIntf.writeConfigFile();
       const wpaCli = [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf];
-      for (let id = 0; id < networks.length; id++) {
-        const get = (key) => execFile("sudo", [...wpaCli, "get_network", String(id), key]).then(res => res.stdout.trim()).catch(() => "");
-        if (!networks[id].bssid && /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(await get("bssid"))) {
+      // the running networks are those of the config in its order, unless e.g. a switch added one at runtime
+      const ids = await this._getWpaNetworkIds(intf);
+      if (ids.length !== networks.length) {
+        log.info(`${LOG_TAG_STA_AP} wpa_supplicant runs ${ids.length} network(s) on ${intf} for ${networks.length} in the config, skip releasing stale holds`);
+        return;
+      }
+      for (let i = 0; i < networks.length; i++) {
+        const id = ids[i];
+        const get = (key) => execFile("sudo", [...wpaCli, "get_network", id, key]).then(res => res.stdout.trim()).catch(() => "");
+        if (!networks[i].bssid && /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/i.test(await get("bssid"))) {
           log.info(`${LOG_TAG_STA_AP} Releasing a stale BSSID hold of network ${id} on ${intf}`);
-          await execFile("sudo", [...wpaCli, "set_network", String(id), "bssid", "any"]).catch(() => {});
+          await execFile("sudo", [...wpaCli, "set_network", id, "bssid", "any"]).catch(() => {});
         }
-        if (!networks[id].scan_freq && /^[0-9]/.test(await get("scan_freq"))) {
+        if (!networks[i].scan_freq && /^[0-9]/.test(await get("scan_freq"))) {
           log.info(`${LOG_TAG_STA_AP} Releasing a stale scan_freq hold of network ${id} on ${intf}`);
-          await execFile("sudo", [...wpaCli, "set_network", String(id), "scan_freq", "0"]).catch(() => {});
+          await execFile("sudo", [...wpaCli, "set_network", id, "scan_freq", "0"]).catch(() => {});
         }
       }
     });
+  }
+
+  // ids of the running networks in their order
+  async _getWpaNetworkIds(intf) {
+    const output = await execFile("sudo", [await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${intf}`, "-i", intf,
+      "list_networks"]).then(res => res.stdout).catch(() => "");
+    return parseListNetworks(output).map(n => n.id);
+  }
+
+  // a hold set at runtime has the id, a hold of the first join has the position of the network in the file
+  async _getUplinkPinId(pin) {
+    if (pin.id !== undefined)
+      return String(pin.id);
+    return (await this._getWpaNetworkIds(pin.intf))[pin.index];
+  }
+
+  // released once its own network is joined
+  async _releaseUplinkPinJoined(pin, id) {
+    if (this._uplinkPin === pin && await this._getUplinkPinId(pin) === String(id) && this._uplinkPin === pin)
+      await this._releaseUplinkPin();
   }
 
   // reconnect: the hold timed out, the STA tries any BSS of the uplink if it is not connected yet. Resolves once released
@@ -1938,22 +2014,24 @@ class OrangePlatform extends Platform {
     this._uplinkPinRelease = (async () => {
       const wpaCli = ["sudo", await this.getWpaCliBinPath(), "-p", `${r.getRuntimeFolder()}/wpa_supplicant/${pin.intf}`, "-i", pin.intf];
       // a wpa_supplicant restarted meanwhile, e.g. by a config rollback, may have given the id to another network, left as it is
-      const ssid = await execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", String(pin.id), "ssid"]).then(res => res.stdout.trim()).catch(() => null);
-      // wpa_cli quotes a printable ssid and gives any other in hex
-      const asHex = (v) => /^".*"$/.test(v || "") ? Buffer.from(v.slice(1, -1)).toString("hex") : (v || "").toLowerCase();
-      if (asHex(ssid) === Buffer.from(pin.ssid).toString("hex")) {
-        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "bssid", "any"]).catch(() => {});
-        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", String(pin.id), "scan_freq", "0"]).catch(() => {});
+      const id = await this._getUplinkPinId(pin);
+      const ssid = id === undefined ? null
+        : await execFile(wpaCli[0], [...wpaCli.slice(1), "get_network", id, "ssid"]).then(res => res.stdout.trim()).catch(() => null);
+      const held = isGetNetworkSsid(ssid, pin.ssid);
+      if (held) {
+        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, "bssid", "any"]).catch(() => {});
+        await execFile(wpaCli[0], [...wpaCli.slice(1), "set_network", id, "scan_freq", "0"]).catch(() => {});
       } else {
-        log.info(`${LOG_TAG_STA_AP} Network ${pin.id} on ${pin.intf} is no longer uplink ${pin.ssid}, leaving it as it is`);
+        log.info(`${LOG_TAG_STA_AP} Network ${id} on ${pin.intf} is no longer uplink ${pin.ssid}, leaving it as it is`);
       }
       // a restart of wpa_supplicant reads the config without the hold
       const pl = require('../../plugins/plugin_loader.js');
       const wlanIntf = pl.getPluginInstance("interface", pin.intf);
       if (wlanIntf && wlanIntf.networkConfig && wlanIntf.networkConfig.wpaSupplicant)
         await wlanIntf.writeConfigFile();
-      const state = reconnect && await this._getWpaState(pin.intf);
-      if (reconnect && state !== "COMPLETED") {
+      // a network that is gone has no BSSes to try, a reassociate would end e.g. the disconnect a restoring switch holds
+      const state = reconnect && held && await this._getWpaState(pin.intf);
+      if (reconnect && held && state !== "COMPLETED") {
         log.info(`${LOG_TAG_STA_AP} Uplink ${pin.ssid} is not joined on its 5G BSS, trying any of its BSSes`);
         await execFile(wpaCli[0], [...wpaCli.slice(1), "reassociate"]).catch(() => {});
       } else {
@@ -2000,11 +2078,14 @@ class OrangePlatform extends Platform {
   // move the AP to the uplink's channel before the STA tries it, so the first authentication is not rejected.
   // true if the current uplink had to be disconnected for it
   // scanFreq: the network's scan_freq, if any, the frequencies it is limited to. silenced.bss is set to the 5G BSS the 5G AP was
-  // held off for, for the caller to hold the STA to it
-  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}, scanFreq = null, silenced = {}) {
+  // held off for, for the caller to hold the STA to it. bssFreq: where bssid was last seen, used when no scan has it
+  async _switchAPChannelForUplink(ssid, bssid, lockOpts = {}, scanFreq = null, silenced = {}, bssFreq = null) {
     const freqs = this._parseScanFreq(scanFreq);
     const allowed = (bss) => !freqs || freqs.includes(bss.freq);
-    const bsses = (await this._getUplinkBSSes(ssid, bssid)).filter(allowed);
+    let bsses = (await this._getUplinkBSSes(ssid, bssid)).filter(allowed);
+    // not in a recent scan, so the AP is only moved, not stopped with the STA held
+    if (!bsses.length && bssid && bssFreq)
+      bsses = [{bssid: bssid.toUpperCase(), freq: Number(bssFreq), signal: 0, ssid}].filter(allowed);
     // after a failed attempt the STA moves on to a BSS on another channel, the AP cannot follow it with a channel switch
     const channels5G = _.uniq(bsses.filter(bss => bss.freq >= 5000).map(bss => bss.freq));
     if (channels5G.length > 1) {
