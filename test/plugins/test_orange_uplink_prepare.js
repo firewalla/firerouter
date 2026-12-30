@@ -128,6 +128,8 @@ describe('Test Orange AP channel kept across a hostapd restart', function() {
   });
 });
 
+const LIST_7_8 = "network id / ssid / bssid / flags\n7\tother\tany\t\n8\tuplink\tany\t[CURRENT]\n";
+
 describe('Test Orange 5G BSS hold of a new uplink', function() {
   const orig = {getPluginInstance: pl.getPluginInstance};
   const intf = "wlantest";
@@ -142,8 +144,10 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
 
   beforeEach(async () => {
     stub.reset();
+    // wpa_supplicant gives new ids on every read of the file, they no longer follow the positions
+    stub.outputFor("list_networks", LIST_7_8);
     // the network a hold was set on still has its ssid at release
-    stub.outputFor("get_network 1 ssid", '"uplink"');
+    stub.outputFor("get_network 8 ssid", '"uplink"');
     fs.mkdirSync(`${r.getUserConfigFolder()}/wpa_supplicant`, {recursive: true});
     await writeConf();
     platform = new OrangePlatform();
@@ -168,7 +172,8 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
   it('holds the new network to its 5G BSS and channel', async() => {
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     expect(fs.readFileSync(confPath, "utf8")).to.contain("\tbssid=20:6d:31:00:00:0f\n\tscan_freq=5180\n}");
-    expect(platform._uplinkPin.id).to.equal(1);
+    expect(platform._uplinkPin.index).to.equal(1);
+    expect(platform._uplinkPin.id).to.equal(undefined);
   });
 
   it('holds the changed one of two networks with the same SSID', async() => {
@@ -176,16 +181,21 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
     fs.writeFileSync(confPath, ["network={", ssid, "\tpsk=1", "}", "network={", ssid, "\tpsk=2", "}", ""].join("\n"));
     pl.getPluginInstance = () => ({networkConfig: {wpaSupplicant: {networks: [{ssid: "uplink", password: "1"}, {ssid: "uplink", password: "2"}]}}});
     await platform._pinUplinkBSS(intf, {ssid: "uplink", password: "2"});
-    expect(platform._uplinkPin.id).to.equal(1);
+    expect(platform._uplinkPin.index).to.equal(1);
     expect(fs.readFileSync(confPath, "utf8")).to.contain(`${ssid}\n\tbssid=20:6d:31:00:00:0f\n\tscan_freq=5180\n\tpsk=2`);
   });
 
   it('keeps the hold while another saved network connects', async() => {
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     platform._followSTAChannel = async () => {};
-    await platform.onEvent("EVENT_WPA_CONNECTED", {pid: "[1]", bssid: "20:6d:31:00:00:01", id: "0"});
-    expect(platform._uplinkPin).to.not.equal(undefined);
-    await platform.onEvent("EVENT_WPA_CONNECTED", {pid: "[1]", bssid: "20:6d:31:00:00:0f", id: "1"});
+    // the positions of the networks are ids no more
+    for (const id of ["7", "1"]) {
+      await platform.onEvent("EVENT_WPA_CONNECTED", {pid: "[1]", bssid: "20:6d:31:00:00:01", id});
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(platform._uplinkPin, id).to.not.equal(undefined);
+    }
+    await platform.onEvent("EVENT_WPA_CONNECTED", {pid: "[1]", bssid: "20:6d:31:00:00:0f", id: "8"});
+    await new Promise(resolve => setTimeout(resolve, 20));
     await platform._uplinkPinRelease;
     expect(platform._uplinkPin).to.equal(undefined);
   });
@@ -197,12 +207,13 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
     platform._dropPinFromFile = async () => {};
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     delete platform._dropPinFromFile;
-    stub.outputFor("get_network 1 bssid", "20:6d:31:00:00:0f");
+    stub.outputFor("get_network 8 bssid", "20:6d:31:00:00:0f");
     await platform._dropPinFromFile(platform._uplinkPin);
     util.delay = origDelay;
     expect(rewrites).to.equal(1);
     expect(fs.readFileSync(confPath, "utf8")).to.not.contain("bssid=");
-    expect(platform._uplinkPin).to.not.equal(undefined);
+    // the id wpa_supplicant read the hold under
+    expect(platform._uplinkPin.id).to.equal("8");
   });
 
   it('writes the next hold after a pending drop from the file', async() => {
@@ -228,15 +239,26 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
     await platform._clearStaleUplinkHold();
     expect(rewrites).to.equal(0);
     pl.getLastAppliedTimestamp = () => Date.now() / 1000;
-    stub.outputFor("get_network 1 bssid", "20:6d:31:00:00:0f");
-    stub.outputFor("get_network 1 scan_freq", "5180");
-    stub.outputFor("get_network 0", "FAIL");
+    stub.outputFor("get_network 8 bssid", "20:6d:31:00:00:0f");
+    stub.outputFor("get_network 8 scan_freq", "5180");
+    stub.outputFor("get_network 7", "FAIL");
     await platform._clearStaleUplinkHold();
     await platform._clearStaleUplinkHold();
     expect(rewrites).to.equal(1);
-    expect(stub.matching("set_network 1 bssid any").length).to.equal(1);
-    expect(stub.matching("set_network 1 scan_freq 0").length).to.equal(1);
-    expect(stub.matching("set_network 0").length).to.equal(0);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(1);
+    expect(stub.matching("set_network 8 scan_freq 0").length).to.equal(1);
+    expect(stub.matching("set_network 7").length).to.equal(0);
+    pl.getLastAppliedTimestamp = origTs;
+  });
+
+  it('leaves stale holds alone while wpa_supplicant runs other networks than the config, e.g. one a switch added', async() => {
+    platform.getWifiClientInterface = () => intf;
+    const origTs = pl.getLastAppliedTimestamp;
+    pl.getLastAppliedTimestamp = () => Date.now() / 1000;
+    stub.outputFor("list_networks", LIST_7_8 + "9\tadded\tany\t\n");
+    stub.outputFor("get_network", "20:6d:31:00:00:0f");
+    await platform._clearStaleUplinkHold();
+    expect(stub.matching("set_network").length).to.equal(0);
     pl.getLastAppliedTimestamp = origTs;
   });
 
@@ -252,8 +274,9 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
   it('releases the hold once connected, without reassociating', async() => {
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     await platform._releaseUplinkPin();
-    expect(stub.matching("set_network 1 bssid any").length).to.equal(1);
-    expect(stub.matching("set_network 1 scan_freq 0").length).to.equal(1);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(1);
+    expect(stub.matching("set_network 8 scan_freq 0").length).to.equal(1);
+    expect(stub.matching("set_network 1 ").length).to.equal(0);
     expect(stub.matching("reassociate").length).to.equal(0);
     expect(rewrites).to.equal(1);
   });
@@ -262,6 +285,32 @@ describe('Test Orange 5G BSS hold of a new uplink', function() {
     stub.outputFor("status", "wpa_state=SCANNING\n");
     await platform._pinUplinkBSS(intf, {ssid: "uplink"});
     await platform._releaseUplinkPin(true);
+    expect(stub.matching("reassociate").length).to.equal(1);
+  });
+
+  it('does not reassociate after the timeout when the held network is gone, e.g. after a reconfigure', async() => {
+    stub.outputFor("status", "wpa_state=DISCONNECTED\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    stub.outputFor("get_network 8 ssid", "FAIL");
+    await platform._releaseUplinkPin(true);
+    expect(stub.matching("reassociate").length).to.equal(0);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(0);
+  });
+
+  it('releases the hold for a restoring switch without reassociating', async() => {
+    stub.outputFor("status", "wpa_state=DISCONNECTED\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    await platform.releaseSwitchHold(intf);
+    expect(platform._uplinkPin).to.equal(undefined);
+    expect(stub.matching("set_network 8 bssid any").length).to.equal(1);
+    expect(stub.matching("reassociate").length).to.equal(0);
+  });
+
+  it('returns to a restoring switch only once a release under way is done', async() => {
+    stub.outputFor("status", "wpa_state=SCANNING\n");
+    await platform._pinUplinkBSS(intf, {ssid: "uplink"});
+    platform._releaseUplinkPin(true);
+    await platform.releaseSwitchHold(intf);
     expect(stub.matching("reassociate").length).to.equal(1);
   });
 
