@@ -1,0 +1,408 @@
+/*    Copyright 2016-2026 Firewalla Inc.
+ *
+ *    This program is free software: you can redistribute it and/or modify
+ *    it under the terms of the GNU Affero General Public License, version 3,
+ *    as published by the Free Software Foundation.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License for more details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+'use strict'
+
+const chai = require('chai');
+const expect = chai.expect;
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const stub = require('./stub_exec.js');
+const pl = require('../../plugins/plugin_loader.js');
+const PPPoEInterfacePlugin = stub.load(require.resolve('../../plugins/interface/pppoe_intf_plugin.js'));
+let log = require('../../util/logger.js')(__filename, 'info');
+
+// createInterface fills etc/ppp.conf.template and pppd reads the result as an options file.
+// scripts/firerouter_pppd@.service has no User= of its own, so pppd reads it as root and the
+// privileged options in it take effect. pppd reads that file word by word, so both a line break
+// and an unescaped quote end a value and let whatever follows be taken as another pppd option.
+describe('Test pppoe interface plugin', function(){
+  this.timeout(30000);
+
+  const confPath = path.join(os.tmpdir(), `firerouter_test_ppp_${process.pid}.conf`);
+
+  // a directive that would hand pppd an attacker controlled shared object or shell command
+  const PRIVILEGED = /^\s*(plugin|pty|init|connect|disconnect|welcome)\b/;
+
+  const generate = async (config) => {
+    stub.reset();
+    await fs.unlinkAsync(confPath).catch(() => {});
+    const plugin = stub.build(PPPoEInterfacePlugin, "ppp0", config);
+    plugin._getConfFilePath = () => confPath;
+    plugin.subscribeChangeFrom = () => {};
+    const created = await plugin.createInterface().catch(() => false);
+    const content = await fs.readFileAsync(confPath, {encoding: "utf8"}).catch(() => null);
+    return {created, content};
+  };
+
+  const injected = (content) => content.split("\n")
+    .filter(l => PRIVILEGED.test(l) && !/^plugin rp-pppoe\.so /.test(l));
+
+  before(() => {
+    // without the loader there is no lower interface to find, and createInterface writes the file
+    // only after it resolves one
+    this.origGetPluginInstance = pl.getPluginInstance;
+    pl.getPluginInstance = () => ({});
+  });
+
+  after(async () => {
+    pl.getPluginInstance = this.origGetPluginInstance;
+    await fs.unlinkAsync(confPath).catch(() => {});
+  });
+
+  it('should not let mru or mtu add a pppd option', async() => {
+    for (const mru of ["1492\nplugin /tmp/pwn.so", "1492\npty /tmp/pwn.sh", "Infinity", 2.5, "not-a-number"]) {
+      const {created, content} = await generate({enabled: true, intf: "eth0", username: "u", password: "p", mru});
+      expect(created, `mru ${JSON.stringify(mru)} should still produce a config`).to.be.true;
+      log.debug(`mru ${JSON.stringify(mru)}`, injected(content));
+      expect(injected(content), `mru ${JSON.stringify(mru)} added a pppd option`).to.deep.equal([]);
+      expect(content).to.contain("mru 1492");
+    }
+    const {content} = await generate({enabled: true, intf: "eth0", username: "u", password: "p", mtu: "1492\nplugin /tmp/pwn.so"});
+    expect(injected(content), 'mtu added a pppd option').to.deep.equal([]);
+  });
+
+  it('should keep an mru or mtu a client can already have saved', async() => {
+    // the iOS app accepts an mru of 68 to 65535 and an mtu of 1280 to 9000
+    // (NSNumber+VlanValidation.m), so a persisted value anywhere in those ranges has to reach the
+    // options file unchanged rather than fall back to the default
+    for (const mru of [68, 1492, 9000, 65535]) {
+      const {content} = await generate({enabled: true, intf: "eth0", username: "u", password: "p", mru});
+      expect(content, `mru ${mru} was not preserved`).to.contain(`mru ${mru}\n`);
+    }
+    for (const mtu of [1280, 1500, 9000]) {
+      const {content} = await generate({enabled: true, intf: "eth0", username: "u", password: "p", mtu});
+      expect(content, `mtu ${mtu} was not preserved`).to.contain(`mtu ${mtu}\n`);
+    }
+  });
+
+  it('should refuse a credential or service name holding a line break', async() => {
+    for (const field of ["username", "password", "serviceName"]) {
+      const config = {enabled: true, intf: "eth0", username: "u", password: "p"};
+      config[field] = `value\nplugin /tmp/pwn.so`;
+      const {created, content} = await generate(config);
+      expect(created, `${field} with a line break should be rejected`).to.be.false;
+      expect(content, `no config file should be written for ${field}`).to.be.null;
+    }
+  });
+
+  it('should not let a quote in a credential end the quoted word', async() => {
+    for (const field of ["username", "password", "serviceName"]) {
+      const config = {enabled: true, intf: "eth0", username: "u", password: "p"};
+      config[field] = `value' plugin /tmp/pwn.so #`;
+      const {created, content} = await generate(config);
+      expect(created, `${field} should still produce a config`).to.be.true;
+      log.debug(field, injected(content));
+      expect(injected(content), `${field} added a pppd option`).to.deep.equal([]);
+      expect(content, `${field} quote was not escaped`).to.contain("value\\'");
+    }
+  });
+
+  it('should not let a credential splice the template into the config', async() => {
+    // $& $` $' are String.replace substitution patterns, not control characters, so they pass
+    // _quotedPPPDWord and would otherwise paste this template back into the value, newlines and all
+    const base = await generate({enabled: true, intf: "eth0", username: "u", password: "p"});
+    const baseLines = base.content.split("\n").length;
+    for (const field of ["username", "password", "serviceName"]) {
+      for (const payload of ["v$` plugin /tmp/pwn.so #", "v$' plugin /tmp/pwn.so #", "v$& plugin /tmp/pwn.so #"]) {
+        const config = {enabled: true, intf: "eth0", username: "u", password: "p"};
+        config[field] = payload;
+        const {created, content} = await generate(config);
+        expect(created, `${field} ${payload} should still produce a config`).to.be.true;
+        log.debug(field, payload, content);
+        expect(injected(content), `${field} ${payload} added a pppd option`).to.deep.equal([]);
+        // the value stays one word on its own line: serviceName appends a line of its own, and
+        // nothing else may change the line count, which a spliced-in copy of the template would
+        expect(content.split("\n").length, `${field} ${payload} added lines to the options file`)
+          .to.equal(baseLines + (field === "serviceName" ? 1 : 0));
+      }
+    }
+  });
+
+  // The written form on the left of each pair is what pppd's getword() decodes back to the
+  // configured value. Confirmed against the real parser on a box with
+  //   sudo pppd dryrun /dev/null file <conf>
+  // which prints the options it parsed and exits without dialling; see test/CLAUDE.md.
+  it('should encode a credential so pppd reads back what was configured', async() => {
+    const cases = [
+      ["p@ss w0rd!", "p@ss w0rd!"],      // nothing pppd treats as syntax
+      ["a\\b", "a\\\\b"],                // unescaped, \b is a backspace
+      ["a\\\\b", "a\\\\\\\\b"],          // each backslash stands for itself
+      ["trailing\\", "trailing\\\\"],    // unescaped, this eats the closing quote
+      ["has'quote", "has\\'quote"],      // \' is a quote that does not close the word
+      ["\\x41hex", "\\\\x41hex"],        // unescaped, this arrives as "Ahex"
+      ["\\101octal", "\\\\101octal"]
+    ];
+    for (const [configured, written] of cases) {
+      const {created, content} = await generate({enabled: true, intf: "eth0", username: configured, password: "p"});
+      expect(created, `${JSON.stringify(configured)} should produce a config`).to.be.true;
+      log.debug(JSON.stringify(configured), "->", JSON.stringify(written));
+      // the whole line, not a substring of it: anything appended after the closing quote would still
+      // satisfy a contains(), and injected() only sees an option that starts a line of its own
+      expect(content.split("\n"), `${JSON.stringify(configured)} was not encoded as ${JSON.stringify(written)}`)
+        .to.include(`user '${written}'`);
+      expect(injected(content), `${JSON.stringify(configured)} added a pppd option`).to.deep.equal([]);
+    }
+  });
+
+  it('should generate an ordinary pppoe config', async() => {
+    const {created, content} = await generate({
+      enabled: true, intf: "eth0", username: "user@isp.example", password: "p@ss w0rd!",
+      mru: 1400, mtu: "1400", serviceName: "my-service"
+    });
+    expect(created).to.be.true;
+    log.debug("ppp.conf\n", content);
+    expect(content).to.contain("user 'user@isp.example'");
+    expect(content).to.contain("password 'p@ss w0rd!'");
+    expect(content).to.contain("plugin rp-pppoe.so eth0");
+    expect(content).to.contain("mru 1400");
+    expect(content).to.contain("mtu 1400");
+    expect(content).to.contain("linkname ppp0");
+    expect(content).to.contain("rp_pppoe_service 'my-service'");
+    expect(injected(content)).to.deep.equal([]);
+  });
+});
+
+// A same-prefix rebind publishes no pd_change, so flushIP removes dhcpcd's lease file to force a
+// fresh BOUND6. It has to find the file for the dhcpcd build in use.
+describe('Test pppoe interface dhcpcd lease6 removal', function(){
+  this.timeout(30000);
+
+  const lease6 = async (version) => {
+    stub.reset();
+    // the awk in the command is not run by the stub, so reply with what it would print
+    stub.outputFor("--version", `${version}\n`);
+    const plugin = stub.build(PPPoEInterfacePlugin, "pppoe0", {enabled: true, intf: "eth0"});
+    return plugin._getDHCPCDLease6Filename();
+  };
+
+  it('should find the lease6 file of each dhcpcd version', async() => {
+    expect(await lease6("6.11.5")).to.equal("/var/lib/dhcpcd5/dhcpcd-pppoe0.lease6");
+    expect(await lease6("7.1.0")).to.equal("/var/lib/dhcpcd/pppoe0.lease6");
+    expect(await lease6("9.5.2")).to.equal("/var/lib/dhcpcd/pppoe0.lease6");
+  });
+
+  it('should not guess a path when the dhcpcd version is unknown', async() => {
+    stub.reset();
+    const plugin = stub.build(PPPoEInterfacePlugin, "pppoe0", {enabled: true, intf: "eth0"});
+    expect(await plugin._getDHCPCDLease6Filename()).to.be.null;
+  });
+
+  it('should remove the lease6 file when the pppoe interface is flushed on dhcpcd 9', async() => {
+    stub.reset();
+    stub.outputFor("--version", "9.5.2\n");
+    const plugin = stub.build(PPPoEInterfacePlugin, "pppoe0", {enabled: true, intf: "eth0"});
+    plugin._getConfFilePath = () => path.join(os.tmpdir(), `firerouter_test_ppp_flush_${process.pid}.conf`);
+    await plugin.flushIP();
+    expect(stub.matching("rm -f /var/lib/dhcpcd/pppoe0.lease6")).to.have.lengthOf(1);
+  });
+});
+
+// preparePlugin replaces the in-tree pppoe.ko with the platform's own build, so a PPPoE WAN does
+// not forward UDP with broken checksums. A box keeps its WAN across an ordinary firerouter
+// restart, so the module may only be touched on the upgrade that actually changes it.
+describe('Test pppoe kernel module override', function(){
+  this.timeout(30000);
+
+  const r = require('../../util/firerouter.js');
+  const Platform = stub.load(require.resolve('../../platform/Platform.js'));
+  const KERNEL = "6.6.104";
+  const SRC = `${r.getFireRouterHome()}/platform/orange/files/kernel_modules/${KERNEL}/pppoe.ko`;
+  const DST = `/lib/modules/${KERNEL}/kernel/drivers/net/ppp/pppoe.ko`;
+  const UNIT = "firerouter_pppd@pppoe0.service";
+  const OTHER_ID = "0".repeat(40);
+
+  // the build-id the kernel would report for a box running the module this platform ships, read
+  // out of the real .ko by the code under test
+  let shippedId;
+  before(async() => {
+    shippedId = await new Platform()._gnuBuildId(SRC);
+  });
+
+  // loaded: what /sys/module/pppoe says the kernel is running - a build-id, null when the module
+  // cannot be identified, or "none" for a boot where pppd has yet to load it
+  const platformWith = (loaded) => {
+    const platform = new Platform();
+    platform.getName = () => "orange";
+    platform._isPPPoEKernelModuleLoaded = async () => loaded !== "none";
+    platform._loadedPPPoEBuildId = async () => (loaded === "none" ? null : loaded);
+    return platform;
+  };
+
+  const arrange = () => {
+    stub.reset();
+    const hash = fs.readFileSync(`${SRC}.sha256`, "utf8").trim();
+    stub.outputFor("uname -r", `${KERNEL}\n`);
+    // sha256sum is asked for the source alone, then for source and destination together
+    stub.outputFor("sha256sum", (cmd) =>
+      cmd.trim().split(/\s+/).slice(1).map(f => `${hash}  ${f}`).join("\n") + "\n");
+    stub.outputFor("list-units", `${UNIT} loaded active exited FireRouter PPPoE Client\n`);
+  };
+
+  const moduleCalls = () => stub.calls.filter(c =>
+    /cp -f|depmod|rmmod|modprobe|systemctl (stop|start) firerouter_pppd/.test(c));
+
+  after(() => {
+    // the stub is baked into the module's captured execFile, drop it so other suites get the real one
+    delete require.cache[require.resolve('../../platform/Platform.js')];
+  });
+
+  it('should read the build-id out of the shipped module', () => {
+    expect(shippedId).to.match(/^[0-9a-f]{40}$/);
+  });
+
+  it('should touch nothing when the kernel already runs the shipped module', async() => {
+    arrange();
+    // cmp resolving is cmp(1) reporting the two files identical
+    await platformWith(shippedId).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should reload when the file is in place but the kernel runs another module', async() => {
+    arrange();
+    // nothing to copy, and the reload still has to happen: this is the state a reload that could
+    // not unload a busy module leaves behind
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should not reload when the shipped module is rejected or cannot be copied', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    // the integrity check rejects the source, so dst keeps whatever it had and reloading for it
+    // would bounce the WAN on every start without ever installing anything
+    stub.failOn("sha256sum");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(stub.matching("systemctl stop firerouter_pppd")).to.be.empty;
+    expect(stub.matching("rmmod")).to.be.empty;
+    expect(stub.matching("depmod")).to.be.empty;
+  });
+
+  it('should leave the loaded module alone when it cannot be identified', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith(null).overridePPPoEKernelModule();
+    expect(stub.matching(`cp -f ${SRC}`)).to.have.lengthOf(1);
+    expect(stub.matching("rmmod")).to.be.empty;
+    expect(stub.matching("systemctl stop firerouter_pppd")).to.be.empty;
+  });
+
+  it('should replace the module and bounce pppd when it changed', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should check a newly installed module loads, on a boot, and leave it unloaded for pppd', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      "sudo rmmod pppoe",
+    ]);
+    // nothing is running yet, so no WAN is interrupted
+    expect(stub.matching("systemctl")).to.be.empty;
+  });
+
+  it('should put the image module back on a boot when the new one will not load', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("modprobe pppoe");
+    // without this the box would come up on a module pppd cannot load, and the next boot would
+    // install the same one again
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      `sudo cp -f /media/root-ro${DST} ${DST}`,
+      "sudo depmod -a",
+    ]);
+  });
+
+  it('should touch nothing on a boot when the module was already installed', async() => {
+    arrange();
+    await platformWith("none").overridePPPoEKernelModule();
+    expect(moduleCalls()).to.be.empty;
+  });
+
+  it('should put the image module back when the shipped one will not load', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    // only the load of the shipped module fails, so the fallback has to be seen loading the image's
+    stub.failOn("modprobe pppoe", 1);
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    expect(moduleCalls()).to.deep.equal([
+      `sudo cp -f ${SRC} ${DST}`,
+      "sudo depmod -a",
+      `sudo systemctl stop ${UNIT}`,
+      "sudo rmmod pppoe",
+      "sudo modprobe pppoe",
+      `sudo cp -f /media/root-ro${DST} ${DST}`,
+      "sudo depmod -a",
+      "sudo modprobe pppoe",
+      `sudo systemctl start ${UNIT}`,
+    ]);
+  });
+
+  it('should override the module before the rest of preparePlugin', async() => {
+    stub.reset();
+    const loader = require('../../platform/PlatformLoader.js');
+    const callsBeforeOverride = [];
+    const orig = loader.platform;
+    // the plugin resolves the platform when it is required, so hand it the fake before loading it
+    loader.platform = {overridePPPoEKernelModule: async () => callsBeforeOverride.push(stub.calls.length)};
+    const resolved = require.resolve('../../plugins/interface/pppoe_intf_plugin.js');
+    try {
+      await stub.load(resolved).preparePlugin();
+    } finally {
+      loader.platform = orig;
+      delete require.cache[resolved];
+    }
+    // the module is replaced first, so pppd cannot be started on the old one by the rest of setup
+    expect(callsBeforeOverride).to.deep.equal([0]);
+    expect(stub.matching("ip-up.d")).to.not.be.empty;
+  });
+
+  it('should keep the new module on disk when it cannot be unloaded', async() => {
+    arrange();
+    stub.failOn("cmp -s");
+    stub.failOn("rmmod pppoe");
+    await platformWith(OTHER_ID).overridePPPoEKernelModule();
+    // the old module is still loaded and still works, so the disk keeps the new one, and the next
+    // firerouter start retries the reload because the build-ids still differ
+    expect(stub.matching(`cp -f /media/root-ro${DST}`)).to.be.empty;
+    expect(stub.matching(`systemctl start ${UNIT}`)).to.have.lengthOf(1);
+  });
+});
