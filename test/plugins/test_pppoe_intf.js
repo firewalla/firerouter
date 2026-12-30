@@ -213,6 +213,97 @@ describe('Test pppoe interface dhcpcd lease6 removal', function(){
   });
 });
 
+// A redial that keeps the delegated prefix publishes no pd_change, so pppoe.ipv6_up is what gives a
+// LAN left without its sub prefix address another delegation.
+describe('Test lan sub prefix after pppoe ipv6 up', function(){
+  this.timeout(30000);
+
+  const r = require('../../util/firerouter.js');
+  const event = require('../../core/event.js');
+  const Base = stub.load(require.resolve('../../plugins/interface/intf_base_plugin.js'));
+
+  let dir, orig, reapplied;
+
+  before(() => {
+    orig = {
+      pdFile: r.getInterfaceDelegatedPrefixPath, pdCache: r.getInterfacePDCacheDirectory,
+      schedule: pl.scheduleReapply, publish: pl.publishIfaceChangeApplied
+    };
+    r.getInterfaceDelegatedPrefixPath = () => `${dir}/delegated_prefix`;
+    r.getInterfacePDCacheDirectory = () => `${dir}/pd_cache`;
+    pl.scheduleReapply = () => {};
+    pl.publishIfaceChangeApplied = async () => {};
+  });
+
+  after(() => {
+    r.getInterfaceDelegatedPrefixPath = orig.pdFile;
+    r.getInterfacePDCacheDirectory = orig.pdCache;
+    pl.scheduleReapply = orig.schedule;
+    pl.publishIfaceChangeApplied = orig.publish;
+  });
+
+  beforeEach(() => {
+    stub.reset();
+    reapplied = 0;
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'firerouter_test_pd_'));
+    fs.mkdirSync(`${dir}/pd_cache`);
+    fs.writeFileSync(`${dir}/delegated_prefix`, "2001:db8:848::/60\n");
+  });
+
+  afterEach(() => fs.rmSync(dir, {recursive: true, force: true}));
+
+  const cache = (lan, prefix) => fs.writeFileSync(`${dir}/pd_cache/${lan}`, prefix);
+  const address = (addr) => stub.outputFor("addr show dev br0 scope global",
+    `5: br0    inet6 ${addr} scope global \\       valid_lft forever preferred_lft forever\n`);
+
+  const deliver = async (types, from = "pppoe0") => {
+    const lan = stub.build(Base, "br0", {enabled: true, ipv6DelegateFrom: "pppoe0"});
+    lan.flushIP = async () => {};
+    lan.applyIpv6Settings = async () => { reapplied++; address("2001:db8:848::1/64"); };
+    lan.changeRoutingTables = async () => {};
+    for (const type of types)
+      lan.onEvent(event.buildEvent(type, {intf: from}));
+    await pl.acquireApplyLock(async () => {}); // the lock is fifo, the re-applies are done
+    return reapplied;
+  };
+
+  it('should re-apply a lan that holds no sub prefix', async() => {
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP])).to.equal(1);
+  });
+
+  it('should re-apply a lan whose cached sub prefix has no address on the interface', async() => {
+    cache("br0", "2001:db8:848::/64");
+    address("fd00::1/64");
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP])).to.equal(1);
+  });
+
+  it('should leave a lan that has its sub prefix address alone', async() => {
+    cache("br0", "2001:db8:848::/64");
+    address("2001:db8:848::1/64");
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP])).to.equal(0);
+  });
+
+  it('should still re-apply that lan on pd_change', async() => {
+    cache("br0", "2001:db8:848::/64");
+    address("2001:db8:848::1/64");
+    expect(await deliver([event.EVENT_PD_CHANGE])).to.equal(1);
+  });
+
+  it('should ignore another delegating interface', async() => {
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP], "pppoe1")).to.equal(0);
+  });
+
+  it('should not re-apply a lan when no sub prefix is free for it', async() => {
+    fs.writeFileSync(`${dir}/delegated_prefix`, "2001:db8:848::/64\n");
+    cache("br1", "2001:db8:848::/64");
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP])).to.equal(0);
+  });
+
+  it('should re-apply once for two queued events', async() => {
+    expect(await deliver([event.EVENT_PPPOE_IPV6_UP, event.EVENT_PPPOE_IPV6_UP])).to.equal(1);
+  });
+});
+
 // preparePlugin replaces the in-tree pppoe.ko with the platform's own build, so a PPPoE WAN does
 // not forward UDP with broken checksums. A box keeps its WAN across an ordinary firerouter
 // restart, so the module may only be touched on the upgrade that actually changes it.

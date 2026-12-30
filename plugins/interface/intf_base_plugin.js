@@ -439,6 +439,11 @@ class InterfaceBasePlugin extends Plugin {
     return `${subPrefix.correctForm()}/64`;
   }
 
+  // null if the file cannot be read
+  async _readDelegatedPrefixes(iface) {
+    return fs.readFileAsync(r.getInterfaceDelegatedPrefixPath(iface), {encoding: "utf8"}).then(content => content.trim().split("\n").filter(line => line.length > 0)).catch((err) => null);
+  }
+
   async _findSubPrefix(fromIface, prefixes) {
     const pdCacheDir = r.getInterfacePDCacheDirectory(fromIface);
     if (!_.isArray(prefixes))
@@ -654,11 +659,9 @@ class InterfaceBasePlugin extends Plugin {
         } else {
           // assign sub prefix id for this interface
           await lock.acquire(LOCK_PD_CALC, async () => {
-            const pdFile = r.getInterfaceDelegatedPrefixPath(fromIface);
-            const prefixes = await fs.readFileAsync(pdFile, {encoding: 'utf8'}).then(content => content.trim().split("\n").filter(l => l.length > 0)).catch((err) => {
+            const prefixes = await this._readDelegatedPrefixes(fromIface);
+            if (!prefixes)
               this.log.error(`Delegated prefix from ${fromIface} for ${this.name} is not found`);
-              return null;
-            });
             const subPrefix = await this._findSubPrefix(fromIface, prefixes);
             let ipChanged = false;
             if (subPrefix) {
@@ -750,8 +753,11 @@ class InterfaceBasePlugin extends Plugin {
     this._previousIP6s = null;
   }
 
-  async reapplyIpv6Settings() {
+  // isNeeded runs under the apply lock, so a queued duplicate sees what the first one added
+  async reapplyIpv6Settings(isNeeded) {
     pl.acquireApplyLock(async () => {
+      if (isNeeded && !await isNeeded())
+        return;
       await this.flushIP(6).then(() => this.applyIpv6Settings()).then(() => this.changeRoutingTables()).then(() => {
         // trigger downstream plugins to reapply, e.g., nat for ipv6
         this.propagateConfigChanged(Plugin.CHANGE_IP_ONLY);
@@ -762,6 +768,15 @@ class InterfaceBasePlugin extends Plugin {
         this.log.error(`Failed to reapply IPv6 settings on ${this.name}`, err.message);
       });
     });
+  }
+
+  // asks the interface: pd_cache can name a sub prefix whose address was never added or did not survive a reboot
+  async _lacksSubPrefixAddress(fromIface) {
+    const subPrefix = await this._findSubPrefix(fromIface, await this._readDelegatedPrefixes(fromIface));
+    if (!subPrefix) // none delegated, or none left for this LAN
+      return false;
+    const subnet = new Address6(subPrefix);
+    return !(await this._getGlobalIPv6Addresses()).some(a => new Address6(a.addr).isInSubnet(subnet));
   }
 
   _getIPv6PrefixCidr(ip6) {
@@ -1750,8 +1765,7 @@ class InterfaceBasePlugin extends Plugin {
   }
 
   async getPrefixDelegations() {
-    const pds = await fs.readFileAsync(r.getInterfaceDelegatedPrefixPath(this.name), {encoding: "utf8"}).then(content => content.trim().split("\n").filter(line => line.length > 0)).catch((err) => null);
-    return pds;
+    return this._readDelegatedPrefixes(this.name);
   }
 
   async getRoutableSubnets() {
@@ -2615,12 +2629,13 @@ class InterfaceBasePlugin extends Plugin {
         }
         break;
       }
-      case event.EVENT_PD_CHANGE: {
+      case event.EVENT_PD_CHANGE:
+      case event.EVENT_PPPOE_IPV6_UP: {
         const payload = event.getEventPayload(e);
         const iface = payload.intf;
         if (iface && this.networkConfig.ipv6DelegateFrom === iface) {
-          // the interface from which prefix is delegated is changed, need to reapply ipv6 settings
-          this.reapplyIpv6Settings();
+          // a redial keeping the prefix publishes no pd_change, so ipv6 up re-applies a LAN left without its address
+          this.reapplyIpv6Settings(eventType === event.EVENT_PPPOE_IPV6_UP ? () => this._lacksSubPrefixAddress(iface) : null);
         }
         break;
       }
