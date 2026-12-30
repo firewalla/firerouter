@@ -637,10 +637,11 @@ describe('Test wlan interface plugin', function() {
       plugin.propagateConfigChanged(Plugin.CHANGE_NONE);
       return flushed;
     }
-    function wpa(state, ids) {
+    // wpa_supplicant gives the next id of its own to an added network
+    function wpa(state, ids, addedId = ids.length) {
       stub.outputFor('-i wlan0 status', `wpa_state=${state}\n`);
       stub.outputFor('list_networks', ["network id / ssid / bssid / flags"].concat(ids.map(id => `${id}\tx\tany\t`)).join("\n"));
-      stub.outputFor('add_network', String(ids.length));
+      stub.outputFor('add_network', String(addedId));
       stub.outputFor('set_network', "OK");
       stub.outputFor('enable_network', "OK");
       stub.outputFor('reconfigure', "OK");
@@ -697,10 +698,21 @@ describe('Test wlan interface plugin', function() {
       expect(stub.matching('enable_network 1').length).to.equal(1);
     });
 
-    it('has wpa_supplicant read the list again for any change but an append its ids follow, without a flush', async() => {
-      // removed, reordered, edited, and appended while the ids do not follow the list, e.g. after a switch added a network
+    it('appends to a wpa_supplicant that read its file again, its ids no longer follow the list', async() => {
+      const plugin = applied([TG]);
+      wpa("COMPLETED", [5], 6);
+      const flushed = await loaderApply(plugin, config([TG, SG]));
+      expect(flushed).to.equal(false);
+      expect(stub.matching('reconfigure').length).to.equal(0);
+      expect(stub.matching('set_network 6 ssid "OfficeNet"').length).to.equal(1);
+      expect(stub.matching('enable_network 6').length).to.equal(1);
+      expect(rebuilt).to.deep.equal([]);
+    });
+
+    it('has wpa_supplicant read the list again for any change but an append to the list it runs, without a flush', async() => {
+      // removed, reordered, edited, and appended while it runs another network besides the list, e.g. one a switch added
       for (const [from, to, ids, changed] of [[[TG, SG], [SG], [0, 1], []], [[TG, SG], [SG, TG], [0, 1], []],
-        [[TG], [Object.assign({}, TG, {psk: "other"})], [0], ["HomeNet"]], [[TG], [TG, SG], [2], ["OfficeNet"]],
+        [[TG], [Object.assign({}, TG, {psk: "other"})], [0], ["HomeNet"]], [[TG], [TG, SG], [3, 4], ["OfficeNet"]],
         [[TG], [TG, SG], [0, 1], ["OfficeNet"]]]) {
         stub.reset();
         locked.length = 0;
